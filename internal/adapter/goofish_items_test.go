@@ -20,6 +20,7 @@ type goofishClientStub struct {
 	polishedOnce bool
 	polishPaced  bool
 	sawCookies   string
+	lastPublish  mtop.GoofishPublishRequest
 }
 
 func (c *goofishClientStub) GoofishEditDetail(_ context.Context, cookies, itemID string, pace mtop.GoofishPaceFunc) (map[string]any, string, error) {
@@ -29,6 +30,7 @@ func (c *goofishClientStub) GoofishEditDetail(_ context.Context, cookies, itemID
 
 func (c *goofishClientStub) GoofishPublishFromTemplate(_ context.Context, cookies string, req mtop.GoofishPublishRequest) (*mtop.GoofishWriteResult, error) {
 	c.sawCookies = cookies
+	c.lastPublish = req
 	if c.publishErr != nil {
 		return nil, c.publishErr
 	}
@@ -104,6 +106,32 @@ func TestGoofishItemsPortPublishEditDownshelfSyncItemInfo(t *testing.T) {
 	_ = json.Unmarshal([]byte(row.ItemDetail), &detail)
 	if detail["goofish_status"] != "off_shelf" {
 		t.Fatalf("downshelf 后 detail = %#v", detail)
+	}
+}
+
+func TestGoofishItemsPortPublishWithStaticTemplatePayload(t *testing.T) {
+	client := &goofishClientStub{}
+	port, cleanup := newGoofishTestPort(t, client)
+	defer cleanup()
+	ctx := context.Background()
+	payload := map[string]any{"itemCatDTO": map[string]any{"catId": "50023914", "channelCatId": "202032502"}}
+	result, err := port.Publish(ctx, goofishapp.PublishInput{
+		UserID: 1, CookieID: "cid", TemplatePayload: payload, Title: "静态模板标题", Description: "正文", PriceCents: 12000,
+	})
+	if err != nil || result.ItemID != "777" {
+		t.Fatalf("publish = %+v err=%v", result, err)
+	}
+	if client.lastPublish.TemplateItemID != "" || client.lastPublish.TemplatePayload["itemCatDTO"] == nil {
+		t.Fatalf("lastPublish = %+v", client.lastPublish)
+	}
+	row, err := port.publish.store.Items.GetByCookieItem(ctx, "cid", "777")
+	if err != nil {
+		t.Fatalf("get item_info: %v", err)
+	}
+	var detail map[string]any
+	_ = json.Unmarshal([]byte(row.ItemDetail), &detail)
+	if detail["goofish_template_source"] != "static_payload" || detail["goofish_template_item_id"] != nil {
+		t.Fatalf("detail = %#v", detail)
 	}
 }
 

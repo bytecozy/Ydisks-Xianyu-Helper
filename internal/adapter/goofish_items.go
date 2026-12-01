@@ -209,7 +209,7 @@ func (g *GoofishItemsPort) Publish(ctx context.Context, input goofishapp.Publish
 	warnings, err := g.withAccount(ctx, "publish", input.UserID, input.CookieID, func(ctx context.Context, cookies string, pace mtop.GoofishPaceFunc) error {
 		var callErr error
 		result, callErr = client.GoofishPublishFromTemplate(ctx, cookies, mtop.GoofishPublishRequest{
-			TemplateItemID: input.TemplateItemID, Title: input.Title, Description: input.Description,
+			TemplateItemID: input.TemplateItemID, TemplatePayload: input.TemplatePayload, Title: input.Title, Description: input.Description,
 			PriceCents: input.PriceCents, Images: goofishImages(input.Images), Pace: pace,
 		})
 		return callErr
@@ -217,7 +217,11 @@ func (g *GoofishItemsPort) Publish(ctx context.Context, input goofishapp.Publish
 	if err != nil {
 		return goofishapp.WriteResult{}, err
 	}
-	if saveErr := g.saveItem(ctx, input.CookieID, result, map[string]any{"goofish_template_item_id": input.TemplateItemID}); saveErr != nil {
+	meta := map[string]any{"goofish_template_item_id": input.TemplateItemID}
+	if strings.TrimSpace(input.TemplateItemID) == "" && len(input.TemplatePayload) > 0 {
+		meta = map[string]any{"goofish_template_source": "static_payload"}
+	}
+	if saveErr := g.saveItem(ctx, input.CookieID, result, meta); saveErr != nil {
 		warnings = append(warnings, "闲鱼已发布，但本地 item_info 保存失败："+saveErr.Error())
 	}
 	return goofishapp.WriteResult{ItemID: result.ItemID, ItemURL: result.ItemURL, Warnings: warnings}, nil

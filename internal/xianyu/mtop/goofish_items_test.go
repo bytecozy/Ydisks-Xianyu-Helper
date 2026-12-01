@@ -170,6 +170,75 @@ func TestGoofishPublishFromTemplateMapsEditDetail(t *testing.T) {
 	}
 }
 
+func TestGoofishPublishFromStaticTemplatePayloadSkipsEditDetail(t *testing.T) {
+	stub := newGoofishStub()
+	stub.handlers[GoofishPublishAPI] = func(_ int, _ map[string]any, req *http.Request) (*http.Response, error) {
+		return goofishJSON(req, 200, `{"ret":["SUCCESS::调用成功"],"data":{"itemId":"900000000888"}}`), nil
+	}
+	paced := 0
+	res, err := goofishClient(stub).GoofishPublishFromTemplate(context.Background(), goofishTestCookies, GoofishPublishRequest{
+		TemplatePayload: map[string]any{
+			"freebies":    false,
+			"itemTypeStr": "b",
+			"quantity":    "1",
+			"simpleItem":  "true",
+			"itemTextDTO": map[string]any{"titleDescSeparate": false},
+			"itemCatDTO": map[string]any{
+				"catId":        "50023914",
+				"catName":      "成品号",
+				"channelCatId": "202032502",
+				"tbCatId":      "201931803",
+			},
+			"itemPostFeeDTO": map[string]any{
+				"canFreeShipping": false,
+				"supportFreight":  false,
+				"onlyTakeSelf":    false,
+				"templateId":      "0",
+			},
+			"itemLabelExtList": []any{
+				map[string]any{"propertyId": "-10000", "text": "成品号"},
+				map[string]any{"propertyId": "226419188", "text": "原神"},
+			},
+			"userRightsProtocols": []any{
+				map[string]any{"serviceCode": "FAST_DELIVERY_24_HOUR", "enable": false},
+			},
+		},
+		Title: "原神 静态模板首单", Description: "无需模板商品", PriceCents: 19900,
+		Images: goofishImagesN(2), Pace: func(context.Context) error { paced++; return nil },
+	})
+	if err != nil {
+		t.Fatalf("publish with static payload: %v", err)
+	}
+	if res.ItemID != "900000000888" {
+		t.Fatalf("result = %+v", res)
+	}
+	if stub.counts[GoofishEditDetailAPI] != 0 {
+		t.Fatalf("editDetail called %d times, want 0", stub.counts[GoofishEditDetailAPI])
+	}
+	if paced != 3 { // 2 uploads + publish (no editDetail)
+		t.Fatalf("pace calls = %d, want 3", paced)
+	}
+	data := stub.last(GoofishPublishAPI)
+	if _, hasAddr := data["itemAddrDTO"]; hasAddr {
+		t.Fatalf("静态模板未提供 itemAddrDTO 时不应带发货地: %#v", data["itemAddrDTO"])
+	}
+	cat := data["itemCatDTO"].(map[string]any)
+	if cat["catId"] != "50023914" || cat["channelCatId"] != "202032502" || cat["tbCatId"] != "201931803" {
+		t.Fatalf("itemCatDTO = %#v", cat)
+	}
+	if _, err := goofishClient(stub).GoofishPublishFromTemplate(context.Background(), goofishTestCookies, GoofishPublishRequest{
+		Title: "缺少模板", PriceCents: 100, Images: goofishImagesN(1),
+	}); goofishKind(t, err) != GoofishErrInvalid {
+		t.Fatalf("missing both template_item_id and template_payload should be invalid, got %v", err)
+	}
+	if _, err := goofishClient(stub).GoofishPublishFromTemplate(context.Background(), goofishTestCookies, GoofishPublishRequest{
+		TemplatePayload: map[string]any{"itemCatDTO": map[string]any{"catId": "50023914"}},
+		Title:           "缺 channelCatId", PriceCents: 100, Images: goofishImagesN(1),
+	}); goofishKind(t, err) != GoofishErrInvalid {
+		t.Fatalf("incomplete static template should be invalid, got %v", err)
+	}
+}
+
 func goofishKind(t *testing.T, err error) GoofishErrorKind {
 	t.Helper()
 	var gerr *GoofishError

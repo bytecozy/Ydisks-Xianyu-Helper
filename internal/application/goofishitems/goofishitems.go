@@ -61,15 +61,16 @@ type Image struct {
 	Data        []byte
 }
 
-// PublishInput 是按模板发布的输入。
+// PublishInput 是按模板发布的输入；TemplateItemID 与 TemplatePayload 至少提供一个。
 type PublishInput struct {
-	UserID         int64
-	CookieID       string
-	TemplateItemID string
-	Title          string
-	Description    string
-	PriceCents     int64
-	Images         []Image
+	UserID          int64
+	CookieID        string
+	TemplateItemID  string
+	TemplatePayload map[string]any
+	Title           string
+	Description     string
+	PriceCents      int64
+	Images          []Image
 }
 
 // EditInput 是编辑已有商品的输入；nil/空表示不改。

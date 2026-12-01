@@ -82,10 +82,12 @@ func (e *GoofishError) Unwrap() error {
 // GoofishPaceFunc 在每次向闲鱼发请求前调用，用于按账号节流；返回错误时请求不会发出。
 type GoofishPaceFunc func(context.Context) error
 
-// GoofishPublishRequest 是按模板商品发布的新商品内容。
+// GoofishPublishRequest 是按模板商品或静态类目模板发布的新商品内容。
 type GoofishPublishRequest struct {
 	// TemplateItemID 是同账号下已发布的模板商品，沿用它的类目、属性、发货方式和发货地。
 	TemplateItemID string
+	// TemplatePayload 是静态类目/属性模板（与 editDetail 字段结构一致），未传 TemplateItemID 时直接使用，不请求 editDetail。
+	TemplatePayload map[string]any
 	// Title 是商品标题，同时作为描述第一行。
 	Title string
 	// Description 是标题之后的正文；若第一行已经是标题则原样使用。
@@ -189,8 +191,8 @@ func (c *ClientImpl) GoofishPublishFromTemplate(ctx context.Context, cookiesStr 
 	if err := validateGoofishTitle("publish", req.Title); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(req.TemplateItemID) == "" {
-		return nil, goofishInvalid("publish", "template_item_id 不能为空")
+	if strings.TrimSpace(req.TemplateItemID) == "" && len(req.TemplatePayload) == 0 {
+		return nil, goofishInvalid("publish", "template_item_id 或 template_payload 至少提供一个")
 	}
 	if req.PriceCents <= 0 {
 		return nil, goofishInvalid("publish", "价格必须大于 0")
@@ -202,10 +204,17 @@ func (c *ClientImpl) GoofishPublishFromTemplate(ctx context.Context, cookiesStr 
 		return nil, goofishInvalid("publish", "商品图片最多 9 张")
 	}
 	current := goofishCurrentCookies(ctx, cookiesStr)
-	template, updated, err := c.GoofishEditDetail(ctx, current, req.TemplateItemID, req.Pace)
-	current = goofishPick(current, updated)
-	if err != nil {
-		return nil, goofishTemplateError(err)
+	var template map[string]any
+	if strings.TrimSpace(req.TemplateItemID) != "" {
+		var updated string
+		var err error
+		template, updated, err = c.GoofishEditDetail(ctx, current, req.TemplateItemID, req.Pace)
+		current = goofishPick(current, updated)
+		if err != nil {
+			return nil, goofishTemplateError(err)
+		}
+	} else {
+		template = req.TemplatePayload
 	}
 	if err := goofishTemplateUsable(template); err != nil {
 		return nil, err

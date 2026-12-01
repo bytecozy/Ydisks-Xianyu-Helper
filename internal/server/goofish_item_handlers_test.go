@@ -124,6 +124,20 @@ func TestGoofishItemRoutesSuccessContracts(t *testing.T) {
 		t.Fatalf("publish input = %+v", port.lastPublish)
 	}
 
+	body, contentType = goofishMultipart(t, map[string]string{
+		"cookie_id":        "acc1",
+		"template_payload": `{"itemCatDTO":{"catId":"50023914","channelCatId":"202032502"}}`,
+		"title":            "静态模板标题",
+		"description":      "正文",
+		"price":            "120",
+	}, 1)
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/goofish/items/publish", body)
+	request.Header.Set("Content-Type", contentType)
+	recorder = do(request)
+	if port.lastPublish.TemplateItemID != "" || port.lastPublish.TemplatePayload == nil || port.lastPublish.PriceCents != 12000 {
+		t.Fatalf("static publish input = %+v body=%s", port.lastPublish, recorder.Body.String())
+	}
+
 	body, contentType = goofishMultipart(t, map[string]string{"price": "10"}, 0)
 	request = httptest.NewRequest(http.MethodPost, "/api/v1/goofish/items/acc1/555/edit", body)
 	request.Header.Set("Content-Type", contentType)
@@ -216,6 +230,21 @@ func TestGoofishItemRoutesErrorConvention(t *testing.T) {
 	handler.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("price=0 status=%d", recorder.Code)
+	}
+	for _, fields := range []map[string]string{
+		{"cookie_id": "acc1", "title": "t", "price": "10"},
+		{"cookie_id": "acc1", "template_payload": "not-json", "title": "t", "price": "10"},
+		{"cookie_id": "acc1", "template_payload": "{}", "title": "t", "price": "10"},
+	} {
+		body, contentType = goofishMultipart(t, fields, 1)
+		request = httptest.NewRequest(http.MethodPost, "/api/v1/goofish/items/publish", body)
+		request.Header.Set("Content-Type", contentType)
+		request.AddCookie(session)
+		recorder = httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("invalid template fields %v status=%d body=%s", fields, recorder.Code, recorder.Body.String())
+		}
 	}
 	body, contentType = goofishMultipart(t, map[string]string{}, 0)
 	request = httptest.NewRequest(http.MethodPost, "/api/v1/goofish/items/acc1/9/edit", body)

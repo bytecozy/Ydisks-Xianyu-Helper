@@ -9938,10 +9938,11 @@ components:
   schemas:
     GoofishPublishRequest:
       type: object
-      required: [cookie_id, template_item_id, title, price, images]
+      required: [cookie_id, title, price, images]
       properties:
         cookie_id: {type: string}
-        template_item_id: {type: string, description: 同账号下的模板商品，沿用其类目、属性、发货方式、发货地和数量}
+        template_item_id: {type: string, description: 同账号下的模板商品（与 template_payload 至少提供一个），沿用其类目、属性、发货方式、发货地和数量}
+        template_payload: {type: string, description: 静态模板 JSON 对象（与 template_item_id 至少提供一个），直接提供类目、属性与发货方式，跳过 editDetail 读取}
         title: {type: string, description: 标题，同时作为描述第一行}
         description: {type: string, description: 标题之后的正文}
         price: {type: string, description: 售价（元，最多两位小数）}

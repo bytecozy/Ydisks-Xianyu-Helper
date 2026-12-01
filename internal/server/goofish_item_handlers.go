@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -122,11 +123,19 @@ func (s *Server) goofishPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	cookieID := strings.TrimSpace(r.FormValue("cookie_id"))
 	templateItemID := strings.TrimSpace(r.FormValue("template_item_id"))
+	templatePayloadRaw := strings.TrimSpace(r.FormValue("template_payload"))
 	title := strings.TrimSpace(r.FormValue("title"))
 	description := r.FormValue("description")
-	if templateItemID == "" || title == "" {
-		writeErrCode(w, http.StatusBadRequest, "invalid_request", "template_item_id 和 title 必填", "")
+	if title == "" || (templateItemID == "" && templatePayloadRaw == "") {
+		writeErrCode(w, http.StatusBadRequest, "invalid_request", "title 必填，且 template_item_id 或 template_payload 至少提供一个", "")
 		return
+	}
+	var templatePayload map[string]any
+	if templatePayloadRaw != "" {
+		if err := json.Unmarshal([]byte(templatePayloadRaw), &templatePayload); err != nil || len(templatePayload) == 0 {
+			writeErrCode(w, http.StatusBadRequest, "invalid_request", "template_payload 必须是非空 JSON 对象", "")
+			return
+		}
 	}
 	priceCents, err := parseMoneyCents(r.FormValue("price"))
 	if err != nil || priceCents <= 0 {
@@ -143,7 +152,7 @@ func (s *Server) goofishPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := port.Publish(r.Context(), goofishapp.PublishInput{
-		UserID: userID, CookieID: cookieID, TemplateItemID: templateItemID, Title: title,
+		UserID: userID, CookieID: cookieID, TemplateItemID: templateItemID, TemplatePayload: templatePayload, Title: title,
 		Description: description, PriceCents: priceCents, Images: goofishAppImages(images),
 	})
 	if err != nil {

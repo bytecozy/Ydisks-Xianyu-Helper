@@ -26,7 +26,8 @@
 multipart 字段：
 
 - `cookie_id`：闲鱼账号。
-- `template_item_id`：同账号下的模板商品（建议专门留一个下架的模板商品）。
+- `template_item_id`：同账号下的模板商品（与 `template_payload` 至少提供一个）。
+- `template_payload`：静态类目/属性模板 JSON 对象（与 `template_item_id` 至少提供一个），未传 `template_item_id` 时直接用该模板构造发布体，跳过 `editDetail`（适合零在售新店按游戏通用类目冷启动，且不带 `itemAddrDTO` 避免泄露其他店铺发货地）。
 - `title`：标题，不能换行。
 - `description`：标题之后的正文（可含 emoji、换行）。
 - `price`：售价，单位元，最多两位小数，必须大于 0。
@@ -130,7 +131,7 @@ multipart 字段都可选，至少给一个：`title`、`description`、`price`�
 
 ### publish（`mtop.idle.pc.idleitem.publish` 1.0）
 
-先 editDetail 读模板，再把图片逐张传到 `stream-upload.goofish.com/api/upload.api`（上游现有上传），最后：
+先按 `template_item_id` 调 `editDetail` 读模板（若未传 `template_item_id` 则直接使用请求里的 `template_payload`），再把图片逐张传到 `stream-upload.goofish.com/api/upload.api`（上游现有上传），最后：
 
 | 字段 | 来源 |
 | --- | --- |
@@ -149,7 +150,7 @@ multipart 字段都可选，至少给一个：`title`、`description`、`price`�
 
 不带模板的 `itemId`、`itemStatus`、`itemSkuList`、`asyncSecurityInfo` 等字段。模板是多规格商品时直接 400。
 
-成功后与上游 `publishItem` 一样 upsert 本地 `item_info`（标题、整段描述、类目、价格、详情 JSON 里带 `item_image`、`web_url`、`goofish_template_item_id`、`goofish_status=on_sale`），Ydisks 自动回复靠它。
+成功后与上游 `publishItem` 一样 upsert 本地 `item_info`（标题、整段描述、类目、价格、详情 JSON 里带 `item_image`、`web_url`、`goofish_template_item_id` 或 `goofish_template_source=static_payload`、`goofish_status=on_sale`），Ydisks 自动回复靠它。
 
 ### edit（`mtop.idle.pc.idleitem.edit` 1.0）
 
