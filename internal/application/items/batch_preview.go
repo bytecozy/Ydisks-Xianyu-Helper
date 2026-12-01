@@ -47,7 +47,35 @@ type BatchPreviewCardAction struct {
 	DeliveryCount int `json:"delivery_count"`
 	// DelaySeconds 是发送动作的延迟秒数。
 	DelaySeconds int `json:"delay_seconds"`
+	// ActionType 是动作类型；空串兼容旧数据，等同发卡。
+	ActionType string `json:"action_type,omitempty"`
+	// DeliveryTemplateID 是发货模板动作引用的模板标识，仅 ActionType 为发货模板时有效。
+	DeliveryTemplateID int64 `json:"delivery_template_id,omitempty"`
+	// TemplateBindings 是发货模板变量到卡密组的绑定。
+	TemplateBindings []BatchPreviewTemplateBinding `json:"template_bindings,omitempty"`
+	// CustomVariables 是传给发货模板的自定义字符串键值表。
+	CustomVariables map[string]string `json:"custom_variables,omitempty"`
+	// SpecName 是多规格商品中该动作绑定的规范化规格名称，单规格为空。
+	SpecName string `json:"spec_name,omitempty"`
+	// SpecValue 是与 SpecName 同序的规格值，单规格为空。
+	SpecValue string `json:"spec_value,omitempty"`
 }
+
+// BatchPreviewTemplateBinding 是发货模板变量与卡密组的绑定。
+type BatchPreviewTemplateBinding struct {
+	// VariableKey 是模板变量键。
+	VariableKey string `json:"variable_key"`
+	// CardID 是绑定的卡密组标识。
+	CardID int64 `json:"card_id"`
+	// DeliveryCount 是每件商品准备的卡密份数。
+	DeliveryCount int `json:"delivery_count"`
+}
+
+// BatchActionSendCard 是批量自动化中发卡动作的类型值。
+const BatchActionSendCard = "send_card"
+
+// BatchActionSendTemplate 是批量自动化中发货模板动作的类型值。
+const BatchActionSendTemplate = "send_template"
 
 // BatchPreviewCardAutomation 是自动发货卡券配置。
 type BatchPreviewCardAutomation struct {
@@ -81,6 +109,9 @@ type BatchPreviewAutomation struct {
 	ReviewGift BatchPreviewCardAutomation `json:"review_gift"`
 	// ReviewRequest 是超时求评价配置。
 	ReviewRequest BatchPreviewReviewRequest `json:"review_request"`
+	// sheetTemplateInputs 是表格行通过「变量.xxx」「模板卡密.xxx」列提供的模板输入；
+	// 仅表格导入路径非 nil，预检时按模板实际需要的键分发给该行的模板动作，不参与 JSON 持久化。
+	sheetTemplateInputs *sheetTemplateInputs
 }
 
 // BatchPreviewRow 是表格一行经归一化和校验后的应用模型。
@@ -113,6 +144,8 @@ type BatchPreviewRow struct {
 	Errors []string
 	// Raw 是归一化前的原始字段副本。
 	Raw map[string]any
+	// Specs 是多规格快照；nil 表示单规格商品（表格导入恒为 nil）。
+	Specs *BatchSpecs
 }
 
 // BatchPreviewInput 是批量预检应用服务的输入。
@@ -127,6 +160,9 @@ type BatchPreviewInput struct {
 	FallbackCategory BatchPreviewCategory
 	// Rows 是表格解析得到的字段行。
 	Rows []map[string]any
+	// templateImport 表示本次解析用于导入资源库商品模板：跳过账号归属与上传目录图片文件校验，
+	// 其余字段、类目与自动化规则校验保持不变；仅由 PreviewTemplateRows 设置。
+	templateImport bool
 }
 
 // BatchPreviewOwnershipPort 定义预检所需的非敏感归属查询。
@@ -227,7 +263,7 @@ func (service *BatchPreviewService) parseRow(ctx context.Context, input BatchPre
 	if row.PostageMode == "" {
 		row.PostageMode = "free"
 	}
-	row.PostageMode = normalizePostageMode(row.PostageMode)
+	row.PostageMode = NormalizePostageMode(row.PostageMode)
 	row.Quantity = parseIntDefault(firstString(fields, "quantity", "库存", "数量"), 1)
 	row.Category = parseCategory(fields, input.FallbackCategory)
 	row.Automation = parseAutomation(fields)
@@ -241,9 +277,12 @@ func (service *BatchPreviewService) parseRow(ctx context.Context, input BatchPre
 
 // validateRow 将归属、金额、库存、图片和自动化规则错误写入当前行。
 func (service *BatchPreviewService) validateRow(ctx context.Context, input BatchPreviewInput, row *BatchPreviewRow) {
-	if row.CookieID == "" {
+	switch {
+	case input.templateImport:
+		// 导入为资源库模板时账号在发布阶段才选择，不做账号归属校验。
+	case row.CookieID == "":
 		row.Errors = append(row.Errors, "缺少账号ID")
-	} else { // owned 和 err 表示账号归属查询结果。
+	default: // owned 和 err 表示账号归属查询结果。
 		owned, err := service.ownership.CookieOwned(ctx, input.UserID, row.CookieID)
 		if err != nil || !owned {
 			row.Errors = append(row.Errors, "账号不存在或不属于当前用户")
@@ -265,8 +304,8 @@ func (service *BatchPreviewService) validateRow(ctx context.Context, input Batch
 	if row.Quantity <= 0 {
 		row.Errors = append(row.Errors, "库存必须大于 0")
 	}
-	if row.PostageMode != "free" && row.PostageMode != "fixed" {
-		row.Errors = append(row.Errors, "邮费模式必须是 free 或 fixed")
+	if row.PostageMode != "free" && row.PostageMode != "fixed" && row.PostageMode != "distance" && row.PostageMode != "none" {
+		row.Errors = append(row.Errors, "邮费模式必须是 free、distance、fixed 或 none")
 	}
 	if row.PostageMode == "fixed" {
 		// cents 和 err 表示固定邮费的分值及解析错误。
@@ -280,13 +319,17 @@ func (service *BatchPreviewService) validateRow(ctx context.Context, input Batch
 	if len(row.Images) > 9 {
 		row.Errors = append(row.Errors, "商品图片最多 9 张")
 	}
-	// reference 表示当前待校验的图片引用。
+	// reference 表示当前待校验的图片引用；模板导入的图片由资源库按压缩包与网址另行核对。
 	for _, reference := range row.Images {
+		if input.templateImport {
+			break
+		}
 		// err 表示图片引用安全校验错误。
 		if err := service.images.ValidateImageReference(input.UploadDir, reference); err != nil {
 			row.Errors = append(row.Errors, err.Error())
 		}
 	}
+	row.Automation = service.resolveSheetTemplateActions(ctx, input.UserID, row.Automation)
 	row.Errors = append(row.Errors, service.validateAutomation(ctx, input.UserID, row.Automation)...)
 }
 
@@ -311,17 +354,7 @@ func (service *BatchPreviewService) validateAutomation(ctx context.Context, user
 		for index, action := range cardConfig.Actions {
 			// prefix 是当前动作的用户可见错误前缀。
 			prefix := fmt.Sprintf("%s第%d项", label, index+1)
-			// owned 和 err 表示卡券归属查询结果。
-			owned, err := service.ownership.CardOwned(ctx, userID, action.CardID)
-			if err != nil || !owned {
-				errorsFound = append(errorsFound, prefix+"卡密组不存在或不属于当前用户")
-			}
-			if action.DeliveryCount <= 0 {
-				errorsFound = append(errorsFound, prefix+"每件份数必须大于0")
-			}
-			if action.DelaySeconds < 0 || action.DelaySeconds > 3600 {
-				errorsFound = append(errorsFound, prefix+"延迟秒必须在 0 到 3600 之间")
-			}
+			errorsFound = append(errorsFound, service.validateDeliveryAction(ctx, userID, prefix, action)...)
 		}
 	}
 	validateCards(config.PaidDelivery, "付款发货")
@@ -601,8 +634,8 @@ func parseIntDefault(raw string, fallback int) int {
 	return int(value)
 }
 
-// normalizePostageMode 将用户邮费模式映射为平台使用的稳定值。
-func normalizePostageMode(raw string) string {
+// NormalizePostageMode 将用户邮费模式映射为平台使用的稳定值。
+func NormalizePostageMode(raw string) string {
 	// value 保存归一化前的邮费模式文本。
 	value := strings.ToLower(strings.TrimSpace(raw))
 	switch value {
@@ -610,6 +643,10 @@ func normalizePostageMode(raw string) string {
 		return "free"
 	case "固定邮费", "一口价邮费":
 		return "fixed"
+	case "按距离计费", "distance_fee":
+		return "distance"
+	case "无需邮寄", "不需要邮寄", "no_shipping":
+		return "none"
 	default:
 		return value
 	}
@@ -628,59 +665,6 @@ func parseCategory(fields map[string]any, fallback BatchPreviewCategory) BatchPr
 // hasCategoryFields 判断原始行是否显式提供了类目字段。
 func hasCategoryFields(fields map[string]any) bool {
 	return firstString(fields, "category_id", "类目ID", "商品类目ID") != "" || firstString(fields, "category_name", "类目名称", "商品类目名称", "类目") != "" || firstString(fields, "channel_category_id", "频道类目ID") != "" || firstString(fields, "tb_category_id", "淘宝类目ID") != ""
-}
-
-// parseAutomation 解析表格中的自动化配置文本。
-func parseAutomation(fields map[string]any) BatchPreviewAutomation {
-	// paidActions 和 paidError 表示付款发货动作及解析错误。
-	paidActions, paidError := parseCardActions(firstString(fields, "paid_delivery_contents", "付款发货内容"))
-	// reviewActions 和 reviewError 表示评价赠品动作及解析错误。
-	reviewActions, reviewError := parseCardActions(firstString(fields, "review_gift_contents", "评价赠品内容"))
-	return BatchPreviewAutomation{
-		PaidDelivery:  BatchPreviewCardAutomation{Enabled: parseBool(firstString(fields, "paid_delivery_enabled", "付款发货启用")), Actions: paidActions, ParseError: paidError},
-		ReviewGift:    BatchPreviewCardAutomation{Enabled: parseBool(firstString(fields, "review_gift_enabled", "评价赠品启用")), Actions: reviewActions, ParseError: reviewError},
-		ReviewRequest: BatchPreviewReviewRequest{Enabled: parseBool(firstString(fields, "review_request_enabled", "求评价启用")), AfterShippedHours: parseIntDefault(firstString(fields, "review_request_after_hours", "求评价等待小时"), 72), Message: firstString(fields, "review_request_message", "求评价文案"), MaxAttempts: parseIntDefault(firstString(fields, "review_request_max_attempts", "求评价最多次数"), 1), DelaySeconds: parseIntDefault(firstString(fields, "review_request_delay_seconds", "求评价延迟秒"), 0)},
-	}
-}
-
-// parseCardActions 解析卡券组 ID、数量和延迟秒组成的动作文本。
-func parseCardActions(raw string) ([]BatchPreviewCardAction, string) {
-	// entries 保存按分隔符拆出的卡券动作文本。
-	entries := strings.FieldsFunc(strings.TrimSpace(raw), func(char rune) bool { return char == ';' || char == '；' || char == '\n' || char == '\r' })
-	if len(entries) == 0 {
-		return nil, ""
-	}
-	// actions 保存解析后的卡券动作。
-	actions := make([]BatchPreviewCardAction, 0, len(entries))
-	// index 和 entry 表示动作序号及原始动作文本。
-	for index, entry := range entries {
-		// parts 保存动作的 ID、数量和延迟字段。
-		parts := strings.Split(strings.ReplaceAll(strings.TrimSpace(entry), "：", ":"), ":")
-		if len(parts) < 1 || len(parts) > 3 || strings.TrimSpace(parts[0]) == "" {
-			return nil, fmt.Sprintf("第%d项格式错误，应为 卡密组ID:每件份数:延迟秒", index+1)
-		}
-		// cardID 和 err 表示卡券组标识及解析错误。
-		cardID, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-		if err != nil || cardID <= 0 {
-			return nil, fmt.Sprintf("第%d项卡密组ID无效", index+1)
-		}
-		// count 和 delay 保存默认的每件数量及延迟秒数。
-		count, delay := 1, 0
-		if len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
-			count, err = strconv.Atoi(strings.TrimSpace(parts[1]))
-			if err != nil || count <= 0 {
-				return nil, fmt.Sprintf("第%d项每件份数必须大于0", index+1)
-			}
-		}
-		if len(parts) == 3 && strings.TrimSpace(parts[2]) != "" {
-			delay, err = strconv.Atoi(strings.TrimSpace(parts[2]))
-			if err != nil || delay < 0 {
-				return nil, fmt.Sprintf("第%d项延迟秒不能小于0", index+1)
-			}
-		}
-		actions = append(actions, BatchPreviewCardAction{CardID: cardID, DeliveryCount: count, DelaySeconds: delay})
-	}
-	return actions, ""
 }
 
 // parseBool 将常见真值文本转换为布尔值。

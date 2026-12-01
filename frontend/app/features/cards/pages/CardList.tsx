@@ -1,16 +1,21 @@
-import { Copy,CreditCard,Edit,FileText,Globe,Image as ImageIcon,Package,Plus,Save,Search,SlidersHorizontal,Trash2,Upload,X } from 'lucide-react';
+import { ClipboardList,Copy,Edit,Package,Plus,Save,Search,SlidersHorizontal,Trash2,Upload,X } from 'lucide-react';
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { Card, testCardAPI } from '../api';
 import { APIRequestBuilder } from '../components/APIRequestBuilder';
-import { apiConfigFromEditForm, apiConfigFromAddForm, updateAPIEditForm, updateAPIAddForm } from '../editConfig';
+import { apiConfigFromEditForm, updateAPIEditForm } from '../editConfig';
 import { useCardActions } from '../cardActions';
 import { BatchCardImportModal } from '../components/BatchCardImportModal';
+import { CardCreateDialog } from '../components/CardCreateDialog';
 import { CardIcon } from '../components/CardIcon';
+import { CardStockDialog } from '../components/CardStockDialog';
 import { useCardBatchActions,useCardsData } from '../hooks';
+import { ImageSourceField } from '../../../../shared/ui/ImageSourceField';
+import { PageHeader } from '../../../../shared/ui/PageHeader';
+import type { CardListProps } from '../types';
 
 // CardList 渲染卡密列表组件。
-const CardList: React.FC = () => {
+const CardList: React.FC<CardListProps> = ({ libraryImageChooser }) => {
   // { 解构得到当前 Hook 返回的状态和操作函数。
   const { cards, loadCards } = useCardsData();
   // cardActions 集中管理卡密编辑、新增、删除、筛选和模板动作。
@@ -32,26 +37,21 @@ const CardList: React.FC = () => {
     selectedCard,
     editForm,
     setEditForm,
-    addForm,
-    setAddForm,
     handleEdit,
     handleSaveEdit,
     handleDelete,
-    handleAddCard,
     toggleCardStatus,
     copyCardID,
     downloadCardTemplate,
   } = cardActions;
   // batchState 批量发布状态。
   const batchState = useCardBatchActions({ dataCards, loadCards });
+  // stockCard 是正在查看库存记录的卡密组；为空表示弹窗关闭，属于页面瞬时 UI 状态。
+  const [stockCard, setStockCard] = React.useState<Card | null>(null);
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex flex-col md:flex-row justify-between md:items-end gap-4">
-        <div>
-          <h2 className="text-4xl font-extrabold text-gray-900 tracking-tight">卡密库存</h2>
-          <p className="text-gray-500 mt-2 font-medium">管理自动发货的卡密、链接或图片资源。</p>
-        </div>
+    <div className="min-w-0 space-y-8 animate-fade-in">
+      <PageHeader title="卡密库存" description="管理自动发货的卡密、链接或图片资源。">
         <div className="flex items-center gap-3">
           <button
             onClick={batchState.openBatchModal}
@@ -68,7 +68,7 @@ const CardList: React.FC = () => {
           添加新卡密
         </button>
         </div>
-      </div>
+      </PageHeader>
 
       <div className="ios-card rounded-xl overflow-hidden shadow-lg border-0 bg-white">
         <div className="flex flex-col gap-3 border-b border-gray-50 bg-surface-muted p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -121,14 +121,16 @@ const CardList: React.FC = () => {
               {filteredCards.map(/* 当前回调处理集合中的单个元素。 */ (card) => {
                 // 计算库存或内容预览
                 let stockInfo = '';
-                if (card.type === 'data' && card.data_content) {
+                if (card.type === 'data' && (card.data_content || card.sold_count)) {
                   // lines 文本行列表。
-                  const lines = card.data_content.split('\n').filter(/* 当前回调处理集合中的单个元素。 */ line => line.trim());
-                  stockInfo = `库存: ${lines.length} 条`;
+                  const lines = (card.data_content ?? '').split('\n').filter(/* 当前回调处理集合中的单个元素。 */ line => line.trim());
+                  stockInfo = `未售 ${lines.length} 条 · 已售 ${card.sold_count ?? 0} 条`;
                 } else if (card.type === 'text' && card.text_content) {
                   stockInfo = card.text_content;
                 } else if (card.type === 'api' && card.api_config) {
                   stockInfo = card.api_config.url;
+                } else if (card.type === 'image' && card.library_image_id) {
+                  stockInfo = '图片库图片';
                 } else if (card.type === 'image' && card.image_url) {
                   stockInfo = '图片链接';
                 }
@@ -186,16 +188,26 @@ const CardList: React.FC = () => {
                           card.enabled ? 'bg-green-500' : 'bg-gray-300'
                         }`}
                       >
-                        <div className={`absolute top-1 w-6 h-6 bg-white rounded-full shadow-sm transition-transform ${
+                        <div className={`absolute top-1 w-6 h-6 bg-on-accent rounded-full shadow-sm transition-transform ${
                           card.enabled ? 'left-5' : 'left-1'
                         }`}></div>
                       </button>
                     </td>
                     <td className="px-3 py-5">
                       <div className="flex items-center justify-end gap-0.5">
+                        {(card.type === 'data' || card.type === 'api') && (
+                          <button
+                            onClick={/* 打开该卡密组的库存记录弹窗。 */ () => setStockCard(card)}
+                            aria-label={`查看卡密 ${card.name} 库存记录`}
+                            className="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-ink"
+                            title="库存记录"
+                          >
+                            <ClipboardList className="w-4 h-4" />
+                          </button>
+                        )}
                         <button
                           onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleEdit(card)}
-                          className="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-black"
+                          className="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-ink"
                           title="编辑"
                         >
                           <Edit className="w-4 h-4" />
@@ -223,6 +235,9 @@ const CardList: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* 库存记录弹窗：按卡密组 key 挂载，切换卡密组会重置筛选并取消旧请求 */}
+      {stockCard && <CardStockDialog key={stockCard.id} card={stockCard} onClose={/* 关闭弹窗并丢弃卡密明文。 */ () => setStockCard(null)} />}
 
       {/* 编辑卡密弹窗 - 使用 Portal */}
       {showEditModal && selectedCard && createPortal(
@@ -331,27 +346,15 @@ const CardList: React.FC = () => {
                   <div className="border border-gray-200 rounded-xl p-4 bg-gray-50">
                     <h3 className="font-bold text-gray-900 mb-3">图片配置</h3>
                     <div>
-                      <label className="block text-sm font-bold text-gray-700 mb-2">图片 URL</label>
-                      <input
-                        type="url"
-                        value={editForm.image_url || ''}
-                        onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setEditForm({ ...editForm, image_url: e.target.value })}
-                        className="w-full ios-input px-4 py-3 rounded-xl font-mono text-sm"
-                        placeholder="https://example.com/image.png"
+                      <label className="block text-sm font-bold text-gray-700 mb-2">卡密图片</label>
+                      <ImageSourceField
+                        value={{ url: editForm.image_url || '', libraryImageId: editForm.library_image_id || 0 }}
+                        onChange={/* source 是用户选择的新图片来源；外链与图片库图片互斥。 */ source => setEditForm({ ...editForm, image_url: source.url, library_image_id: source.libraryImageId })}
+                        chooser={libraryImageChooser}
+                        urlPlaceholder="https://example.com/image.png"
                       />
-                      <p className="text-xs text-gray-500 mt-2">仅保存图片 URL；发货时会临时下载并上传到闲鱼</p>
+                      <p className="text-xs text-gray-500 mt-2">图片库图片发货时由服务端读取；外链图片发货时会临时下载并上传到闲鱼</p>
                     </div>
-                    {editForm.image_url && (
-                      <div className="mt-3">
-                        <label className="block text-sm font-bold text-gray-700 mb-2">图片预览</label>
-                        <img
-                          src={editForm.image_url}
-                          alt="预览"
-                          className="max-w-full max-h-48 rounded-xl border border-gray-200"
-                          onError={/* 当前回调处理用户交互或异步状态变化。 */ (e) => { e.currentTarget.src = 'https://via.placeholder.com/400x200?text=图片加载失败'; }}
-                        />
-                      </div>
-                    )}
                   </div>
                 )}
 
@@ -395,7 +398,7 @@ const CardList: React.FC = () => {
                     }`}
                   >
                     <span
-                      className={`absolute top-1 w-6 h-6 bg-white rounded-full shadow-md transition-transform duration-300 block ${
+                      className={`absolute top-1 w-6 h-6 bg-on-accent rounded-full shadow-md transition-transform duration-300 block ${
                         editForm.enabled ? 'translate-x-7' : 'translate-x-1'
                       }`}
                     />
@@ -427,155 +430,13 @@ const CardList: React.FC = () => {
         document.body
       )}
 
-      {/* 添加新卡密弹窗 - 使用 Portal */}
-      {showAddModal && createPortal(
-        <div className="modal-overlay-centered">
-          <div className="modal-container" style={{maxWidth: '780px'}}>
-            <div className="modal-header flex items-center justify-between gap-4">
-              <div>
-                <h3 className="text-2xl font-extrabold text-gray-900">添加新卡密</h3>
-                <p className="text-sm text-gray-500 mt-1">选择交付方式并录入自动发货内容</p>
-              </div>
-              <button
-                onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setShowAddModal(false)}
-                className="p-2 rounded-xl hover:bg-gray-100 transition-colors flex-shrink-0"
-                title="关闭"
-              >
-                <X className="w-5 h-5 text-gray-500" />
-              </button>
-            </div>
-
-            <div className="modal-body">
-              <div className="space-y-6">
-                <div className="space-y-2">
-                  <label className="block text-sm font-bold text-gray-700 mb-2">卡密名称</label>
-                  <input
-                    type="text"
-                    value={addForm.name}
-                    onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setAddForm({ ...addForm, name: e.target.value })}
-                    placeholder="例如：VIP会员卡密"
-                    className="w-full ios-input px-4 py-3 rounded-xl"
-                  />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="block text-sm font-bold text-gray-700 mb-2">类型</label>
-                  <div className="grid grid-cols-4 gap-2">
-                    <button
-                      type="button"
-                      onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setAddForm({ ...addForm, type: 'data', content: '' })}
-                      className={`p-3 rounded-xl font-bold transition-all ${addForm.type === 'data' ? 'bg-brand text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
-                    >
-                      <CreditCard className="w-5 h-5 mx-auto mb-1" />
-                      批量库存
-                    </button>
-                    <button
-                      type="button"
-                      onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setAddForm({ ...addForm, type: 'text', content: '' })}
-                      className={`p-3 rounded-xl font-bold transition-all ${addForm.type === 'text' ? 'bg-brand text-white' : 'bg-gray-100 text-gray-600'}`}
-                    >
-                      <FileText className="w-5 h-5 mx-auto mb-1" />
-                      文本
-                    </button>
-                    <button
-                      type="button"
-                      onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setAddForm({ ...addForm, type: 'image', content: '' })}
-                      className={`p-3 rounded-xl font-bold transition-all ${addForm.type === 'image' ? 'bg-brand text-white' : 'bg-gray-100 text-gray-600'}`}
-                    >
-                      <ImageIcon className="w-5 h-5 mx-auto mb-1" />
-                      图片
-                    </button>
-                    <button
-                      type="button"
-                      onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setAddForm({ ...addForm, type: 'api', content: '' })}
-                      className={`p-3 rounded-xl font-bold transition-all ${addForm.type === 'api' ? 'bg-brand text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
-                    >
-                      <Globe className="w-5 h-5 mx-auto mb-1" />
-                      API 接口
-                    </button>
-                  </div>
-                </div>
-
-                {addForm.type !== 'api' && <div className="space-y-2">
-                  <label className="block text-sm font-bold text-gray-700 mb-2">
-                    {addForm.type === 'data' ? '库存内容（一行一个）' : addForm.type === 'text' ? '固定回复内容' : '图片 URL'}
-                  </label>
-                  {addForm.type === 'image' ? (
-                    <div className="space-y-2">
-                      <input
-                        type="url"
-                        value={addForm.content}
-                        onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setAddForm({ ...addForm, content: e.target.value })}
-                        className="w-full ios-input px-4 py-3 rounded-xl"
-                        placeholder="https://example.com/card.png"
-                      />
-                      <p className="text-xs text-gray-500">仅保存图片 URL；发货时会临时下载并上传到闲鱼</p>
-                    </div>
-                  ) : (
-                    <textarea
-                      value={addForm.content}
-                      onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setAddForm({ ...addForm, content: e.target.value })}
-                      className={`w-full ios-input px-4 py-3 rounded-xl resize-none text-sm ${addForm.type === 'data' ? 'h-48 font-mono' : 'h-32'}`}
-                      placeholder={addForm.type === 'data' ? 'CODE-123456\nCODE-789012\n...' : '请输入每次发货时发送的固定文字'}
-                    />
-                  )}
-                  {addForm.type === 'data' && (
-                    <p className="text-xs text-gray-500">当前库存：<span className="font-bold text-brand">{addForm.content.split('\n').filter(/* 当前回调处理集合中的单个元素。 */ line => line.trim()).length}</span> 条</p>
-                  )}
-                </div>}
-
-                {addForm.type === 'api' && (
-                  <>
-                    <APIRequestBuilder
-                      url={addForm.content}
-                      method={addForm.api_method}
-                      timeout={addForm.api_timeout}
-                      headers={addForm.api_headers}
-                      params={addForm.api_params}
-                      contentType={addForm.api_content_type}
-                      body={addForm.api_body}
-                      responsePath={addForm.api_response_path}
-                      retryEnabled={addForm.api_retry_enabled}
-	                      onTest={/* addAPITest 使用当前新增草稿发起临时 API 测试，不创建卡密。 */ signal => testCardAPI(apiConfigFromAddForm(addForm), undefined, { signal })}
-                      onChange={/* updateRequestField 将字段修改写回当前草稿。 */ (field, value) => setAddForm(/* updateDraft 合并最新表单与字段变更。 */ current => updateAPIAddForm(current, field, value))}
-                    />
-                  </>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-[1fr_180px] gap-4">
-                  <div className="space-y-2">
-                    <label className="block text-sm font-bold text-gray-700">描述</label>
-                    <input value={addForm.description} onChange={/* 当前回调处理用户交互或异步状态变化。 */ e => setAddForm({...addForm, description: e.target.value})} placeholder="卡密用途描述（可选）" className="w-full ios-input px-4 py-3 rounded-xl" />
-                  </div>
-                  <div className="space-y-2">
-                    <label className="block text-sm font-bold text-gray-700">延时发货（秒）</label>
-                    <input type="number" value={addForm.delay_seconds} onChange={/* 当前回调处理用户交互或异步状态变化。 */ e => setAddForm({...addForm, delay_seconds: parseInt(e.target.value) || 0})} className="w-full ios-input px-4 py-3 rounded-xl" min="0" max="3600" />
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-            <div className="modal-footer">
-              <div className="flex gap-3 w-full">
-                <button
-                  onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setShowAddModal(false)}
-                  className="flex-1 px-6 py-3 rounded-xl font-bold bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
-                >
-                  取消
-                </button>
-                <button
-                  onClick={handleAddCard}
-                  className="flex-1 ios-btn-primary px-6 py-3 rounded-xl font-bold flex items-center justify-center gap-2"
-                >
-                  <Plus className="w-4 h-4" />
-                  添加卡密
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>,
-        document.body
+      {/* 新增卡密弹窗由 cards feature 组件负责草稿与请求；创建成功后刷新库存并关闭。 */}
+      {showAddModal && (
+        <CardCreateDialog
+          libraryImageChooser={libraryImageChooser}
+          onClose={/* 关闭新增弹窗。 */ () => setShowAddModal(false)}
+          onCreated={/* 创建成功后关闭弹窗并刷新库存列表。 */ () => { setShowAddModal(false); void loadCards(); }}
+        />
       )}
 
       {/* 批量导入弹窗由 cards feature 组件负责渲染和请求边界。 */}

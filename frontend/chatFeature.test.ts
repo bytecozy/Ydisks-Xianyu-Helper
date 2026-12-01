@@ -7,9 +7,12 @@ const source = (path: string) => readFileSync(resolve(__dirname, path), 'utf8');
 describe('online chat UI contract', () => {
 	test('uses account tabs above a two-column buyer/chat layout', () => {
 		const chat = source('app/features/chat/pages/Chat.tsx'); /* chat 表示chat。 */
-		expect(chat).toContain('role="tablist"');
-		expect(chat).toContain('grid-cols-[320px_minmax(0,1fr)]');
-		expect(chat).toContain('min-h-0 min-w-0 flex-col overflow-hidden');
+	expect(chat).toContain('role="tablist"');
+	expect(chat).toContain('lg:grid-cols-[320px_minmax(0,1fr)]');
+	expect(chat).toContain('useChatMobilePane');
+	expect(chat).toContain('chat-viewport');
+	expect(chat).toContain('aria-label="返回会话列表"');
+	expect(chat).toContain('min-h-0 min-w-0 flex-col overflow-hidden');
 		expect(chat).not.toContain('grid-cols-[320px_minmax(0,1fr)_');
 		expect(chat).toContain('activeAccountID');
 		expect(chat).toContain('activeChatID');
@@ -56,8 +59,10 @@ describe('online chat UI contract', () => {
 
 	test('preserves line breaks and wraps long chat text', () => {
 		const chat = source('app/features/chat/pages/Chat.tsx'); /* chat 表示聊天页源码，用于验证消息文本的换行样式不会回退。 */
-		expect(chat).toContain('whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5');
-	} /* 测试回调断言普通消息保留服务端换行并避免超长文本撑破气泡。 */);
+		expect(chat).toContain('max-w-[78%]');
+		expect(chat).toContain('max-w-full whitespace-pre-wrap break-words rounded-2xl px-3 py-2');
+		expect(chat).toContain('[overflow-wrap:anywhere]');
+	} /* 测试回调断言普通消息保留服务端换行、限制气泡宽度并避免长 URL 撑破布局。 */);
 
 	test('keeps the active chat at the bottom when new messages arrive', () => {
 		const chat = source('app/features/chat/pages/Chat.tsx'); /* chat 表示chat。 */

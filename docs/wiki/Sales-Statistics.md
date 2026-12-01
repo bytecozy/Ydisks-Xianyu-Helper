@@ -1,0 +1,28 @@
+# Sales Statistics
+
+[中文](销售统计.zh-CN) | English
+
+**Sales Statistics** (`/app/sales`) summarises revenue over a period. It aggregates the orders of accounts owned by the signed-in user; the sidebar entry is shown to every signed-in user, not only administrators.
+
+## Time range
+
+Today, Yesterday, Last 3 days, Last 7 days, Last 30 days, or a custom date range (start and end dates, then *Apply*). Orders are attributed by their **creation time** in the browser's local time zone. "Last 30 days" is labelled "一个月内" in the UI, and Last 7 days is selected by default.
+
+## Metrics
+
+Three figures are shown side by side and are **not netted against each other**:
+
+| Metric | Definition |
+| --- | --- |
+| Sales amount (CNY) | Orders with status shipped + completed |
+| Received payment (CNY) | Orders with status completed |
+| Refunded payment (CNY) | Orders with status cancelled (a cancelled order is treated as refunded) |
+
+Below the cards you get a **daily trend chart** and a **daily detail table** (order count, sales, received, refunded). The empty state means no shipped, completed or cancelled orders exist in the range.
+
+## How amounts are calculated
+
+- Amounts are summed in integer **cents** (no floating-point accumulation) and only converted to yuan for display, so totals and the daily table always agree to the cent. A third decimal place, if the platform ever sends one, is rounded half-up to the cent.
+- A single order amount must be between 0 and **¥10,000,000**. Orders whose stored amount is malformed or above that limit (for example a bad value written by an older version) are **left out of every figure** and are not counted as orders, so one corrupt record can no longer inflate "Refunded payment". New amounts above the limit are rejected when an order is edited, imported or synced.
+
+For revenue, status and product distribution use the [Dashboard](Dashboard).

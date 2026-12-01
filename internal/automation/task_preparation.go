@@ -31,20 +31,15 @@ func (c *Center) resolvePaidTaskOrder(ctx context.Context, task Task) (Task, err
 	if task.ChatID == "" {
 		return task, nil
 	}
-	// isCreated 表示拍下事件；拍下事件没有待发货语义，只允许在订单号和商品都缺失时按近期订单识别重复事件。
-	isCreated := task.TriggerType == TriggerOrderCreated
-	if isCreated && task.ItemID != "" {
+	if task.TriggerType != TriggerOrderCreated {
+		// 付款与砍价阶段事件缺少订单号时不按会话猜测订单：买家加商品也不能唯一确定一笔交易，
+		// 同一买家再次购买同一商品而新订单尚未同步时，旧的待发货订单会被误发卡，已发货旧订单会把新消息误当重复消息收口。
+		// 事件保持订单号缺失，由角色门禁延期等待订单同步；订单同步后的丢消息兜底由待发货扫描负责。
 		return task, nil
 	}
-	if !isCreated {
-		// order 保存按账号、会话以及可选买家和商品条件命中的待发货订单。
-		order, err := c.store.Orders.FindLatestPendingByChat(ctx, task.AccountID, task.ChatID, task.BuyerID, task.ItemID)
-		if err != nil && !errors.Is(err, db.ErrNotFound) {
-			return task, fmt.Errorf("按会话回填自动发货订单: %w", err)
-		}
-		if order != nil {
-			return mergeOrderIntoTask(task, order), nil
-		}
+	if task.ItemID != "" {
+		// 拍下事件已带商品，说明不是只含会话标识的简化事件，不改写。
+		return task, nil
 	}
 	// recent 保存同会话近期已被完整事件处理的订单（如已发货）；简化事件只含会话标识，
 	// 命中后合并订单事实，使后续角色门禁把“订单已不是待发货”判为不可重试并安全收口，而不是反复延期后误报人工处理。
@@ -112,4 +107,16 @@ func mergeOrderIntoTask(task Task, order *db.Order) Task {
 		task.IsBargain = true
 	}
 	return task
+}
+
+// requireReliablePaidQuantity 要求付款发货在执行外部动作前已可靠取得正整数购买数量。
+// 订单详情成功但缺少或无法识别 buyAmount 时，数量不得退化为 1 而少发卡密；返回错误使准备阶段延期重试。
+func requireReliablePaidQuantity(task Task) error {
+	if task.TriggerType != TriggerOrderPaid {
+		return nil
+	}
+	if parsePositiveInt(task.Quantity) <= 0 {
+		return fmt.Errorf("订单 %s 的购买数量缺失或无法识别，暂不自动发货", task.OrderID)
+	}
+	return nil
 }

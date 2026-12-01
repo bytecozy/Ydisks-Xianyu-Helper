@@ -258,10 +258,6 @@ func TestGoofishTransportErrorBeforeWriteIsRejected(t *testing.T) {
 	}
 }
 
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func TestGoofishTokenExpiredIsResignedAndRetried(t *testing.T) {
 	stub := newGoofishStub()
 	stub.handlers[GoofishDownshelfAPI] = func(n int, _ map[string]any, req *http.Request) (*http.Response, error) {

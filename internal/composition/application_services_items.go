@@ -43,7 +43,7 @@ func buildItemBatchServices(dependencies Dependencies, sessionRecovery adapter.S
 		return itemBatchServices{}, fmt.Errorf("构造批量发布 publisher 失败: %w", itemBatchPublisherErr)
 	}
 	// itemBatchRunner、batchRunnerErr 分别保存批量发布 worker 及其必需端口装配错误。
-	itemBatchRunner, batchRunnerErr := adapter.NewItemBatchRunnerApplication(dependencies.ItemDependencies.NewItemBatchRepository(), itemBatchPublisher, publishBatchLease, publishBatchFailure)
+	itemBatchRunner, batchRunnerErr := adapter.NewItemBatchRunnerApplication(adapter.NewNotifyingItemBatchRepository(dependencies.ItemDependencies.NewItemBatchRepository(), dependencies.Notifier, dependencies.Logger), itemBatchPublisher, publishBatchLease, publishBatchFailure)
 	if batchRunnerErr != nil {
 		return itemBatchServices{}, fmt.Errorf("构造批量发布运行器失败: %w", batchRunnerErr)
 	}
@@ -102,6 +102,12 @@ type itemCatalogServices struct {
 	singlePublish *itemapp.Service
 	// goofishItems 是货源台专用商品接口（goofish fork），复用单商品发布端口。
 	goofishItems *adapter.GoofishItemsPort
+	// platformLifecycle 提供商品平台下架等生命周期写操作。
+	platformLifecycle *itemapp.PlatformLifecycleService
+	// stock 提供商品库存读取与修改用例。
+	stock *itemapp.ItemStockService
+	// autoRelist 提供售出后自动上架用例，由运行时付款事件回调使用，不暴露给 HTTP。
+	autoRelist *itemapp.AutoRelistService
 }
 
 // buildItemCatalogServices 构造商品目录和发布服务，并把平台会话恢复回调限制在组合根。
@@ -127,6 +133,26 @@ func buildItemCatalogServices(dependencies Dependencies, sessionRecovery adapter
 	itemPublishPort := dependencies.ItemDependencies.NewItemPublishPort(dependencies.MTopClient, dependencies.Logger, dependencies.UpdateRunningCookie, func(ctx context.Context, cookieID string, err error) bool {
 		return sessionRecovery != nil && sessionRecovery(ctx, cookieID, err)
 	})
+	// itemPlatformLifecycle 复用商品发布端口承载平台下架与响应会话写回。
+	itemPlatformLifecycle, itemPlatformLifecycleErr := itemapp.NewPlatformLifecycleService(itemPublishPort)
+	if itemPlatformLifecycleErr != nil {
+		return itemCatalogServices{}, fmt.Errorf("构造商品平台生命周期服务失败: %w", itemPlatformLifecycleErr)
+	}
+	// itemStock 复用商品发布端口承载库存读取、修改与响应会话写回。
+	itemStock, itemStockErr := itemapp.NewItemStockService(itemPublishPort)
+	if itemStockErr != nil {
+		return itemCatalogServices{}, fmt.Errorf("构造商品库存服务失败: %w", itemStockErr)
+	}
+	// autoRelistRepository、autoRelistRepositoryErr 是自动上架的本地事实仓储及其构造错误。
+	autoRelistRepository, autoRelistRepositoryErr := dependencies.ItemDependencies.NewAutoRelistRepository()
+	if autoRelistRepositoryErr != nil {
+		return itemCatalogServices{}, fmt.Errorf("构造自动上架仓储失败: %w", autoRelistRepositoryErr)
+	}
+	// autoRelist 复用商品发布端口承载自动上架的凭证读取、平台调用与会话写回。
+	autoRelist, autoRelistErr := itemapp.NewAutoRelistService(autoRelistRepository, itemPublishPort, dependencies.Logger)
+	if autoRelistErr != nil {
+		return itemCatalogServices{}, fmt.Errorf("构造自动上架服务失败: %w", autoRelistErr)
+	}
 	// itemCategoryRecommendation 复用商品发布端口承载类目推荐和响应会话写回。
 	itemCategoryRecommendation, itemCategoryRecommendationErr := itemapp.NewCategoryRecommendationService(itemPublishPort)
 	if itemCategoryRecommendationErr != nil {
@@ -145,5 +171,5 @@ func buildItemCatalogServices(dependencies Dependencies, sessionRecovery adapter
 	if itemSinglePublishErr != nil {
 		return itemCatalogServices{}, fmt.Errorf("构造单商品发布服务失败: %w", itemSinglePublishErr)
 	}
-	return itemCatalogServices{catalog: itemCatalog, mutation: itemCatalogMutation, aiSettings: itemAISettings, categoryRecommendation: itemCategoryRecommendation, previewPersistence: itemBatchPreviewPersistence, singlePublish: itemSinglePublish, goofishItems: adapter.NewGoofishItemsPort(itemPublishPort)}, nil
+	return itemCatalogServices{catalog: itemCatalog, mutation: itemCatalogMutation, aiSettings: itemAISettings, categoryRecommendation: itemCategoryRecommendation, previewPersistence: itemBatchPreviewPersistence, singlePublish: itemSinglePublish, goofishItems: adapter.NewGoofishItemsPort(itemPublishPort), platformLifecycle: itemPlatformLifecycle, stock: itemStock, autoRelist: autoRelist}, nil
 }

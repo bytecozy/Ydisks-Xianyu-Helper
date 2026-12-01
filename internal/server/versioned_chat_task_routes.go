@@ -17,6 +17,7 @@ func (s *Server) mountVersionedChatTaskRoutes(r chi.Router) {
 		r.Get("/api/v1/chat/messages", s.listChatMessages)
 		r.Post("/api/v1/chat/messages", s.sendChatMessage)
 		r.Post("/api/v1/chat/images", s.sendChatImage)
+		r.Post("/api/v1/chat/library-images", s.sendChatLibraryImage)
 		r.Get("/api/v1/chat/items", s.listChatItems)
 		r.Post("/api/v1/chat/item-cards", s.sendChatItemCard)
 		r.Post("/api/v1/chat/read", s.markChatRead)
@@ -25,6 +26,7 @@ func (s *Server) mountVersionedChatTaskRoutes(r chi.Router) {
 		r.Post("/api/v1/chat/quick-replies", s.createChatQuickReply)
 		r.Delete("/api/v1/chat/quick-replies/{quick_reply_id}", s.deleteChatQuickReply)
 		r.Get("/api/v1/chat/buyer-notes/{buyer_id}", s.getChatBuyerNote)
+		r.Put("/api/v1/chat/manual-takeover/{cookie_id}", s.updateChatManualTakeover)
 		r.Put("/api/v1/chat/buyer-notes/{buyer_id}", s.saveChatBuyerNote)
 
 		r.Get("/api/v1/account-tasks/{cid}", s.getAccountTaskSettings)

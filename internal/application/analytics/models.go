@@ -71,14 +71,26 @@ type DailyRecord struct {
 	CreatedAt string
 }
 
+// RevenueRecord 是数据库返回的收益汇总原始记录，金额以整数分表示。
+type RevenueRecord struct {
+	// TotalOrders 是统计范围内的去重订单数。
+	TotalOrders int
+	// TotalCents 是统计范围内的订单金额合计（单位：分）。
+	TotalCents int64
+	// UniqueBuyers 是统计范围内的去重买家数。
+	UniqueBuyers int
+	// UniqueItems 是统计范围内的去重商品数。
+	UniqueItems int
+}
+
 // StatusRecord 是数据库按原始状态聚合的结果。
 type StatusRecord struct {
 	// Status 是持久化的订单状态文本或数字码。
 	Status string
 	// Count 是该原始状态对应的去重订单数。
 	Count int
-	// Amount 是该原始状态对应的金额合计。
-	Amount float64
+	// AmountCents 是该原始状态对应的金额合计（单位：分）。
+	AmountCents int64
 }
 
 // CityRecord 是数据库按收货城市聚合的结果。
@@ -87,8 +99,8 @@ type CityRecord struct {
 	City string
 	// Count 是该城市的去重订单数。
 	Count int
-	// Amount 是该城市的金额合计。
-	Amount float64
+	// AmountCents 是该城市的金额合计（单位：分）。
+	AmountCents int64
 }
 
 // ItemRecord 是数据库按商品标识聚合的结果。
@@ -97,10 +109,8 @@ type ItemRecord struct {
 	ItemID string
 	// Count 是该商品的去重订单数。
 	Count int
-	// TotalAmount 是该商品的金额合计。
-	TotalAmount float64
-	// AvgAmount 是该商品的平均金额。
-	AvgAmount float64
+	// TotalCents 是该商品的金额合计（单位：分）；平均金额由应用层按整数分计算。
+	TotalCents int64
 }
 
 // ValidOrderRecord 是有效订单明细所需的非敏感字段。
@@ -183,6 +193,40 @@ type ItemStats struct {
 	AvgAmount float64
 }
 
+// SalesStats 是按时间范围统计销售额、已收货款与退货货款的用例结果。
+// 口径：销售额含已发货与已完成订单；已收货款仅含已完成订单；退货货款仅含已取消订单（用户确认已取消即已退款）。
+// 三项分列展示，互不抵扣；订单按创建时间归入统计区间。
+type SalesStats struct {
+	// SalesAmount 是销售额合计（元），包含已发货与已完成订单的金额。
+	SalesAmount float64
+	// SalesOrders 是计入销售额的订单数。
+	SalesOrders int
+	// ReceivedAmount 是已收货款合计（元），仅包含已完成订单的金额。
+	ReceivedAmount float64
+	// ReceivedOrders 是计入已收货款的订单数。
+	ReceivedOrders int
+	// RefundedAmount 是退货货款合计（元），仅包含已取消订单的金额。
+	RefundedAmount float64
+	// RefundedOrders 是计入退货货款的订单数。
+	RefundedOrders int
+	// Daily 是按用户本地日期聚合的销售额/已收货款/退货货款明细。
+	Daily []SalesDailyStats
+}
+
+// SalesDailyStats 是单个本地日期的销售聚合结果。
+type SalesDailyStats struct {
+	// Date 是用户本地日期。
+	Date string
+	// SalesAmount 是当天销售额合计（元）。
+	SalesAmount float64
+	// ReceivedAmount 是当天已收货款合计（元）。
+	ReceivedAmount float64
+	// RefundedAmount 是当天退货货款合计（元）。
+	RefundedAmount float64
+	// OrderCount 是当天参与统计的订单数。
+	OrderCount int
+}
+
 // ValidOrders 是有效订单分页结果。
 type ValidOrders struct {
 	// Orders 是当前页的有效订单明细。
@@ -229,8 +273,8 @@ type Repository interface {
 	DashboardStats(ctx context.Context, userID int64) (DashboardStats, error)
 	// AvailableCardStock 返回用户启用数据卡密组中的可用卡密行数。
 	AvailableCardStock(ctx context.Context, userID int64) (int64, error)
-	// QueryRevenue 返回收益汇总。
-	QueryRevenue(ctx context.Context, filter Filter) (RevenueStats, error)
+	// QueryRevenue 返回收益汇总原始记录（金额为整数分）。
+	QueryRevenue(ctx context.Context, filter Filter) (RevenueRecord, error)
 	// QueryDaily 返回订单日期聚合所需的原始记录。
 	QueryDaily(ctx context.Context, filter Filter) ([]DailyRecord, error)
 	// QueryStatus 返回订单状态聚合结果。
@@ -243,4 +287,18 @@ type Repository interface {
 	CountValidOrders(ctx context.Context, filter Filter) (int, error)
 	// ListValidOrders 返回有效订单分页明细。
 	ListValidOrders(ctx context.Context, filter Filter, limit, offset int) ([]ValidOrderRecord, error)
+	// QuerySalesDaily 返回销售统计所需的逐单原始记录（订单号、金额、状态、创建时间）；filter.Statuses 由调用方传入销售相关状态集合。
+	QuerySalesDaily(ctx context.Context, filter Filter) ([]SalesDailyRecord, error)
+}
+
+// SalesDailyRecord 是销售按日聚合使用的单订单原始记录。
+type SalesDailyRecord struct {
+	// OrderID 是订单标识，用于按日去重计数。
+	OrderID string
+	// Amount 是数据库中的订单金额文本。
+	Amount string
+	// Status 是持久化的订单状态文本或数字码。
+	Status string
+	// CreatedAt 是数据库中的订单创建时间文本。
+	CreatedAt string
 }

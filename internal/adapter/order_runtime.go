@@ -151,10 +151,28 @@ func (r *OrderRuntime) ConfirmShipment(ctx context.Context, cookieID, orderID st
 
 // consignWithCurrentCookie 使用账号平台凭证确认发货并保存响应 Cookie。
 func (r *OrderRuntime) consignWithCurrentCookie(ctx context.Context, cookieID, orderID string, userID int64) (bool, []string, string, bool, error) {
+	return r.callWithCurrentCookie(ctx, cookieID, userID, "发货", func(requestCtx context.Context, client mtop.Client, cookie string) (bool, []string, string, error) {
+		return client.ConsignContext(requestCtx, cookie, orderID)
+	})
+}
+
+// AdjustPrice 使用当前账号凭证调用平台订单改价接口，并以与确认发货相同的方式保存响应 Cookie。
+// priceCents 是改价后的订单总价（分）；单次调用只对应一次平台改价请求，不在此处重放。
+func (r *OrderRuntime) AdjustPrice(ctx context.Context, cookieID, orderID string, userID int64, priceCents int64) orderapp.AdjustPriceCallResult {
+	// success、messages、runtimeCookie、runtimeCookieChanged、callErr 保存改价结果及凭证变化。
+	success, messages, runtimeCookie, runtimeCookieChanged, callErr := r.callWithCurrentCookie(ctx, cookieID, userID, "改价", func(requestCtx context.Context, client mtop.Client, cookie string) (bool, []string, string, error) {
+		return client.AdjustOrderPriceContext(requestCtx, cookie, orderID, priceCents)
+	})
+	return orderapp.AdjustPriceCallResult{Success: success, Messages: messages, RuntimeCookie: runtimeCookie, RuntimeCookieChanged: runtimeCookieChanged, Err: callErr}
+}
+
+// callWithCurrentCookie 读取并校验账号平台凭证，释放凭证锁后执行一次平台调用，再按凭证指纹条件写回响应 Cookie。
+// action 是写入 Cookie 持久化错误上下文的动作名；call 在锁外执行，不得持有账号凭证锁做外部 I/O。
+func (r *OrderRuntime) callWithCurrentCookie(ctx context.Context, cookieID string, userID int64, action string, call func(context.Context, mtop.Client, string) (bool, []string, string, error)) (bool, []string, string, bool, error) {
 	if r == nil || r.store == nil || r.store.Cookies == nil {
 		return false, nil, "", false, errors.New("订单凭证存储未初始化")
 	}
-	// unlock 保护当前账号凭证读取；平台确认发货开始前必须释放账号锁。
+	// unlock 保护当前账号凭证读取；平台调用开始前必须释放账号锁。
 	unlock := r.store.LockAccountCredentials(cookieID)
 	// detail、loadErr 保存按账号读取的平台运行凭证及错误。
 	detail, loadErr := r.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
@@ -178,13 +196,13 @@ func (r *OrderRuntime) consignWithCurrentCookie(ctx context.Context, cookieID, o
 	if client == nil {
 		return false, nil, "", false, errors.New("MTop 客户端未初始化")
 	}
-	// success、messages、updatedCookies、callErr 保存平台确认发货响应。
-	success, messages, updatedCookies, callErr := client.ConsignContext(requestCtx, detail.Value, orderID)
+	// success、messages、updatedCookies、callErr 保存平台响应。
+	success, messages, updatedCookies, callErr := call(requestCtx, client, detail.Value)
 	// value、valueChanged、handled、persistErr 保存响应 Cookie 会话写回结果。
 	value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, updatedCookies, userID)
 	if persistErr != nil {
 		// wrappedPersistErr 保存包含订单语义的 Cookie 写回错误。
-		wrappedPersistErr := fmt.Errorf("保存发货响应 Cookie Jar: %w", persistErr)
+		wrappedPersistErr := fmt.Errorf("保存%s响应 Cookie Jar: %w", action, persistErr)
 		if callErr != nil {
 			return success, messages, "", false, errors.Join(callErr, wrappedPersistErr)
 		}
@@ -204,89 +222,32 @@ func (r *OrderRuntime) consignWithCurrentCookie(ctx context.Context, cookieID, o
 	return success, messages, "", false, nil
 }
 
-// AdjustOrderPrice 使用当前账号凭证调用平台待付款订单改价（mtop.taobao.idle.trade.user.adjust.price），并保存响应 Cookie。
-// 平台明确的业务或系统错误、会话失效视为未改价；传输中断等无法判断平台是否已执行的错误视为结果不确定。
-func (r *OrderRuntime) AdjustOrderPrice(ctx context.Context, cookieID, orderID string, priceCents int64, userID int64) orderapp.PriceAdjustment {
-	if r == nil || r.store == nil || r.store.Cookies == nil {
-		return orderapp.PriceAdjustment{Err: errors.New("订单凭证存储未初始化")}
-	}
-	if priceCents <= 0 {
-		return orderapp.PriceAdjustment{Err: errors.New("改价金额必须大于 0")}
-	}
-	// unlock 保护当前账号凭证读取；平台改价开始前必须释放账号锁。
-	unlock := r.store.LockAccountCredentials(cookieID)
-	// detail、loadErr 保存按账号读取的平台运行凭证及错误。
-	detail, loadErr := r.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
-	if loadErr != nil {
-		unlock()
-		return orderapp.PriceAdjustment{Err: loadErr}
-	}
-	if detail.UserID != userID {
-		unlock()
-		return orderapp.PriceAdjustment{Err: orderapp.ErrForbidden}
-	}
-	if !hasStoredOrderCredential(detail) {
-		unlock()
-		return orderapp.PriceAdjustment{Err: errors.New("账号 Cookie 为空")}
-	}
-	// requestCtx、session 保存带 Cookie 快照的平台上下文及响应会话。
-	requestCtx, session := withOrderCookieSnapshot(ctx, detail)
-	unlock()
-	// client 保存当前平台调用客户端。
-	client := r.mtopClient()
-	if client == nil {
-		return orderapp.PriceAdjustment{Err: errors.New("MTop 客户端未初始化")}
-	}
-	// success、messages、updatedCookies、callErr 保存平台改价响应。
-	success, messages, updatedCookies, callErr := client.AdjustOrderPriceContext(requestCtx, detail.Value, orderID, priceCents)
-	// value、valueChanged、handled、persistErr 保存响应 Cookie 会话写回结果。
-	value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, updatedCookies, userID)
-	// result 汇总平台结果；Cookie 写回失败不改变平台改价结论。
-	result := orderapp.PriceAdjustment{Success: success, Messages: messages, Err: callErr}
-	if persistErr != nil {
-		result.Err = errors.Join(callErr, fmt.Errorf("保存改价响应 Cookie Jar: %w", persistErr))
-	} else if handled && valueChanged {
-		result.RuntimeCookie, result.RuntimeCookieChanged = value, true
-	}
-	if success || callErr == nil {
-		return result
-	}
-	if mtop.IsSessionExpiredErr(callErr) {
-		return result
-	}
-	if kind, classified := mtop.MTopErrorKindOf(callErr); classified && (kind == mtop.MTopErrorBusiness || kind == mtop.MTopErrorSystem || kind == mtop.MTopErrorTokenExpired) {
-		return result
-	}
-	result.Uncertain = true
-	return result
-}
-
 // orderCloseMTop 是 MTOP 客户端可选实现的卖家关闭订单能力；旧客户端或测试替身未实现时关闭接口返回不可用。
 type orderCloseMTop interface {
 	CloseOrderBySellerContext(ctx context.Context, cookiesStr, orderID string) (bool, []string, string, error)
 }
 
 // CloseOrderBySeller 使用当前账号凭证调用平台卖家关闭订单（mtop.taobao.idle.trade.merchant.close.by.seller），并保存响应 Cookie。
-// 平台明确的业务或系统错误、会话失效视为未改价；传输中断等无法判断平台是否已执行的错误视为结果不确定。
-func (r *OrderRuntime) CloseOrderBySeller(ctx context.Context, cookieID, orderID string, userID int64) orderapp.PriceAdjustment {
+// 平台明确的业务或系统错误、会话失效视为未关闭；传输中断等无法判断平台是否已执行的错误视为结果不确定。
+func (r *OrderRuntime) CloseOrderBySeller(ctx context.Context, cookieID, orderID string, userID int64) orderapp.OrderCloseCallResult {
 	if r == nil || r.store == nil || r.store.Cookies == nil {
-		return orderapp.PriceAdjustment{Err: errors.New("订单凭证存储未初始化")}
+		return orderapp.OrderCloseCallResult{Err: errors.New("订单凭证存储未初始化")}
 	}
-	// unlock 保护当前账号凭证读取；平台改价开始前必须释放账号锁。
+	// unlock 保护当前账号凭证读取；平台关闭订单开始前必须释放账号锁。
 	unlock := r.store.LockAccountCredentials(cookieID)
 	// detail、loadErr 保存按账号读取的平台运行凭证及错误。
 	detail, loadErr := r.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
 	if loadErr != nil {
 		unlock()
-		return orderapp.PriceAdjustment{Err: loadErr}
+		return orderapp.OrderCloseCallResult{Err: loadErr}
 	}
 	if detail.UserID != userID {
 		unlock()
-		return orderapp.PriceAdjustment{Err: orderapp.ErrForbidden}
+		return orderapp.OrderCloseCallResult{Err: orderapp.ErrForbidden}
 	}
 	if !hasStoredOrderCredential(detail) {
 		unlock()
-		return orderapp.PriceAdjustment{Err: errors.New("账号 Cookie 为空")}
+		return orderapp.OrderCloseCallResult{Err: errors.New("账号 Cookie 为空")}
 	}
 	// requestCtx、session 保存带 Cookie 快照的平台上下文及响应会话。
 	requestCtx, session := withOrderCookieSnapshot(ctx, detail)
@@ -294,14 +255,14 @@ func (r *OrderRuntime) CloseOrderBySeller(ctx context.Context, cookieID, orderID
 	// closer 保存当前平台调用客户端的关闭订单能力。
 	closer, available := r.mtopClient().(orderCloseMTop)
 	if !available {
-		return orderapp.PriceAdjustment{Err: orderapp.ErrOrderCloseUnavailable}
+		return orderapp.OrderCloseCallResult{Err: orderapp.ErrOrderCloseUnavailable}
 	}
 	// success、messages、updatedCookies、callErr 保存平台关闭订单响应。
 	success, messages, updatedCookies, callErr := closer.CloseOrderBySellerContext(requestCtx, detail.Value, orderID)
 	// value、valueChanged、handled、persistErr 保存响应 Cookie 会话写回结果。
 	value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, updatedCookies, userID)
 	// result 汇总平台结果；Cookie 写回失败不改变平台关闭结论。
-	result := orderapp.PriceAdjustment{Success: success, Messages: messages, Err: callErr}
+	result := orderapp.OrderCloseCallResult{Success: success, Messages: messages, Err: callErr}
 	if persistErr != nil {
 		result.Err = errors.Join(callErr, fmt.Errorf("保存关闭订单响应 Cookie Jar: %w", persistErr))
 	} else if handled && valueChanged {
@@ -347,12 +308,12 @@ func (r *OrderRuntime) RecordReconciliation(ctx context.Context, orderID, cookie
 	return r.RecordOrderReconciliation(ctx, orderID, cookieID, kind, message)
 }
 
-// ReportPersistenceFailure 记录手动发货本地订单状态持久化失败。
+// ReportPersistenceFailure 记录手动发货、订单改价等平台动作成功后本地订单写入失败。
 func (r *OrderRuntime) ReportPersistenceFailure(orderID string, err error) {
 	if r == nil || err == nil {
 		return
 	}
-	r.logger.Error("更新订单为系统已发货失败", "order_id", orderID, "err", err)
+	r.logger.Error("平台动作成功后写入本地订单失败", "order_id", orderID, "err", err)
 	if r.hooks.ReportPersistenceFailure != nil {
 		r.hooks.ReportPersistenceFailure(orderID, err)
 	}
@@ -415,6 +376,21 @@ func (r *OrderRuntime) FetchOrderDetail(ctx context.Context, detail *orderapp.Pl
 // detail 中的明文凭证只用于平台请求；返回值保留已抓订单和 Cookie 更新，只有分页完整结束才返回 nil 错误。
 // SellerID 仅声明每页实际请求共同使用的 unb，缺失时为空；身份冲突及中途失败均不得用于落库或软删除。
 func (r *OrderRuntime) FetchSoldOrders(ctx context.Context, detail *orderapp.PlatformRuntimeData) (orderapp.RefreshSoldFetchResult, error) {
+	return r.fetchSoldOrders(ctx, detail, nil)
+}
+
+// FetchSoldOrdersPaged 与 FetchSoldOrders 使用同一分页与身份校验，但每取得并校验一页就交给 onPage 提交，不累积订单。
+// onPage 在平台请求之外被调用，返回错误会立即终止后续分页；已提交页保留，调用方据此禁止缺失订单清理。
+// 返回值只携带最终身份与 Cookie 状态；onPage 不能为空。
+func (r *OrderRuntime) FetchSoldOrdersPaged(ctx context.Context, detail *orderapp.PlatformRuntimeData, onPage orderapp.RefreshSoldPageHandler) (orderapp.RefreshSoldFetchResult, error) {
+	if onPage == nil {
+		return orderapp.RefreshSoldFetchResult{}, errors.New("订单列表分页处理器不能为空")
+	}
+	return r.fetchSoldOrders(ctx, detail, onPage)
+}
+
+// fetchSoldOrders 是两种读取方式的共同实现：onPage 为空时累积全部订单返回，否则逐页回调并只返回最终状态。
+func (r *OrderRuntime) fetchSoldOrders(ctx context.Context, detail *orderapp.PlatformRuntimeData, onPage orderapp.RefreshSoldPageHandler) (orderapp.RefreshSoldFetchResult, error) {
 	// client 固定本次同步的平台客户端，身份检查与分页调用使用同一实例。
 	client := r.mtopClient()
 	// fetcher、available 保存订单列表接口实现及其可用状态。
@@ -425,9 +401,9 @@ func (r *OrderRuntime) FetchSoldOrders(ctx context.Context, detail *orderapp.Pla
 	if detail == nil {
 		return orderapp.RefreshSoldFetchResult{}, errors.New("订单列表请求缺少账号凭证")
 	}
-	// requestCtx、session 保存带 Cookie 快照的平台上下文及响应会话。
-	requestCtx, session := withOrderCookieSnapshot(ctx, platformRuntimeDataForOrder(detail))
-	// orders 保存跨分页累积的平台订单。
+	// requestCtx、session 保存带 Cookie 快照的平台上下文及响应会话；分页读取属于后台批量访问，使用更长的账号级请求间隔。
+	requestCtx, session := withOrderCookieSnapshot(mtop.WithBackgroundPacing(ctx), platformRuntimeDataForOrder(detail))
+	// orders 保存跨分页累积的平台订单；逐页提交模式下保持为空。
 	orders := make([]orderapp.RefreshSoldOrder, 0)
 	// sellerID 保存已观察到的请求 UID，identityComplete 要求每一页都具备可验证的相同身份。
 	sellerID, identityComplete := "", true
@@ -454,21 +430,33 @@ func (r *OrderRuntime) FetchSoldOrders(ctx context.Context, detail *orderapp.Pla
 		if page == nil {
 			return orderapp.RefreshSoldFetchResult{Orders: orders, CookieUpdate: orderCookieUpdate(detail, session)}, errors.New("订单列表接口未返回结果")
 		}
+		// pageOrders 保存本页转换后的订单；整页通过结构校验后才可累积或提交。
+		pageOrders := make([]orderapp.RefreshSoldOrder, 0, len(page.Items))
 		// remote 是当前平台订单列表项。
 		for _, remote := range page.Items {
 			if strings.TrimSpace(remote.OrderID) == "" {
 				return orderapp.RefreshSoldFetchResult{Orders: orders, CookieUpdate: orderCookieUpdate(detail, session)}, fmt.Errorf("订单列表第 %d 页存在缺失订单号的条目，分页不完整", pageNumber)
 			}
-			orders = append(orders, orderapp.RefreshSoldOrder{OrderID: remote.OrderID, ItemID: remote.ItemID, BuyerID: remote.BuyerID, CreatedAt: remote.CreatedAt, OrderStatus: orderapp.NormalizeOrderStatus(remote.OrderStatus), Quantity: remote.Quantity, Amount: remote.Amount, ReceiverName: remote.ReceiverName, ReceiverPhone: remote.ReceiverPhone, ReceiverAddr: remote.ReceiverAddr, ReceiverCity: remote.ReceiverCity, IsBargain: remote.IsBargain})
+			pageOrders = append(pageOrders, orderapp.RefreshSoldOrder{OrderID: remote.OrderID, ItemID: remote.ItemID, BuyerID: remote.BuyerID, CreatedAt: remote.CreatedAt, OrderStatus: orderapp.NormalizeOrderStatus(remote.OrderStatus), Quantity: remote.Quantity, Amount: remote.Amount, ReceiverName: remote.ReceiverName, ReceiverPhone: remote.ReceiverPhone, ReceiverAddr: remote.ReceiverAddr, ReceiverCity: remote.ReceiverCity, IsBargain: remote.IsBargain})
+		}
+		if page.NextPage && len(page.Items) == 0 {
+			return orderapp.RefreshSoldFetchResult{Orders: append(orders, pageOrders...), CookieUpdate: orderCookieUpdate(detail, session)}, fmt.Errorf("订单列表第 %d 页为空页但 nextPage 为真，分页不完整", pageNumber)
+		}
+		// pageSellerID 只在此前每页身份都完整时才声明，任一页缺失身份后禁止后续页做跨账号归属修复。
+		pageSellerID := sellerID
+		if !identityComplete {
+			pageSellerID = ""
+		}
+		if onPage != nil {
+			// handlerErr 是调用方提交本页的错误；非空时终止后续分页，已提交页由调用方保留。
+			if handlerErr := onPage(ctx, orderapp.RefreshSoldPage{SellerID: pageSellerID, Orders: pageOrders, CookieUpdate: orderCookieUpdate(detail, session)}); handlerErr != nil {
+				return orderapp.RefreshSoldFetchResult{SellerID: pageSellerID, CookieUpdate: orderCookieUpdate(detail, session)}, handlerErr
+			}
+		} else {
+			orders = append(orders, pageOrders...)
 		}
 		if !page.NextPage {
-			if !identityComplete {
-				sellerID = ""
-			}
-			return orderapp.RefreshSoldFetchResult{SellerID: sellerID, Orders: orders, CookieUpdate: orderCookieUpdate(detail, session)}, nil
-		}
-		if len(page.Items) == 0 {
-			return orderapp.RefreshSoldFetchResult{Orders: orders, CookieUpdate: orderCookieUpdate(detail, session)}, fmt.Errorf("订单列表第 %d 页为空页但 nextPage 为真，分页不完整", pageNumber)
+			return orderapp.RefreshSoldFetchResult{SellerID: pageSellerID, Orders: orders, CookieUpdate: orderCookieUpdate(detail, session)}, nil
 		}
 	}
 	return orderapp.RefreshSoldFetchResult{Orders: orders, CookieUpdate: orderCookieUpdate(detail, session)}, fmt.Errorf("订单列表达到 %d 页上限但 nextPage 为真，分页不完整", orderRuntimeMaxSoldOrderPages)
@@ -663,3 +651,4 @@ const orderRuntimeMaxSoldOrderPages = 100
 // 确保订单运行时覆盖手动发货和订单刷新应用层端口。
 var _ orderapp.ManualShipRuntime = (*OrderRuntime)(nil)
 var _ orderapp.RefreshRuntime = (*OrderRuntime)(nil)
+var _ orderapp.AdjustPriceRuntime = (*OrderRuntime)(nil)

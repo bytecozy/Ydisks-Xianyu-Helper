@@ -1,0 +1,255 @@
+# 命令清单
+
+`ydxianyu-cli help` 的输出是权威来源。`*` 表示需要 `--yes`；方括号内是需要的权限。
+
+```text
+ydxianyu-cli：Ydisks 闲鱼助手管理命令行
+
+配置: YDXIANYU_URL、YDXIANYU_TOKEN 环境变量，或 auth login [--url 地址]（终端中按提示粘贴令牌，也可用 < 令牌文件）
+全局: --format json|table  --url 地址  --yes（确认危险操作）
+退出码: 0 成功，1 失败，2 用法错误，3 需要 --yes，4 风控或登录失效（必须停止）
+
+命令（* 表示需要 --yes）:
+  version                                   显示 CLI 版本（不访问服务端）
+  auth login                                保存访问令牌（终端提示输入或标准输入）
+  events verify --timestamp T --signature S  校验事件签名（报文走标准输入）
+  api <METHOD> <path> [--file body.json]    直接调用管理 API（非 GET 需要 --yes）
+  auth status
+      查看当前令牌的前缀、权限和写预算 [任意]
+  accounts list
+      账号列表 [accounts:read]
+  accounts status
+      账号在线状态 [accounts:read]
+  accounts get <cid>
+      单个账号摘要 [accounts:read]
+  orders list [--cookie_id] [--status] [--search] [--page] [--page_size]
+      订单分页列表 [orders:read]
+  orders get <order_id>
+      订单详情 [orders:read]
+  chat sessions [--account_id] [--cursor] [--stored_cursor] [--limit]
+      会话列表（需要 --account_id） [chat:read]
+  chat messages [--account_id] [--chat_id] [--cursor] [--before_id] [--limit]
+      会话消息（需要 --account_id --chat_id） [chat:read]
+* chat send --account_id --chat_id --peer_user_id --text [--item_id]
+      向买家发送一条文字消息 [chat:send]
+  chat takeover <cookie_id> [--minutes] [--scope] [--merge_seconds]
+      调整账号级人工介入暂停设置 [chat:takeover]
+  items list [--cookie_id]
+      本地商品列表 [items:read]
+  items get <cookie_id> <item_id>
+      商品详情 [items:read]
+* items publish
+      发布单个商品（--field k=v --attach images=文件） [items:publish]
+* items unpublish <cookie_id> <item_id>
+      平台下架一个商品 [items:unpublish]
+  items category --cookie_id --keyword
+      推荐发布类目（会请求一次闲鱼） [items:read]
+  items batch preview
+      上传表格预览批量铺货（--attach file=表格） [items:publish]
+* items batch start --file F
+      启动已预览的批次 [items:publish]
+  items batch list [--limit]
+      批次列表 [items:read]
+  items batch get <batch_id>
+      批次进度 [items:read]
+* items batch cancel <batch_id>
+      取消批次 [items:publish]
+* items batch retry-failed <batch_id>
+      重试批次失败行 [items:publish]
+  items ai-settings get <cookie_id> <item_id>
+      读取商品 AI 设置 [replies:manage]
+  items ai-settings set <cookie_id> <item_id> --file F
+      保存商品 AI 设置 [replies:manage]
+  replies keywords list <cid>
+      关键词规则列表 [replies:manage]
+  replies keywords add <cid> --file F
+      新增关键词规则 [replies:manage]
+  replies keywords update <cid> <id> --file F
+      修改关键词规则 [replies:manage]
+* replies keywords delete <cid> <id>
+      删除关键词规则 [replies:manage]
+  replies greetings list [--cookie_id]
+      商品首次回复列表 [replies:manage]
+  replies greetings add --file F
+      新增商品首次回复 [replies:manage]
+  replies greetings update <id> --file F
+      修改商品首次回复 [replies:manage]
+* replies greetings delete <id>
+      删除商品首次回复 [replies:manage]
+  replies default get <cid>
+      读取默认回复 [replies:manage]
+  replies default set <cid> --file F
+      保存默认回复 [replies:manage]
+  automation issues
+      待处理的自动化异常 [automation:read]
+  automation audit [--cookie_id] [--status] [--trigger_type] [--run_id] [--search] [--page] [--page_size]
+      自动化审计记录 [automation:read]
+* automation resolve run <run_id> [--file F]
+      处理一条异常运行 [automation:manage]
+* automation resolve task <task_id> [--file F]
+      处理一条待定任务 [automation:manage]
+  automation rules list [--page] [--page_size] [--cookie_id] [--trigger_type] [--enabled] [--search]
+      自动化规则列表 [automation:read]
+  automation rules create --file F
+      新建自动化规则 [automation:manage]
+  automation rules update <rule_id> --file F
+      修改自动化规则 [automation:manage]
+* automation rules delete <rule_id>
+      删除自动化规则 [automation:manage]
+  automation templates list
+      发货模板列表 [automation:read]
+  automation templates get <template_id>
+      发货模板详情 [automation:read]
+  automation templates create --file F
+      新建发货模板 [automation:manage]
+  automation templates update <template_id> --file F
+      修改发货模板 [automation:manage]
+* automation templates delete <template_id>
+      删除发货模板 [automation:manage]
+  automation tasks get <cid>
+      账号任务设置 [automation:read]
+  automation tasks set <cid> --file F
+      保存账号任务设置 [automation:manage]
+  automation tasks runs <cid>
+      账号任务运行记录 [automation:read]
+* automation tasks run <cid> --task_type
+      立即执行评价或擦亮（会请求闲鱼；--task_type auto_rate|auto_polish） [automation:manage]
+```
+
+`events verify` 的签名密钥读取环境变量 `YDXIANYU_EVENT_SECRET`，也可以用 `--secret-file <文件>` 指定（优先于环境变量）。
+
+`auth login` 保存的配置位于 `$XDG_CONFIG_HOME/ydxianyu-cli/config.json`（未设置时为 `~/.config/ydxianyu-cli/config.json`），Windows 为 `%AppData%\ydxianyu-cli\config.json`；环境变量 `YDXIANYU_CONFIG` 可指定其他路径。
+
+默认输出服务端原始 JSON；加 `--format table` 便于阅读。`--file -` 从标准输入读 JSON。
+
+## 请求体示例
+
+字段的完整定义以仓库 `api/openapi.yaml` 为准。修改类接口通常需要完整对象：先读取现状，改动后整体提交。
+
+发送消息：
+
+```bash
+ydxianyu-cli chat send --account_id A --chat_id C --peer_user_id U --text '您好，在的。'
+```
+
+新增关键词规则：
+
+```bash
+ydxianyu-cli replies keywords add <账号> --file - <<'JSON'
+{"keyword":"发货","expressions":["发货","多久到"],"match_type":"contains","reply":"付款后系统自动发货。","item_id":"","item_ids":[],"type":"text","image_url":"","notify_manual":false}
+JSON
+```
+
+默认回复：
+
+```json
+{"enabled":true,"reply_content":"您好，稍后回复您。","reply_image_url":"","reply_once":true}
+```
+
+发布单个商品（先预演，价格单位为元）：
+
+```bash
+ydxianyu-cli items publish \
+  --field cookie_id=A --field title='标题' --field description='描述' \
+  --field price=9.90 --field original_price=19.90 --field quantity=1 \
+  --field postage_mode=<邮费模式> --field postage=0 \
+  --attach images=./1.jpg
+```
+
+`postage_mode` 取值：`free` 包邮、`distance` 按距离计费、`fixed` 固定邮费（`postage` 填金额）、`none` 无需邮寄；省略按 `free`，其他取值会被拒绝。多规格字段（`item_properties`、`item_sku_list`）见 `api/openapi.yaml` 的 `ItemPublishRequest`；不确定时让人工在网页端确认。
+
+批量上架分两步，预览结果经人工确认后再启动：
+
+```bash
+ydxianyu-cli items batch preview --field default_cookie_id=A --attach file=./items.xlsx
+echo '{"preview_id":"<预览返回的 ID>"}' | ydxianyu-cli items batch start --file - --yes
+ydxianyu-cli items batch get <batch_id>
+```
+
+预览还接受 `--attach images_zip=图片.zip`、`--field publish_interval_seconds=5`（1 到 3600），表格行没有类目时用 `--field fallback_category_id=…`、`fallback_category_name=…`、`fallback_channel_category_id=…` 兜底。
+
+### 批量表格
+
+支持 `.xlsx` 与 `.csv`，不支持 `.xls`。第一行是表头，中文名与英文名等价：
+
+| 表头 | 说明 |
+| --- | --- |
+| `账号ID` / `cookie_id` | 省略时用 `default_cookie_id` |
+| `标题` / `title`、`价格` / `price` | 必填，价格单位为元 |
+| `描述` / `description`、`原价` / `original_price`、`库存` / `quantity` | 可选 |
+| `邮费模式` / `postage_mode`、`邮费` / `postage` | 取值同单品发布 |
+| `图片` / `images` | 图片压缩包内的路径或图片网址 |
+| `类目ID`、`类目名称`、`频道类目ID`、`淘宝类目ID` | 填写时前三项必须同时填写 |
+| `付款发货启用`、`付款发货内容` | 内容格式：`卡密组ID:每件份数:延迟秒` 或 `T模板ID:延迟秒`，多项用分号分隔 |
+| `评价赠品启用`、`评价赠品内容` | 格式同上 |
+| `求评价启用`、`求评价等待小时`、`求评价文案`、`求评价最多次数`、`求评价延迟秒` | 超时未评价提醒 |
+| `变量.<key>` | 模板里的 `{{custom.<key>}}` |
+| `模板卡密.<key>` | 模板里的 `{{cards.<key>}}`，值为 `卡密组ID:每件份数` |
+
+启用开关填 `是`、`开启`、`true` 或 `1`。
+
+## 发货模板与自动化规则
+
+模板可用变量：`{{order_id}}`、`{{buyer_nickname}}`、`{{buyer_id}}`、`{{card_name}}`、`{{cards.<key>}}`、`{{custom.<key>}}`；整条消息写 `{{library_image:图片ID}}` 表示发送资源库图片。
+
+<!-- example:template -->
+```json
+{"name":"发码模板","enabled":true,"messages":[{"content":"订单 {{order_id}} 的兑换码：{{cards.code}}"}]}
+```
+
+引用模板的规则要为每个 `{{cards.<key>}}` 绑定卡密组。示例中的 `ACCOUNT`、`ITEM` 和数字 ID 换成实际值：
+
+<!-- example:rule -->
+```json
+{"cookie_id":"ACCOUNT","item_id":"ITEM","name":"付款发码","trigger_type":"order_paid","enabled":true,"priority":100,"config_json":"{}","actions":[{"action_type":"send_template","delivery_template_id":1,"template_bindings":[{"key":"code","card_id":1,"delivery_count":1}],"delivery_count":1,"enabled":true,"sort_order":0,"config_json":"{}"}]}
+```
+
+- `trigger_type`：`order_paid`、`order_created`、`buyer_reviewed`、`review_missing_timeout`，其他取值会被拒绝。砍价订单的发货用 `order_paid`，不需要也不能为“待刀成”阶段单独建规则。
+- `action_type`：`send_card`、`send_template`、`send_text`、`confirm_shipment`、`adjust_price`、`send_review_copy`。
+- 不限定商品的 `order_paid` 规则必须在 `config_json` 里写 `{"allow_all_items":true}`，先向人工确认。
+- 修改规则时读出现有对象，改动后整体提交；绑定里的 `variable_key` 与 `key` 等价。
+
+处理异常运行（先看 `automation issues` 返回的 `allowed_resolutions`）：
+
+```bash
+echo '{"resolution":"cancel"}' | ydxianyu-cli automation resolve run <run_id> --file -
+echo '{"resolution":"dismiss"}' | ydxianyu-cli automation resolve task <task_id> --file -
+```
+
+`resolve task` 只适用于进入死信（`dead_letter`）的待定任务。
+
+## 没有专用命令的接口
+
+以下接口对访问令牌开放，用 `ydxianyu-cli api <METHOD> <path> [--file body.json]` 调用；非 GET 需要 `--yes`。请求体见 `api/openapi.yaml`。
+
+| 方法 | 路径 | 权限 |
+| --- | --- | --- |
+| GET | `/api/v1/accounts` | `accounts:read` |
+| GET | `/api/v1/chat/buyer-notes/{buyer_id}` | `chat:read` |
+| GET | `/api/v1/chat/items` | `chat:read` |
+| GET | `/api/v1/chat/quick-replies` | `chat:read` |
+| GET | `/api/v1/items/cookie/{cookie_id}` | `items:read` |
+| POST | `/api/v1/items/get-all-from-account` | `items:read` |
+| POST | `/api/v1/items/get-by-page` | `items:read` |
+| GET | `/api/v1/items/publish-batches/{batch_id}/result.csv` | `items:read` |
+| GET | `/api/v1/agent-replies/{cookie_id}` | `replies:manage` |
+| PUT | `/api/v1/agent-replies/{cookie_id}` | `replies:manage` |
+| POST | `/api/v1/agent-replies/{cookie_id}/test` | `replies:manage` |
+| GET | `/api/v1/default-replies` | `replies:manage` |
+| GET | `/api/v1/default-replies/list` | `replies:manage` |
+| DELETE | `/api/v1/default-replies/{cid}` | `replies:manage` |
+| POST | `/api/v1/default-replies/{cid}/clear-records` | `replies:manage` |
+| POST | `/api/v1/reply-rules/greetings/clear-records/{cookie_id}` | `replies:manage` |
+| GET | `/api/v1/reply-rules/items` | `replies:manage` |
+| GET | `/api/v1/reply-rules/items/{cookie_id}/{item_id}` | `replies:manage` |
+| PUT | `/api/v1/reply-rules/items/{cookie_id}/{item_id}` | `replies:manage` |
+| DELETE | `/api/v1/reply-rules/items/{cookie_id}/{item_id}` | `replies:manage` |
+| GET | `/api/v1/reply-rules/{cid}` | `replies:manage` |
+| POST | `/api/v1/reply-rules/{cid}` | `replies:manage` |
+| DELETE | `/api/v1/reply-rules/{cid}/index/{index}` | `replies:manage` |
+| GET | `/api/v1/reply-rules/{cid}/items` | `replies:manage` |
+| GET | `/api/v1/settings/ai-reply` | `replies:manage` |
+| GET | `/api/v1/settings/ai-reply/{cookie_id}` | `replies:manage` |
+| PUT | `/api/v1/settings/ai-reply/{cookie_id}` | `replies:manage` |
+
+其中 `get-all-from-account` 与 `get-by-page` 会访问闲鱼，见 `SKILL.md`。

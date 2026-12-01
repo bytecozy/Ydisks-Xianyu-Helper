@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"xianyu-go/internal/agentevent"
 	"xianyu-go/internal/db"
 	"xianyu-go/internal/logsafe"
 	"xianyu-go/internal/netguard"
@@ -43,9 +45,19 @@ const (
 	// EventManualInterventionRequired 表示自动化已停止且必须由用户人工判断或处理。
 	EventManualInterventionRequired = "manual_intervention_required"
 	EventSystemError                = "system_error"
+	// EventChatManualRequested 表示买家消息命中“通知人工”关键词规则，需要人工客服接手会话。
+	EventChatManualRequested = "chat_manual_requested"
+	// EventChatMessageReceived 表示买家发来新消息；它只用于消息提醒，不参与自动回复或交易门控。
+	EventChatMessageReceived = "chat_message_received"
 	// legacyNotifierOperationTimeout 是兼容无 Context 通知与等待入口的最长数据库或网络预算。
 	legacyNotifierOperationTimeout = 10 * time.Second
 )
+
+// Options 是通知器的构造期可选配置；所有字段在构造完成后只读，不支持运行时修改。
+type Options struct {
+	// PublicBaseURL 是用户访问管理后台的对外根地址，用于生成消息通知中的查看链接；空值表示不生成链接。
+	PublicBaseURL string
+}
 
 // NotificationEvent 是一条可被渠道订阅过滤的通知事件。
 type NotificationEvent struct {
@@ -53,9 +65,13 @@ type NotificationEvent struct {
 	Type      string
 	Level     string
 	Title     string
-	Body      string
-	Fields    map[string]string
-	Time      time.Time
+	// Outcome 是通知标题中的结果后缀（“成功”或“失败”）；为空表示该类事件没有成败语义。
+	Outcome string
+	Body    string
+	Fields  map[string]string
+	Time    time.Time
+	// Ref 是 Agent 事件回查用的业务标识；人工通知渠道不使用。
+	Ref map[string]string
 	// SubscriptionFallbackTypes 保存兼容旧订阅配置的候选类别；只参与渠道过滤，不改变实际入队类别和通知展示。
 	SubscriptionFallbackTypes []string
 }
@@ -69,6 +85,8 @@ type Notifier struct {
 	started    atomic.Bool
 	workers    sync.WaitGroup
 	done       chan struct{}
+	// publicBaseURL 是已去除首尾空白和尾部斜杠的管理后台对外根地址；为空表示消息通知不生成查看链接。
+	publicBaseURL string
 }
 
 // newOutboundHTTPClient 用于本次流程后续判断的newOutboundHTTPClient
@@ -77,22 +95,35 @@ var newOutboundHTTPClient = func() *http.Client { return netguard.ConfiguredHTTP
 // dialPublicSMTP 用于本次流程后续判断的dialPublicSMTP
 var dialPublicSMTP = netguard.DialPublicContext
 
-// New 构造。
+// New 构造不带可选配置的通知器，保持旧调用方签名不变。
 func New(cookieID string, store *db.Store, logger *slog.Logger) *Notifier {
-	return NewWithRepository(cookieID, newStoreRepository(cookieID, store), logger)
+	return NewWithOptions(cookieID, store, logger, Options{})
 }
 
-// NewWithRepository 使用通知器所需的窄 repository 构造通知器。
+// NewWithOptions 使用构造期配置创建通知器；store 与 options 只在构造阶段读取，后续不再变化。
+func NewWithOptions(cookieID string, store *db.Store, logger *slog.Logger, options Options) *Notifier {
+	return newNotifier(cookieID, newStoreRepository(cookieID, store), logger, options)
+}
+
+// NewWithRepository 使用通知器所需的窄 repository 构造不带可选配置的通知器。
 func NewWithRepository(cookieID string, repository Repository, logger *slog.Logger) *Notifier {
+	return newNotifier(cookieID, repository, logger, Options{})
+}
+
+// newNotifier 统一初始化通知器并归一化对外基础地址，避免各构造入口重复处理配置。
+func newNotifier(cookieID string, repository Repository, logger *slog.Logger, options Options) *Notifier {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// publicBaseURL 去掉调用方可能携带的首尾空白和尾部斜杠，保证与固定路径拼接时不会产生双斜杠。
+	publicBaseURL := strings.TrimRight(strings.TrimSpace(options.PublicBaseURL), "/")
 	return &Notifier{
-		cookieID:   cookieID,
-		repository: repository,
-		logger:     logger.With("account", cookieID, "subsys", "notify"),
-		httpc:      newOutboundHTTPClient(),
-		done:       make(chan struct{}),
+		cookieID:      cookieID,
+		repository:    repository,
+		logger:        logger.With("account", cookieID, "subsys", "notify"),
+		httpc:         newOutboundHTTPClient(),
+		done:          make(chan struct{}),
+		publicBaseURL: publicBaseURL,
 	}
 }
 
@@ -157,6 +188,7 @@ func (n *Notifier) NotifyDelivery(accountID, buyerName, buyerID, itemID, message
 		Type:      EventManualDeliveryResult,
 		Level:     "info",
 		Title:     "自动发货通知",
+		Outcome:   messageOutcome(message),
 		Body:      message,
 		Fields: map[string]string{
 			"买家":   fmt.Sprintf("%s (ID: %s)", buyerName, buyerID),
@@ -165,6 +197,38 @@ func (n *Notifier) NotifyDelivery(accountID, buyerName, buyerID, itemID, message
 			"结果":   message,
 		},
 	})
+}
+
+// NotifyChatMessage 将一条首次成功落库的买家新消息交给通知渠道。
+// accountName 为空时回退 accountID；preview 是消息展示摘要，图片、商品卡片等非文本类型会被替换为类型说明。
+// messageKey 是平台消息键，非空时生成稳定幂等键，避免同一消息重复投递；ctx 是渠道查询和 outbox 入队的生命周期边界。
+func (n *Notifier) NotifyChatMessage(ctx context.Context, accountID, accountName, chatID, peerName, peerID, itemID, messageType, preview, messageKey string) {
+	// fields 汇总通知展示所需的非敏感字段；查看链接只在构造期配置了对外基础地址时加入。
+	fields := map[string]string{
+		"账号名称": fallback(strings.TrimSpace(accountName), accountID),
+		"会话用户": chatPeerLabel(peerName, peerID),
+		"商品ID": strings.TrimSpace(itemID),
+		"消息类型": chatMessageTypeLabel(messageType),
+		"消息摘要": chatMessagePreview(messageType, preview),
+	}
+	if n != nil && n.publicBaseURL != "" {
+		fields["查看链接"] = n.chatMessageURL(accountID, chatID)
+	}
+	// idempotencyKey 只绑定真实平台消息键；缺失时保持空值，由调用方接受普通去重语义。
+	idempotencyKey := ""
+	// key 是去除空白后的平台消息键，用于判断是否需要生成稳定投递键。
+	if key := strings.TrimSpace(messageKey); key != "" {
+		idempotencyKey = "chat-message:" + key
+	}
+	n.notifyEvent(ctx, NotificationEvent{
+		AccountID: accountID,
+		Type:      EventChatMessageReceived,
+		Level:     "info",
+		Title:     "收到买家消息",
+		Body:      "有新消息，请打开管理后台查看。",
+		Fields:    fields,
+		Ref:       map[string]string{"chat_id": chatID, "item_id": itemID, "buyer_id": peerID},
+	}, idempotencyKey)
 }
 
 // NotifyAutomationRun 将一个自动化运行的终态通知持久化到 outbox。
@@ -182,14 +246,44 @@ func (n *Notifier) NotifyAutomationRunForTrigger(ctx context.Context, triggerTyp
 
 // notifyAutomationRun 统一处理自动化终态通知的输入校验、格式化和幂等入队。
 func (n *Notifier) notifyAutomationRun(ctx context.Context, eventType string, runID int64, accountID, buyerID, itemID, status, message, chatID string) {
+	// event、idempotencyKey、ok 保存构造出的通知事件、稳定幂等键及入参是否有效。
+	event, idempotencyKey, ok := n.automationRunEvent(eventType, runID, accountID, buyerID, itemID, status, message, chatID)
+	if !ok {
+		return
+	}
+	n.notifyEvent(ctx, event, idempotencyKey)
+}
+
+// PrepareAutomationRunOutbox 只计算自动化运行终态通知应写入的 outbox 记录，不执行任何写入。
+// 调用方（数据库仓储）必须在推进业务状态的同一事务内写入这些记录，使「状态变化」与「通知」要么同时生效、要么同时不生效。
+// 没有启用渠道、订阅不匹配或入参无效时返回空切片；渠道查询失败返回错误，调用方应放弃本轮并稍后重试。
+func (n *Notifier) PrepareAutomationRunOutbox(ctx context.Context, triggerType string, runID int64, accountID, buyerID, itemID, status, message, chatID string) ([]db.NotificationOutboxInput, error) {
+	// event、idempotencyKey、ok 保存构造出的通知事件、稳定幂等键及入参是否有效。
+	event, idempotencyKey, ok := n.automationRunEvent(automationEventType(triggerType), runID, accountID, buyerID, itemID, status, message, chatID)
+	if !ok || n.repository == nil || ctx == nil {
+		return nil, nil
+	}
+	if event.Time.IsZero() {
+		event.Time = time.Now()
+	}
+	// eligible、err 保存订阅匹配的渠道及渠道查询错误。
+	eligible, err := n.eligibleChannels(ctx, event)
+	if err != nil {
+		return nil, err
+	}
+	return buildOutboxMessages(eligible, event, idempotencyKey), nil
+}
+
+// automationRunEvent 校验输入并构造自动化终态通知事件及其稳定幂等键；ok 为 false 表示输入无效应被忽略。
+func (n *Notifier) automationRunEvent(eventType string, runID int64, accountID, buyerID, itemID, status, message, chatID string) (event NotificationEvent, idempotencyKey string, ok bool) {
 	if n == nil || runID <= 0 || strings.TrimSpace(status) == "" {
 		if n != nil && n.logger != nil {
 			n.logger.Warn("忽略无效的自动化终态通知", "run_id", runID, "account_id", accountID, "status", status)
 		}
-		return
+		return NotificationEvent{}, "", false
 	}
 	// idempotencyKey 绑定自动化运行主键与终态，避免恢复扫描或状态收口重试创建新 outbox 消息。
-	idempotencyKey := fmt.Sprintf("automation-run:%d:%s", runID, strings.TrimSpace(status))
+	idempotencyKey = fmt.Sprintf("automation-run:%d:%s", runID, strings.TrimSpace(status))
 	// notificationType、notificationLevel、notificationTitle 和 fallbackTypes 共同区分普通终态与必须人工介入的终态。
 	notificationType, notificationLevel, notificationTitle := eventType, "info", "自动化运行通知"
 	// fallbackTypes 保存人工处理终态原本所属的自动化类别，兼容现有渠道订阅。
@@ -198,11 +292,12 @@ func (n *Notifier) notifyAutomationRun(ctx context.Context, eventType string, ru
 		notificationType, notificationLevel, notificationTitle = EventManualInterventionRequired, "critical", "自动化需要人工处理"
 		fallbackTypes = []string{eventType}
 	}
-	n.notifyEvent(ctx, NotificationEvent{
+	return NotificationEvent{
 		AccountID: accountID,
 		Type:      notificationType,
 		Level:     notificationLevel,
 		Title:     notificationTitle,
+		Outcome:   statusOutcome(status),
 		Body:      message,
 		Fields: map[string]string{
 			"买家":   fmt.Sprintf("(ID: %s)", buyerID),
@@ -211,7 +306,8 @@ func (n *Notifier) notifyAutomationRun(ctx context.Context, eventType string, ru
 			"结果":   message,
 		},
 		SubscriptionFallbackTypes: fallbackTypes,
-	}, idempotencyKey)
+		Ref:                       map[string]string{"run_id": strconv.FormatInt(runID, 10), "status": strings.TrimSpace(status), "item_id": itemID, "buyer_id": buyerID, "chat_id": chatID},
+	}, idempotencyKey, true
 }
 
 // NotifyManualIntervention 将没有 automation_run 主键的自动化异常按稳定业务键写入人工处理通知。
@@ -239,6 +335,7 @@ func (n *Notifier) NotifyManualIntervention(ctx context.Context, triggerType, ac
 			"原因":   fallback(reason, "执行结果无法确认"),
 		},
 		SubscriptionFallbackTypes: []string{sourceEventType},
+		Ref:                       map[string]string{"order_id": orderID, "item_id": itemID, "buyer_id": buyerID, "chat_id": chatID},
 	}, strings.TrimSpace(idempotencyKey))
 }
 
@@ -299,46 +396,18 @@ func (n *Notifier) notifyEvent(ctx context.Context, ev NotificationEvent, idempo
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
 	}
-	// channels、err 用于本次流程后续判断的channels、err
-	channels, err := n.repository.AccountChannels(ctx, ev.AccountID)
-	if err != nil {
-		n.logger.Error("查询通知渠道失败", "event_type", ev.Type, "account_id", ev.AccountID, "err", logsafe.Error(err))
-		return
-	}
-	if len(channels) == 0 {
-		n.logger.Info("通知事件未找到已启用渠道", "event_type", ev.Type, "account_id", ev.AccountID)
-		return
-	}
 	// full 用于本次流程后续判断的full
 	full := formatEvent(ev)
-	// eligible 用于本次流程后续判断的eligible
-	eligible := make([]db.NotificationChannel, 0, len(channels))
-	// ch 表示当前遍历过程中的ch
-	for _, ch := range channels {
-		// allowed、err 用于本次流程后续判断的allowed、err
-		allowed, err := eventAllowedWithFallbacks(ch.EventTypes, ev.Type, ev.SubscriptionFallbackTypes)
-		if err != nil {
-			n.logger.Warn("通知事件订阅配置无效，跳过渠道", "channel", ch.ID, "event_types", ch.EventTypes, "err", err)
-			continue
-		}
-		if !allowed {
-			continue
-		}
-		eligible = append(eligible, ch)
-	}
-	if len(eligible) == 0 {
-		n.logger.Info("通知事件没有匹配的订阅渠道", "event_type", ev.Type, "account_id", ev.AccountID, "channel_count", len(channels))
+	// eligible、err 保存订阅匹配的渠道及渠道查询错误。
+	eligible, err := n.eligibleChannels(ctx, ev)
+	if err != nil || len(eligible) == 0 {
 		return
 	}
 	// 自动化运行终态必须先进入 outbox：即使 worker 尚未随应用生命周期启动，也不能回退到
 	// 同步网络发送，否则会绕过业务幂等键和发送成功后的 uncertain 隔离。
 	if n.started.Load() || strings.TrimSpace(idempotencyKey) != "" {
 		// messages 保存本事件每个允许渠道的一条 outbox 记录，并共享同一个业务投递键。
-		messages := make([]db.NotificationOutboxInput, 0, len(eligible))
-		// ch 表示当前遍历过程中的ch
-		for _, ch := range eligible {
-			messages = append(messages, db.NotificationOutboxInput{ChannelID: ch.ID, EventType: ev.Type, Body: full, IdempotencyKey: idempotencyKey})
-		}
+		messages := buildOutboxMessages(eligible, ev, idempotencyKey)
 		if // err 用于本次流程后续判断的err
 		err := n.repository.EnqueueOutbox(ctx, messages); err != nil {
 			n.logger.Error("持久化通知失败", "event_type", ev.Type, "account_id", ev.AccountID, "channel_count", len(eligible), "err", logsafe.Error(err))
@@ -350,12 +419,59 @@ func (n *Notifier) notifyEvent(ctx context.Context, ev NotificationEvent, idempo
 	// 未启动 worker 的独立使用场景保持同步行为，便于 CLI 和单元测试显式使用。
 	for _, ch := range eligible {
 		if // err 用于本次流程后续判断的err
-		err := n.send(ch, full); err != nil {
+		err := n.send(ch, channelBody(ch, ev, full, idempotencyKey)); err != nil {
 			n.logger.Error("发送通知失败", "channel", ch.Type, "event_type", ev.Type, "err", logsafe.ExternalError(err))
 		} else {
 			n.logger.Info("通知已发送", "channel", ch.Type, "channel_id", ch.ID, "event_type", ev.Type)
 		}
 	}
+}
+
+// eligibleChannels 查询账号已启用渠道并按事件订阅过滤；无渠道或无匹配订阅返回空切片，仅渠道查询失败返回错误。
+func (n *Notifier) eligibleChannels(ctx context.Context, ev NotificationEvent) ([]db.NotificationChannel, error) {
+	// channels、err 保存账号渠道查询结果
+	channels, err := n.repository.AccountChannels(ctx, ev.AccountID)
+	if err != nil {
+		n.logger.Error("查询通知渠道失败", "event_type", ev.Type, "account_id", ev.AccountID, "err", logsafe.Error(err))
+		return nil, err
+	}
+	if len(channels) == 0 {
+		n.logger.Info("通知事件未找到已启用渠道", "event_type", ev.Type, "account_id", ev.AccountID)
+		return nil, nil
+	}
+	// eligible 用于本次流程后续判断的eligible
+	eligible := make([]db.NotificationChannel, 0, len(channels))
+	// ch 表示当前遍历过程中的ch
+	for _, ch := range channels {
+		// allowed、err 用于本次流程后续判断的allowed、err
+		allowed, err := eventAllowedWithFallbacks(ch.EventTypes, ev.Type, ev.SubscriptionFallbackTypes)
+		if err != nil {
+			n.logger.Warn("通知事件订阅配置无效，跳过渠道", "channel", ch.ID, "event_types", ch.EventTypes, "err", err)
+			continue
+		}
+		if !allowed || (agentOnlyEvent(ev.Type) && ch.Type != agentevent.ChannelType) {
+			continue
+		}
+		eligible = append(eligible, ch)
+	}
+	if len(eligible) == 0 {
+		n.logger.Info("通知事件没有匹配的订阅渠道", "event_type", ev.Type, "account_id", ev.AccountID, "channel_count", len(channels))
+		return nil, nil
+	}
+	return eligible, nil
+}
+
+// buildOutboxMessages 为每个允许渠道生成一条共享业务投递键的 outbox 记录。
+func buildOutboxMessages(eligible []db.NotificationChannel, ev NotificationEvent, idempotencyKey string) []db.NotificationOutboxInput {
+	// full 是格式化后的通知正文
+	full := formatEvent(ev)
+	// messages 保存每个渠道的一条待写入记录
+	messages := make([]db.NotificationOutboxInput, 0, len(eligible))
+	// ch 是一个允许接收该事件的渠道。
+	for _, ch := range eligible {
+		messages = append(messages, db.NotificationOutboxInput{ChannelID: ch.ID, EventType: ev.Type, Body: channelBody(ch, ev, full, idempotencyKey), IdempotencyKey: idempotencyKey})
+	}
+	return messages
 }
 
 // runOutbox 封装运行Outbox业务协调。
@@ -493,137 +609,6 @@ func (n *Notifier) SendToChannel(channelID int64, body string) error {
 		return fmt.Errorf("渠道不存在")
 	}
 	return n.send(*ch, body)
-}
-
-// levelLabel 封装levelLabel业务协调。
-func levelLabel(level string) string {
-	switch level {
-	case "critical":
-		return "严重"
-	case "warn":
-		return "警告"
-	case "info":
-		return "提示"
-	default:
-		return level
-	}
-}
-
-// eventLabel 封装eventLabel业务协调。
-func eventLabel(eventType string) string {
-	switch eventType {
-	case EventAccountOffline:
-		return "掉线通知"
-	case EventAccountRecovered:
-		return "恢复通知"
-	case EventAccountDisabled:
-		return "禁用通知"
-	case EventSecurityVerification:
-		return "风控验证"
-	case EventTokenRenewal:
-		return "续期通知"
-	case EventDeliveryResult:
-		return "交易通知"
-	case EventAutomationOrderCreated:
-		return "拍下改价"
-	case EventAutomationOrderPaid:
-		return "付款发货"
-	case EventAutomationBuyerReviewed:
-		return "评价赠品"
-	case EventAutomationReviewMissingTimeout:
-		return "求评价"
-	case EventManualDeliveryResult:
-		return "手动发货结果"
-	case EventManualInterventionRequired:
-		return "需要人工处理"
-	case EventSystemError:
-		return "系统错误"
-	default:
-		if eventType == "" {
-			return "通知"
-		}
-		return eventType
-	}
-}
-
-// classifyAccountAlertEvent 封装classify账号AlertEvent业务协调。
-func classifyAccountAlertEvent(title, body string) string {
-	// msg 用于本次流程后续判断的msg
-	msg := strings.ToLower(title + " " + body)
-	switch {
-	case strings.Contains(msg, "风控"), strings.Contains(msg, "验证"),
-		strings.Contains(msg, "滑块"), strings.Contains(msg, "captcha"),
-		strings.Contains(msg, "risk"), strings.Contains(msg, "x5sec"):
-		return EventSecurityVerification
-	case strings.Contains(msg, "禁用"), strings.Contains(msg, "disabled"):
-		return EventAccountDisabled
-	case strings.Contains(msg, "掉线"), strings.Contains(msg, "离线"),
-		strings.Contains(msg, "offline"), strings.Contains(msg, "session"),
-		strings.Contains(msg, "登录凭证已失效"):
-		return EventAccountOffline
-	case strings.Contains(msg, "token"), strings.Contains(msg, "续期"), strings.Contains(msg, "renew"):
-		return EventTokenRenewal
-	default:
-		return EventSystemError
-	}
-}
-
-// formatEvent 封装formatEvent业务协调。
-func formatEvent(ev NotificationEvent) string {
-	// b 用于本次流程后续判断的b
-	var b strings.Builder
-	// label 用于本次流程后续判断的label
-	label := eventLabel(ev.Type)
-	// level 用于本次流程后续判断的level
-	level := levelLabel(ev.Level)
-	if level == "" {
-		level = "提示"
-	}
-	// title 用于本次流程后续判断的标题
-	title := strings.TrimSpace(ev.Title)
-	if title == "" {
-		title = label
-	}
-	b.WriteString("[")
-	b.WriteString(level)
-	b.WriteString("] ")
-	b.WriteString(title)
-	b.WriteString("\n\n类型: ")
-	b.WriteString(label)
-	if ev.AccountID != "" {
-		b.WriteString("\n账号: ")
-		b.WriteString(ev.AccountID)
-	}
-	b.WriteString("\n时间: ")
-	b.WriteString(ev.Time.Format("2006-01-02 15:04:05"))
-	if len(ev.Fields) > 0 {
-		// keys 用于本次流程后续判断的keys
-		keys := make([]string, 0, len(ev.Fields))
-		// k 表示当前遍历过程中的k
-		for k := range ev.Fields {
-			keys = append(keys, k)
-		}
-		sortStrings(keys)
-		// k 表示当前遍历过程中的k
-		for _, k := range keys {
-			// v 用于本次流程后续判断的v
-			v := strings.TrimSpace(ev.Fields[k])
-			if v == "" {
-				continue
-			}
-			b.WriteByte('\n')
-			b.WriteString(k)
-			b.WriteString(": ")
-			b.WriteString(v)
-		}
-	}
-	// body 用于本次流程后续判断的请求体
-	body := strings.TrimSpace(ev.Body)
-	if body != "" {
-		b.WriteString("\n\n")
-		b.WriteString(body)
-	}
-	return b.String()
 }
 
 // eventAllowed 封装eventAllowed业务协调。

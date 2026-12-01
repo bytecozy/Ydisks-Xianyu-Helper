@@ -3,7 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -293,6 +295,29 @@ func TestChatSendTextHandlerCoversAvailabilityValidationAndErrors(t *testing.T) 
 			t.Errorf("%s status=%d want=%d body=%s", errorCase.name, recorder.Code, errorCase.status, recorder.Body.String())
 		}
 	}
+	port.sendTextErr = fmt.Errorf("%w: %w", chatapp.ErrSend, &chatapp.PlatformSendError{
+		Reason:   "亲爱的会员，您的内容存在不当信息，请调整后再次发送",
+		MoreInfo: "CSI_FORBID||安全拦截",
+	})
+	rejectedRecorder := serveChatCoverageRequest(handler, cookie, http.MethodPost, "/api/v1/chat/messages", `{"account_id":"acc1","chat_id":"chat1","peer_user_id":"buyer1","text":"你好"}`)
+	if rejectedRecorder.Code != http.StatusBadGateway {
+		t.Fatalf("rejected status=%d body=%s", rejectedRecorder.Code, rejectedRecorder.Body.String())
+	}
+	var rejectedPayload struct {
+		Code    string         `json:"code"`
+		Message string         `json:"message"`
+		Details map[string]any `json:"details"`
+	}
+	if err := json.Unmarshal(rejectedRecorder.Body.Bytes(), &rejectedPayload); err != nil {
+		t.Fatalf("decode rejected response: %v", err)
+	}
+	if rejectedPayload.Code != "chat_message_send_failed" ||
+		rejectedPayload.Message != "亲爱的会员，您的内容存在不当信息，请调整后再次发送" ||
+		rejectedPayload.Details["reason"] != "亲爱的会员，您的内容存在不当信息，请调整后再次发送" ||
+		rejectedPayload.Details["more_info"] != "CSI_FORBID||安全拦截" {
+		t.Fatalf("unexpected rejected payload: %+v", rejectedPayload)
+	}
+	assertOutgoingErrorDTO(t, rejectedRecorder, "acc1", "chat1")
 	port.sendTextErr = nil
 
 	// validationCases 保存文字发送能力和请求校验场景。

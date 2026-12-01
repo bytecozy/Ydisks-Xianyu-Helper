@@ -36,11 +36,11 @@ func (s *Server) closeOrder(w http.ResponseWriter, r *http.Request) {
 	// result、err 是关闭订单用例结果。
 	result, err := s.orders().CloseOrder(r.Context(), orderapp.CloseOrderRequest{UserID: sess.UserID, OrderID: orderID})
 	if errors.Is(err, orderapp.ErrOrderCloseUnavailable) {
-		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		writeInternalErr(w, r, http.StatusServiceUnavailable, err.Error(), err)
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "关闭订单失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "关闭订单失败", err)
 		return
 	}
 	switch result.Status {
@@ -53,8 +53,10 @@ func (s *Server) closeOrder(w http.ResponseWriter, r *http.Request) {
 	case "not_closable":
 		writeErrDetails(w, http.StatusConflict, "order_not_closable", result.Message, "", nil)
 	case "uncertain":
+		logInternalFailure(r.Context(), http.StatusBadGateway, errors.New(result.Message))
 		writeErrDetails(w, http.StatusBadGateway, "order_close_uncertain", result.Message, "", nil)
 	default:
+		logInternalFailure(r.Context(), http.StatusBadGateway, errors.New(result.Message))
 		writeErrDetails(w, http.StatusBadGateway, "order_close_failed", result.Message, "", nil)
 	}
 }

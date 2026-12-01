@@ -43,7 +43,35 @@ func (a *Adapter) HandleChatMessage(ctx context.Context, message engine.ChatMess
 		a.logger.Debug("实时聊天消息已入库", "account", message.AccountID, "chat_id", message.ChatID,
 			"message_key", stored.MessageKey, "message_type", stored.MessageType, "inserted", inserted)
 	}
+	if stored != nil && inserted && err == nil {
+		a.notifyIncomingChatMessage(ctx, message, stored)
+	}
 	return err
+}
+
+// notifyIncomingChatMessage 把首次落库的买家消息交给可选新消息通知能力；系统消息、重复消息和缺失通知器均静默跳过。
+// ctx 只用于通知入队与展示名称读取；通知侧任何失败都不得改变消息已成功落库的结果。
+func (a *Adapter) notifyIncomingChatMessage(ctx context.Context, message engine.ChatMessage, stored *db.ChatMessage) {
+	if a == nil || a.notifier == nil || stored == nil || stored.MessageType == "system" {
+		return
+	}
+	// notifier 保存实现新消息提醒能力的通知器；旧通知器没有该方法时继续保留原有账号告警行为。
+	notifier, ok := a.notifier.(notifyChatMessageNotifier)
+	if !ok {
+		return
+	}
+	// accountName 保存通知展示用的账号名称；读取失败时留空并由通知器回退账号 ID，不阻断消息落库。
+	accountName := ""
+	if a.store != nil && a.store.Cookies != nil {
+		// name、lookupErr 保存账号备注/昵称回退链得到的展示名称及非敏感查询错误。
+		name, lookupErr := a.store.Cookies.GetDisplayName(ctx, message.AccountID)
+		if lookupErr != nil {
+			a.logger.Warn("读取账号显示名称失败，消息通知回退账号 ID", "account", message.AccountID, "err", logsafe.Error(lookupErr))
+		} else {
+			accountName = name
+		}
+	}
+	notifier.NotifyChatMessage(ctx, message.AccountID, accountName, message.ChatID, message.SenderName, message.SenderUserID, message.ItemID, stored.MessageType, stored.Content, stored.MessageKey)
 }
 
 // ChatSessionRole 返回消息所属会话和商品的本地角色结论，不读取账号凭证明文。
@@ -332,7 +360,10 @@ func (a *Adapter) HandleSystemEvent(ctx context.Context, task automation.Task) e
 	}
 	// 入口日志只表示收到平台卡片，不代表已经匹配规则或执行动作；统一使用 DEBUG 避免半成品和重复推送污染业务 INFO 日志。
 	a.logger.Debug("收到系统自动化事件", "account", task.AccountID, "trigger", task.TriggerType, "order_id", task.OrderID)
-	return a.automation.HandleTask(ctx, task)
+	// err 保存自动化中心处理结果；自动上架在其后执行，不改变也不延迟自动发货的判定。
+	err := a.automation.HandleTask(ctx, task)
+	a.relistAfterPaid(ctx, task)
+	return err
 }
 
 // FetchOrderDetail 实现 automation.OrderDetailFetcher。只在本地订单缺少关键字段时
@@ -494,13 +525,13 @@ func (a *Adapter) OnPasswordLoginRefresh(ctx context.Context, cookieID string) b
 	}
 	if // ok、remain、reason 用于本次流程后续判断的ok、remain、reason
 	ok, remain, reason := cooldown.PasswordLoginAllowed(cookieID, engine.PasswordLoginMinGap); !ok {
-		a.logger.Warn("协议续期冷却中", "account", cookieID, "remain", remain.Round(time.Second))
+		a.logger.Debug("协议续期冷却中", "account", cookieID, "remain", remain.Round(time.Second))
 		a.recordPasswordLogin(ctx, cookieID, 0, "skipped_cooldown", reason, fmt.Sprintf("协议续期冷却中，还需等待 %s", remain.Round(time.Second)))
 		return false
 	}
 	// primary 标识当前调用是否负责执行协议续期；后到调用方只等待其结果。
 	if primary := a.beginPasswordRenewalResult(cookieID); !primary {
-		a.logger.Warn("协议续期已在处理中，等待当前结果", "account", cookieID)
+		a.logger.Debug("协议续期已在处理中，等待当前结果", "account", cookieID)
 		return a.waitPasswordRenewalResult(ctx, cookieID)
 	}
 	// sharedRenewed 保存首次调用的最终恢复结果，并在所有返回路径唤醒等待者。
@@ -524,7 +555,7 @@ func (a *Adapter) OnPasswordLoginRefresh(ctx context.Context, cookieID string) b
 	sharedRenewed = renewed
 	if !accepted {
 		if errors.Is(renewErr, accountapp.ErrCredentialRefreshInFlight) {
-			a.logger.Warn("协议续期已在处理中", "account", cookieID)
+			a.logger.Debug("协议续期已在处理中", "account", cookieID)
 			return false
 		}
 		a.logger.Warn("协议续期协调器不可用", "account", cookieID, "err", renewErr)

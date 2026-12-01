@@ -57,11 +57,11 @@ const pauseMock = vi.mocked(updateAccountPauseDuration);
 const updateAccountMock = vi.mocked(updateAccountSettings);
 
 // accountFixture 是账号编辑和登录流程使用的账号对象。
-const accountFixture = { id: 'account-1', enabled: true, value: 'old-cookie', remark: '旧备注', auto_confirm: false, auto_consign: false, auto_bargain: false, pause_duration: 0, username: 'user@example.com', login_password: 'old-password', show_browser: false } as AccountDetail;
+const accountFixture = { id: 'account-1', enabled: true, value: 'old-cookie', remark: '旧备注', auto_confirm: false, auto_consign: false, auto_bargain: false, auto_relist: false, pause_duration: 0, username: 'user@example.com', login_password: 'old-password', show_browser: false } as AccountDetail;
 // editFormFixture 是账号编辑弹窗的初始表单。
-const editFormFixture: AccountEditForm = { remark: '新备注', cookie: 'new-cookie', auto_confirm: true, auto_consign: false, auto_bargain: true, pause_duration: 60, username: 'user@example.com', login_password: 'new-password', show_browser: true, showLoginPassword: false, clear_password: false };
+const editFormFixture: AccountEditForm = { remark: '新备注', cookie: 'new-cookie', auto_confirm: true, auto_consign: false, auto_bargain: true, auto_relist: false, consign_proof_mode: 'delivery', consign_proof_text: '', manual_takeover_minutes: 0, manual_takeover_scope: 'ai', reply_merge_seconds: 3, pause_duration: 60, username: 'user@example.com', login_password: 'new-password', show_browser: true, showLoginPassword: false, clear_password: false };
 // aiFixture 是账号 AI 设置的服务端配置。
-const aiFixture: AIReplySettings = { ai_enabled: true, auto_adjust_price_enabled: true, max_discount_percent: 20, max_discount_amount: 50, max_bargain_rounds: 2, custom_prompts: '请礼貌回复', ai_mode: 'full_service' };
+const aiFixture: AIReplySettings = { ai_enabled: true, auto_adjust_price_enabled: true, max_discount_percent: 20, max_discount_amount: 50, max_bargain_rounds: 2, custom_prompts: '请礼貌回复', ai_mode: 'full_service', order_context_enabled: true };
 
 describe('useAccountSubmodules', /* 当前回调处理账号编辑、AI、通知绑定和密码登录。 */ () => {
   beforeEach(/* 当前回调重置账号子模块 API 替身。 */ () => {
@@ -440,5 +440,121 @@ describe('useAccountSubmodules', /* 当前回调处理账号编辑、AI、通知
     expect(pauseMock).not.toHaveBeenCalled();
     expect(passwordLoginMock).not.toHaveBeenCalled();
     hook.unmount();
+  });
+
+  test('确认发货凭证：未修改不提交、修改时模式与文字一起提交、固定文字为空时阻止保存', /* 当前回调验证凭证设置的保存补丁与提交前拦截。 */ async () => {
+    // savedAccount 是服务端已保存固定文字模式的账号。
+    const savedAccount = { ...accountFixture, consign_proof_mode: 'fixed', consign_proof_text: '已发送' } as AccountDetail;
+    // renderWith 用指定表单渲染 Hook 并执行一次保存，返回保存时提交的补丁。
+    const renderWith = async (form: AccountEditForm): Promise<unknown> => {
+      updateAccountMock.mockClear();
+      // hook 是本次渲染的子模块 Hook。
+      const hook = renderHook(
+        // consignHookFactory 创建凭证保存场景的子模块 Hook。
+        () => useAccountSubmodules({ editingAccount: savedAccount, setEditingAccount: vi.fn(), setActiveModal: vi.fn(), editForm: form, setEditForm: vi.fn(), loadAccounts: vi.fn().mockResolvedValue(undefined) }),
+      );
+      await act(
+        // consignSaveAction 触发一次编辑保存。
+        async () => hook.result.current.handleSaveEdit(),
+      );
+      hook.unmount();
+      return updateAccountMock.mock.calls[0]?.[1];
+    };
+    // unchangedForm 只修改备注，凭证字段与服务端一致。
+    const unchangedForm: AccountEditForm = { ...editFormFixture, cookie: '', consign_proof_mode: 'fixed', consign_proof_text: '已发送' };
+    // unchangedPayload 不应包含凭证字段。
+    const unchangedPayload = await renderWith(unchangedForm);
+    expect(unchangedPayload).not.toHaveProperty('consign_proof_mode');
+    expect(unchangedPayload).not.toHaveProperty('consign_proof_text');
+
+    // noneForm 切换到不携带，必须连同保留的固定文字一起提交。
+    expect(await renderWith({ ...unchangedForm, consign_proof_mode: 'none' })).toEqual(expect.objectContaining({ consign_proof_mode: 'none', consign_proof_text: '已发送' }));
+
+    // emptyFixedForm 是固定文字为空的非法草稿，保存必须被拦截。
+    expect(await renderWith({ ...unchangedForm, consign_proof_text: '  ' })).toBeUndefined();
+    expect(updateAccountMock).not.toHaveBeenCalled();
+  });
+
+  test('售出后自动上架：未修改不提交，只改该开关时只提交 auto_relist', /* 当前回调验证自动上架独立于自动免拼的保存补丁。 */ async () => {
+    // renderWith 用指定表单渲染 Hook 并执行一次保存，返回保存时提交的补丁。
+    const renderWith = async (form: AccountEditForm): Promise<unknown> => {
+      updateAccountMock.mockClear();
+      // hook 是本次渲染的子模块 Hook。
+      const hook = renderHook(
+        // relistHookFactory 创建自动上架保存场景的子模块 Hook。
+        () => useAccountSubmodules({ editingAccount: accountFixture, setEditingAccount: vi.fn(), setActiveModal: vi.fn(), editForm: form, setEditForm: vi.fn(), loadAccounts: vi.fn().mockResolvedValue(undefined) }),
+      );
+      await act(
+        // relistSaveAction 触发一次编辑保存。
+        async () => hook.result.current.handleSaveEdit(),
+      );
+      hook.unmount();
+      return updateAccountMock.mock.calls[0]?.[1];
+    };
+    // baseForm 与服务端账号完全一致（自动免拼也保持关闭）。
+    const baseForm: AccountEditForm = { ...editFormFixture, cookie: '', auto_confirm: false, auto_bargain: false, auto_relist: false };
+    expect(await renderWith(baseForm)).not.toHaveProperty('auto_relist');
+    // enabledPayload 只开启自动上架，不应带出自动免拼字段。
+    const enabledPayload = await renderWith({ ...baseForm, auto_relist: true });
+    expect(enabledPayload).toEqual(expect.objectContaining({ auto_relist: true }));
+    expect(enabledPayload).not.toHaveProperty('auto_bargain');
+  });
+
+  test('合并等待：未修改不提交、变化时提交、越界秒数阻止保存', /* 当前回调验证合并等待的保存补丁与提交前拦截。 */ async () => {
+    // savedAccount 是服务端已保存 5 秒合并等待的账号。
+    const savedAccount = { ...accountFixture, reply_merge_seconds: 5 } as AccountDetail;
+    // saveWith 用指定表单渲染 Hook 并执行一次保存，返回提交的补丁（未提交时为 undefined）。
+    const saveWith = async (form: AccountEditForm): Promise<unknown> => {
+      updateAccountMock.mockClear();
+      // hook 是本次渲染的子模块 Hook。
+      const hook = renderHook(/* 创建合并等待保存场景的子模块 Hook。 */ () => useAccountSubmodules({ editingAccount: savedAccount, setEditingAccount: vi.fn(), setActiveModal: vi.fn(), editForm: form, setEditForm: vi.fn(), loadAccounts: vi.fn().mockResolvedValue(undefined) }));
+      await act(/* 触发一次编辑保存。 */ async () => hook.result.current.handleSaveEdit());
+      hook.unmount();
+      return updateAccountMock.mock.calls[0]?.[1];
+    };
+    // base 的合并等待与服务端一致。
+    const base: AccountEditForm = { ...editFormFixture, cookie: '', reply_merge_seconds: 5 };
+    expect(await saveWith(base)).not.toHaveProperty('reply_merge_seconds');
+    expect(await saveWith({ ...base, reply_merge_seconds: 8 })).toEqual(expect.objectContaining({ reply_merge_seconds: 8 }));
+    expect(await saveWith({ ...base, reply_merge_seconds: 11 })).toBeUndefined();
+    expect(await saveWith({ ...base, reply_merge_seconds: Number.NaN })).toBeUndefined();
+  });
+
+  test('人工介入暂停：未修改不提交、只提交变化字段、越界分钟数阻止保存', /* 当前回调验证人工介入设置的保存补丁与提交前拦截。 */ async () => {
+    // savedAccount 是服务端已保存 10 分钟、只暂停 AI 的账号。
+    const savedAccount = { ...accountFixture, manual_takeover_minutes: 10, manual_takeover_scope: 'ai' } as AccountDetail;
+    // renderWith 用指定表单渲染 Hook 并执行一次保存，返回保存时提交的补丁。
+    const renderWith = async (form: AccountEditForm): Promise<unknown> => {
+      updateAccountMock.mockClear();
+      // hook 是本次渲染的子模块 Hook。
+      const hook = renderHook(
+        // takeoverHookFactory 创建人工介入保存场景的子模块 Hook。
+        () => useAccountSubmodules({ editingAccount: savedAccount, setEditingAccount: vi.fn(), setActiveModal: vi.fn(), editForm: form, setEditForm: vi.fn(), loadAccounts: vi.fn().mockResolvedValue(undefined) }),
+      );
+      await act(
+        // takeoverSaveAction 触发一次编辑保存。
+        async () => hook.result.current.handleSaveEdit(),
+      );
+      hook.unmount();
+      return updateAccountMock.mock.calls[0]?.[1];
+    };
+    // unchangedForm 的人工介入字段与服务端一致。
+    const unchangedForm: AccountEditForm = { ...editFormFixture, cookie: '', manual_takeover_minutes: 10, manual_takeover_scope: 'ai' };
+    // unchangedPayload 不应包含人工介入字段。
+    const unchangedPayload = await renderWith(unchangedForm);
+    expect(unchangedPayload).not.toHaveProperty('manual_takeover_minutes');
+    expect(unchangedPayload).not.toHaveProperty('manual_takeover_scope');
+
+    // scopeOnlyPayload 只切换范围，只提交范围字段。
+    const scopeOnlyPayload = await renderWith({ ...unchangedForm, manual_takeover_scope: 'all' });
+    expect(scopeOnlyPayload).toEqual(expect.objectContaining({ manual_takeover_scope: 'all' }));
+    expect(scopeOnlyPayload).not.toHaveProperty('manual_takeover_minutes');
+
+    // disabledPayload 把分钟数改为 0 以关闭功能。
+    expect(await renderWith({ ...unchangedForm, manual_takeover_minutes: 0 })).toEqual(expect.objectContaining({ manual_takeover_minutes: 0 }));
+
+    // overflowForm 是越界分钟数的非法草稿，保存必须被拦截。
+    expect(await renderWith({ ...unchangedForm, manual_takeover_minutes: 1441 })).toBeUndefined();
+    expect(updateAccountMock).not.toHaveBeenCalled();
   });
 });

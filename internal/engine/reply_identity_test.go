@@ -74,7 +74,7 @@ func (fixture *roleHandlerFixture) SaveChatSessionRole(_ context.Context, accoun
 	return nil
 }
 
-// TestBuyerMessagesRemainVisibleWithoutAutoReply 验证同一会话逐条入库，合并自动回复，并在 API 和默认回复之前检查会话角色。
+// TestBuyerMessagesRemainVisibleWithoutAutoReply 验证真实防抖分发链保留买家侧聊天观察，并在 API 和默认回复之前检查身份；t 管理夹具。
 func TestBuyerMessagesRemainVisibleWithoutAutoReply(t *testing.T) {
 	// seller 表示当前账号是否是会话商品发布人。
 	for _, seller := range []bool{false, true} {
@@ -98,34 +98,31 @@ func TestBuyerMessagesRemainVisibleWithoutAutoReply(t *testing.T) {
 			}
 			// observer 记录发给业务旁路的聊天，并提供本地商品归属事实。
 			observer := &localOwnershipHandlerFixture{roleHandlerFixture: &roleHandlerFixture{recordingHandler: &recordingHandler{}}, owned: seller}
-			// done 在防抖任务完全结束后关闭，建立异步写入与断言的同步关系。
-			done := make(chan struct{})
+			// done 在每个生命周期任务结束时收到一个信号：一条消息对应两个任务（接收落库、合并等待到期后的回复），
+			// 测试等待两个都结束后再断言，建立异步写入与断言的同步关系。
+			done := make(chan struct{}, 4)
 			// dispatcher 注入本地商品归属和完成通知，不启动账号网络连接。
 			dispatcher := newMessageDispatcher(messageDispatcherConfig{
 				CookieID: "cid", Reply: reply,
 				CurrentCookie:  func() string { return "unb=123" },
 				CurrentHandler: func() Handler { return observer },
 				BeginTask: func() (context.Context, func(), bool) {
-					return context.Background(), func() { close(done) }, true
+					return context.Background(), func() { done <- struct{}{} }, true
 				},
 			})
-			// first 是同一会话防抖窗口内先接收的真实入站帧。
-			first := plainChatMessage(t, "你好", "buyer", "conversation")
-			// latest 随后到达，用于触发合并后的唯一回复。
-			latest := plainChatMessage(t, "请问最低价", "buyer", "conversation")
-			first["1"].(map[string]any)["3"] = "first.PNM"
-			latest["1"].(map[string]any)["3"] = "latest.PNM"
-			dispatcher.handleMessageContext(context.Background(), first)
-			dispatcher.handleMessageContext(context.Background(), latest)
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("防抖消息未完成")
+			dispatcher.scheduleDebouncedReply(chatMsg("你好", "conversation-item", "conversation"))
+			// finished 统计已结束的生命周期任务数。
+			for finished := 0; finished < 2; finished++ {
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("防抖消息未完成")
+				}
 			}
 			dispatcher.stop()
 			cleanup()
-			if len(observer.chats) != 2 {
-				t.Fatal("同一会话的两条入站消息均应持久化")
+			if len(observer.chats) != 1 {
+				t.Fatal("身份门禁不应丢弃买家侧聊天消息")
 			}
 			if seller && len(sender.texts) != 1 {
 				t.Fatal("卖家没有收到预期的自动回复")

@@ -399,31 +399,16 @@ func orderImportResultFromApplication(result orderapp.ImportResult) orderImportR
 	return orderImportResult{Total: result.Total, SuccessCount: result.SuccessCount, FailedCount: result.FailedCount, Results: results}
 }
 
-// orderPriceAdjustPort 是订单用例可选实现的待付款订单改价能力；旧装配或测试替身未实现时接口返回 503。
-type orderPriceAdjustPort interface {
-	AdjustOrderPrice(context.Context, orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error)
-}
-
-// AdjustPrice 把一笔待付款订单改成新总价（货源台专用）。
-func (a *orderHTTPAdapter) AdjustPrice(ctx context.Context, request orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error) {
-	// adjuster 是可选的改价用例。
-	adjuster, ok := a.services.(orderPriceAdjustPort)
-	if !ok {
-		return orderapp.AdjustPriceResult{}, orderapp.ErrPriceAdjustUnavailable
-	}
-	return adjuster.AdjustOrderPrice(ctx, request)
-}
-
 // orderClosePort 是订单用例可选实现的卖家关闭订单能力；未实现时接口返回 503。
 type orderClosePort interface {
-	CloseOrder(context.Context, orderapp.CloseOrderRequest) (orderapp.AdjustPriceResult, error)
+	CloseOrder(context.Context, orderapp.CloseOrderRequest) (orderapp.CloseOrderResult, error)
 }
 
 // CloseOrder 由卖家关闭一笔订单（货源台专用）。
-func (a *orderHTTPAdapter) CloseOrder(ctx context.Context, request orderapp.CloseOrderRequest) (orderapp.AdjustPriceResult, error) {
+func (a *orderHTTPAdapter) CloseOrder(ctx context.Context, request orderapp.CloseOrderRequest) (orderapp.CloseOrderResult, error) {
 	closer, ok := a.services.(orderClosePort)
 	if !ok {
-		return orderapp.AdjustPriceResult{}, orderapp.ErrOrderCloseUnavailable
+		return orderapp.CloseOrderResult{}, orderapp.ErrOrderCloseUnavailable
 	}
 	return closer.CloseOrder(ctx, request)
 }
@@ -456,6 +441,11 @@ func (a *orderHTTPAdapter) ManualShip(ctx context.Context, request manualShipReq
 		return manualShipResult{}, err
 	}
 	return manualShipResultFromApplication(result), nil
+}
+
+// AdjustPrice 转发未付款订单改价用例；请求和结果已是应用层模型，无需兼容转换。
+func (a *orderHTTPAdapter) AdjustPrice(ctx context.Context, request orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error) {
+	return a.services.AdjustPrice(ctx, request)
 }
 
 // manualShipResultFromApplication 将应用层手动发货结果转换为旧 HTTP 响应兼容模型。

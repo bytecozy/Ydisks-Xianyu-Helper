@@ -188,14 +188,14 @@ func (s *Service) SendItemCard(ctx context.Context, input ItemCardInput) (*Messa
 			// uncertain 保存商品卡片未知结果状态写入结果。
 			uncertain, _ := s.outgoing.SetOutgoingStatus(statusCtx, accountID, message.MessageKey, "uncertain")
 			statusCancel()
-			return messagePointer(uncertain, message), fmt.Errorf("%w: %v", ErrSendUncertain, sendErr)
+			return messagePointer(uncertain, message), fmt.Errorf("%w: %w", ErrSendUncertain, sendErr)
 		}
 		// statusCtx 和 statusCancel 是平台失败后不受客户端断开影响的有界状态补偿上下文。
 		statusCtx, statusCancel := outgoingStatusContext(ctx)
 		// failed 是尽力标记为 failed 后的最新消息。
 		failed, _ := s.outgoing.SetOutgoingStatus(statusCtx, accountID, message.MessageKey, "failed")
 		statusCancel()
-		return messagePointer(failed, message), fmt.Errorf("%w: %v", ErrSend, sendErr)
+		return messagePointer(failed, message), fmt.Errorf("%w: %w", ErrSend, sendErr)
 	}
 	// statusCtx 和 statusCancel 是远端已成功后用于本地收口的有界上下文。
 	statusCtx, statusCancel := outgoingStatusContext(ctx)

@@ -46,6 +46,8 @@ type aiReplySettingsUpdateRequest struct {
 	CustomPrompts string `json:"custom_prompts"`
 	// AIMode 是 AI 工作模式：bargain_only 或 full_service。
 	AIMode string `json:"ai_mode"`
+	// OrderContextEnabled 是“向 AI 提供买家订单阶段”开关；省略（nil）时保留已保存的值，兼容尚未携带该字段的旧客户端。
+	OrderContextEnabled *bool `json:"order_context_enabled"`
 }
 
 // aiModelListRequest 是读取指定 AI 服务模型目录的 HTTP 请求 DTO。
@@ -54,6 +56,8 @@ type aiModelListRequest struct {
 	BaseURL string `json:"base_url"`
 	// APIKey 是仅在请求作用域内转交给模型目录适配器的访问密钥。
 	APIKey string `json:"api_key"`
+	// Protocol 是模型协议 openai 或 anthropic；省略时使用系统设置 ai_api_protocol。
+	Protocol string `json:"protocol"`
 }
 
 // aiConnectionTestRequest 是 AI 连接测试的 HTTP 请求 DTO。
@@ -64,6 +68,8 @@ type aiConnectionTestRequest struct {
 	APIKey string `json:"api_key"`
 	// Model 是要测试的模型名称，为空时使用系统设置中的 ai_model。
 	Model string `json:"model"`
+	// Protocol 是模型协议 openai 或 anthropic；省略时使用系统设置 ai_api_protocol。
+	Protocol string `json:"protocol"`
 }
 
 // userSettingUpdateRequest 是保存用户范围设置的 HTTP 请求 DTO。
@@ -172,12 +178,12 @@ func (s *Server) setSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	// err 是普通设置与敏感命令原子保存错误。
 	if err := s.settingsApplication().ApplySystemChanges(r.Context(), sess.UserID, values, secrets); err != nil {
-		writeErr(w, http.StatusInternalServerError, "保存失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存失败", err)
 		return
 	}
 	// level 是待应用的日志级别；ok 表示请求是否更新日志级别。
 	if level, ok := values["log_level"]; ok {
-		_ = logging.SetLevel(level)
+		s.applyLogLevel(r, level)
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
 }
@@ -209,7 +215,8 @@ func validateSystemSettingValues(values map[string]string) error {
 	// level 是待校验的日志级别；ok 表示普通设置中包含该字段。
 	if level, ok := values["log_level"]; ok {
 		// err 是日志级别解析错误。
-		_, err := logging.ParseLevel(level)
+		// 支持“info,mtop=debug”形式的模块等级覆盖。
+		_, _, err := logging.ParseLevelSpec(level)
 		if err != nil {
 			return err
 		}
@@ -238,7 +245,7 @@ func (s *Server) publicSettings(w http.ResponseWriter, r *http.Request) {
 	// m、err 用于本次流程后续判断的m、err
 	m, err := s.settingsApplication().PublicSystem(r.Context())
 	if err != nil {
-		writeErrRequest(w, r, http.StatusInternalServerError, "查询失败")
+		writeInternalErrRequest(w, r, http.StatusInternalServerError, "查询失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, newSettingsResponse(m))
@@ -255,7 +262,7 @@ func (s *Server) allSettings(w http.ResponseWriter, r *http.Request) {
 	// m、err 保存脱敏设置及应用服务查询错误。
 	m, err := s.settingsApplication().GetSystem(r.Context(), sess.UserID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, newSettingsResponse(m))
@@ -287,7 +294,7 @@ func (s *Server) setSetting(w http.ResponseWriter, r *http.Request) {
 		}
 		// err 是单项敏感设置原子保存或审计错误。
 		if err := s.settingsApplication().SetSystem(r.Context(), sess.UserID, key, req.Value, action); err != nil {
-			writeErr(w, http.StatusInternalServerError, "保存失败")
+			writeInternalErr(w, r, http.StatusInternalServerError, "保存失败", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, operationResponse{Success: true})
@@ -295,7 +302,7 @@ func (s *Server) setSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	if key == "log_level" {
 		// err 表示单项日志级别校验错误。
-		if _, err := logging.ParseLevel(req.Value); err != nil {
+		if _, _, err := logging.ParseLevelSpec(req.Value); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -312,11 +319,11 @@ func (s *Server) setSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	// err 表示普通设置保存或应用服务校验失败。
 	if err := s.settingsApplication().SetSystem(r.Context(), sess.UserID, key, req.Value, ""); err != nil {
-		writeErr(w, http.StatusInternalServerError, "保存失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存失败", err)
 		return
 	}
 	if key == "log_level" {
-		_ = logging.SetLevel(req.Value)
+		s.applyLogLevel(r, req.Value)
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
 }
@@ -337,7 +344,7 @@ func (s *Server) listAIReply(w http.ResponseWriter, r *http.Request) {
 	// rows、err 保存应用层 AI 设置摘要及查询错误。
 	rows, err := s.settingsApplication().ListAIReply(r.Context(), sess.UserID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", err)
 		return
 	}
 	// result 用于本次流程后续判断的结果
@@ -347,6 +354,7 @@ func (s *Server) listAIReply(w http.ResponseWriter, r *http.Request) {
 		result[row.CookieID] = aiReplySettingsResponse{
 			CookieID: row.CookieID, AIEnabled: row.AIEnabled, AutoAdjustPriceEnabled: row.AutoAdjustPriceEnabled, MaxDiscountPercent: row.MaxDiscountPercent,
 			MaxDiscountAmount: row.MaxDiscountAmount, MaxBargainRounds: row.MaxBargainRounds, CustomPrompts: row.CustomPrompts, AIMode: row.AIMode,
+			OrderContextEnabled: row.OrderContextEnabled,
 			// 账号标识和五项配置字段保持旧 JSON 名称。
 			// 布尔值继续由数据库整数转换得到。
 			// 自定义提示词不做额外格式化。
@@ -377,7 +385,7 @@ func (s *Server) getAIReply(w http.ResponseWriter, r *http.Request) {
 		if writeSettingsAccountError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", err)
 		return
 	}
 	// 已保存配置返回账号标识，客户端可据此区分账号级设置。
@@ -387,7 +395,7 @@ func (s *Server) getAIReply(w http.ResponseWriter, r *http.Request) {
 	// CustomPrompts 仍返回原始提示词文本。
 	// 该响应仅静态化 JSON 结构，不改变存储或校验逻辑。
 	// 旧客户端可以继续直接读取这些字段。
-	writeJSON(w, http.StatusOK, aiReplySettingsResponse{CookieID: cfg.CookieID, AIEnabled: cfg.AIEnabled, AutoAdjustPriceEnabled: cfg.AutoAdjustPriceEnabled, MaxDiscountPercent: cfg.MaxDiscountPercent, MaxDiscountAmount: cfg.MaxDiscountAmount, MaxBargainRounds: cfg.MaxBargainRounds, CustomPrompts: cfg.CustomPrompts, AIMode: cfg.AIMode})
+	writeJSON(w, http.StatusOK, aiReplySettingsResponse{CookieID: cfg.CookieID, AIEnabled: cfg.AIEnabled, AutoAdjustPriceEnabled: cfg.AutoAdjustPriceEnabled, MaxDiscountPercent: cfg.MaxDiscountPercent, MaxDiscountAmount: cfg.MaxDiscountAmount, MaxBargainRounds: cfg.MaxBargainRounds, CustomPrompts: cfg.CustomPrompts, AIMode: cfg.AIMode, OrderContextEnabled: cfg.OrderContextEnabled})
 }
 
 // setAIReply 封装setAI回复业务协调。
@@ -407,12 +415,13 @@ func (s *Server) setAIReply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "未授权访问")
 		return
 	}
-	// ownershipErr 保存账号不存在、跨用户或数据库归属查询失败的结果；未配置 AI 设置不是账号错误。
-	if _, ownershipErr := s.settingsApplication().GetAIReply(r.Context(), sess.UserID, cid); ownershipErr != nil && !errors.Is(ownershipErr, settingsapp.ErrConfigNotFound) {
+	// existing、ownershipErr 保存已保存的 AI 设置，以及账号不存在、跨用户或数据库归属查询失败的结果；未配置 AI 设置不是账号错误。
+	existing, ownershipErr := s.settingsApplication().GetAIReply(r.Context(), sess.UserID, cid)
+	if ownershipErr != nil && !errors.Is(ownershipErr, settingsapp.ErrConfigNotFound) {
 		if writeSettingsAccountError(w, ownershipErr) {
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", ownershipErr)
 		return
 	}
 	if req.MaxDiscountPercent < 0 || req.MaxDiscountPercent > 100 {
@@ -436,11 +445,16 @@ func (s *Server) setAIReply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "开启 AI 自动改价前必须先启用 AI 议价")
 		return
 	}
+	// orderContextEnabled 是最终保存的订单阶段开关：请求省略该字段时沿用已保存的值，未保存过则为关闭。
+	orderContextEnabled := existing.OrderContextEnabled
+	if req.OrderContextEnabled != nil {
+		orderContextEnabled = *req.OrderContextEnabled
+	}
 	// err 是 AI 回复配置写入错误。
 	err := s.settingsApplication().UpsertAIReply(r.Context(), sess.UserID, cid, settingsapp.AIReplySettings{
 		CookieID: cid, AIEnabled: req.AIEnabled, AutoAdjustPriceEnabled: req.AutoAdjustPriceEnabled, MaxDiscountPercent: req.MaxDiscountPercent,
 		MaxDiscountAmount: req.MaxDiscountAmount, MaxBargainRounds: req.MaxBargainRounds,
-		CustomPrompts: req.CustomPrompts, AIMode: req.AIMode,
+		CustomPrompts: req.CustomPrompts, AIMode: req.AIMode, OrderContextEnabled: orderContextEnabled,
 	})
 	if err != nil {
 		if errors.Is(err, settingsapp.ErrPricingModeConflict) {
@@ -450,7 +464,7 @@ func (s *Server) setAIReply(w http.ResponseWriter, r *http.Request) {
 		if writeSettingsAccountError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "保存失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
@@ -469,6 +483,25 @@ func writeSettingsAccountError(w http.ResponseWriter, err error) bool {
 	return false
 }
 
+// writeAIModelCallErr 按错误来源归类 AI 模型调用失败：地址、模型等输入问题返回 400 并透出原因；
+// 远端 AI 服务调用失败返回 502 并透出原因；
+// 本地设置读取、审计写入等内部故障返回 500 和固定文案 internalMessage，底层错误只写日志。
+func writeAIModelCallErr(w http.ResponseWriter, r *http.Request, internalMessage string, err error) {
+	// input 接收应用层标记的输入问题。
+	var input *settingsapp.AIInputError
+	if errors.As(err, &input) {
+		writeErr(w, http.StatusBadRequest, input.Error())
+		return
+	}
+	// upstream 接收应用层标记的上游调用错误。
+	var upstream *settingsapp.AIUpstreamError
+	if errors.As(err, &upstream) {
+		writeInternalErr(w, r, http.StatusBadGateway, upstream.Error(), err)
+		return
+	}
+	writeInternalErr(w, r, http.StatusInternalServerError, internalMessage, err)
+}
+
 // listAIModels 封装listAI模型列表业务协调。
 func (s *Server) listAIModels(w http.ResponseWriter, r *http.Request) {
 	// req 保存 HTTP 层接收的模型目录查询参数。
@@ -485,9 +518,13 @@ func (s *Server) listAIModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// models、err 保存应用服务读取的模型名称及错误。
-	models, err := s.settingsApplication().ListAIModels(r.Context(), sess.UserID, req.BaseURL, req.APIKey)
+	models, err := s.settingsApplication().ListAIModels(r.Context(), sess.UserID, req.BaseURL, req.APIKey, req.Protocol)
+	if errors.Is(err, settingsapp.ErrInvalidAIProtocol) {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeAIModelCallErr(w, r, "读取模型失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, aiModelsResponse{Models: models})
@@ -509,9 +546,13 @@ func (s *Server) testAIConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// result、testErr 分别保存非敏感诊断结果和应用服务或上游请求错误。
-	result, testErr := s.settingsApplication().TestAIConnection(r.Context(), sess.UserID, req.BaseURL, req.APIKey, req.Model)
+	result, testErr := s.settingsApplication().TestAIConnection(r.Context(), sess.UserID, req.BaseURL, req.APIKey, req.Model, req.Protocol)
+	if errors.Is(testErr, settingsapp.ErrInvalidAIProtocol) {
+		writeErr(w, http.StatusBadRequest, testErr.Error())
+		return
+	}
 	if testErr != nil {
-		writeErr(w, http.StatusBadGateway, testErr.Error())
+		writeAIModelCallErr(w, r, "连接测试失败", testErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, aiConnectionTestResponse{
@@ -538,7 +579,7 @@ func (s *Server) listUserSettings(w http.ResponseWriter, r *http.Request) {
 	// settings、err 保存用户设置及查询错误。
 	settings, err := s.settingsApplication().ListUser(r.Context(), sess.UserID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, newSettingsResponse(settings))
@@ -575,8 +616,26 @@ func (s *Server) setUserSetting(w http.ResponseWriter, r *http.Request) {
 	// err 是用户设置写入错误。
 	err := s.settingsApplication().SetUser(r.Context(), sess.UserID, key, req.Value)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "保存失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
+}
+
+// applyLogLevel 在设置保存成功后应用新的日志等级配置，并留下一条含新旧值的审计日志。
+// level 已通过 ParseLevelSpec 校验；审计日志在切换之前按旧等级输出，避免新等级把这条记录自己过滤掉。
+// 应用失败时保留现有等级（SetLevel 不会产生部分结果）。
+func (s *Server) applyLogLevel(r *http.Request, level string) {
+	// previous 是变更前的全局日志等级文本，仅用于审计。
+	previous := logging.Level.Level().String()
+	// err 是日志等级配置的解析错误，非空时拒绝应用。
+	if _, _, err := logging.ParseLevelSpec(level); err != nil {
+		s.Logger.WarnContext(r.Context(), "应用日志等级失败，保留现有等级", "level", level, "err", err)
+		return
+	}
+	s.Logger.InfoContext(r.Context(), "日志等级即将更新", "from", previous, "to", level)
+	// err 是应用等级配置的失败原因；SetLevel 失败时不会产生部分结果。
+	if err := logging.SetLevel(level); err != nil {
+		s.Logger.WarnContext(r.Context(), "应用日志等级失败，保留现有等级", "level", level, "err", err)
+	}
 }

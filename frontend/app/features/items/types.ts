@@ -1,8 +1,9 @@
 import type { ComponentType,Dispatch,SetStateAction } from 'react';
 import type { AccountDetail,Item,ShippingRule } from './api';
 import type { PublishImagesEditorProps } from './components/PublishImagesEditor';
-import type { PublishSpecsEditorProps } from './components/PublishSpecsEditor';
+import type { PublishSpecsEditorProps } from '../../../shared/ui/publish/PublishSpecsEditor';
 import type { ItemAISettingsModalProps } from './components/ItemAISettingsModal';
+import type { ItemStockModalProps } from './components/ItemStockModal';
 import type { PublishLocation } from './api';
 
 // ItemListProps 描述商品页面从父级接收的规则配置回调。
@@ -15,6 +16,22 @@ export interface ItemListProps {
   publishImagesEditor?: ComponentType<PublishImagesEditorProps>;
   // itemAISettingsModal 是应用壳按需注入的商品级 AI 配置弹窗。
   itemAISettingsModal?: ComponentType<ItemAISettingsModalProps>;
+  // itemStockModal 是应用壳按需注入的商品库存调整弹窗；缺省时不显示库存入口。
+  itemStockModal?: ComponentType<ItemStockModalProps>;
+  // libraryImagePicker 是应用壳按需注入的图片库选择器，缺省时单品发布不显示图片库入口。
+  libraryImagePicker?: ComponentType<LibraryImagePickerSlotProps>;
+}
+
+// LibraryImagePickerSlotProps 描述应用壳注入的图片库选择器；items 只依赖该最小结构，不引用 library feature。
+export interface LibraryImagePickerSlotProps {
+  // open 表示选择器是否显示。
+  open: boolean;
+  // maxSelect 是最多可选张数。
+  maxSelect: number;
+  // onClose 关闭选择器。
+  onClose: () => void;
+  // onPick 返回所选图片文件，顺序即选择顺序。
+  onPick: (files: File[]) => void;
 }
 
 // BatchPhase 表示批量铺货流程当前所在的步骤。
@@ -162,6 +179,8 @@ export interface ItemPublishBatchState {
   setBatchCategoryKeyword: Dispatch<SetStateAction<string>>;
   // batchCategoryLoading 表示默认类目推荐请求是否正在执行。
   batchCategoryLoading: boolean;
+  // batchCategoryCandidates 是最近一次类目推荐返回的候选类目；仅在默认类目已选中且候选多于一项时展示选择列表。
+  batchCategoryCandidates: PublishCategory[];
   // batchFallbackCategory 是默认类目配置。
   batchFallbackCategory: BatchFallbackCategory;
   // setBatchFallbackCategory 更新默认类目配置。

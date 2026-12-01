@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
+
+	"xianyu-go/internal/money"
 )
 
 // orderAmountPattern 用于本次流程后续判断的订单AmountPattern
@@ -403,9 +403,8 @@ func NormalizeOrderAmount(raw string) (string, bool) {
 	} else if !orderAmountPattern.MatchString(raw) {
 		return "", false
 	}
-	// value、err 用于本次流程后续判断的value、err
-	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsInf(value, 0) || math.IsNaN(value) {
+	// 金额以整数分校验：格式非法、非有限值或超过 money.MaxOrderAmountCents（1000 万元）一律拒绝，防止异常金额进入统计。
+	if _, err := money.ParseOrderAmountCents(raw); err != nil {
 		return "", false
 	}
 	return raw, true
@@ -430,7 +429,9 @@ func shouldUpdateOrderStatus(current, incoming string, platformSnapshot bool) bo
 	// early 用于本次流程后续判断的early
 	early := incoming == "processing" || incoming == "paid" || incoming == "pending_ship"
 	// advanced 用于本次流程后续判断的advanced
-	advanced := current == "shipped" || current == "completed" || current == "refunding" || current == "cancelled"
+	// 部分发货状态与付款门禁（paidDeliveryBlockedReason）语义一致：已有发货副作用，迟到的待发货事件不得回退并再次触发发卡。
+	advanced := current == "shipped" || current == "completed" || current == "refunding" || current == "cancelled" ||
+		current == "partial_success" || current == "partial_pending_finalize"
 	if early && advanced {
 		return false
 	}

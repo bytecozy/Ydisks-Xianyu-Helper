@@ -38,11 +38,19 @@ func TestMigrate_AppliesCleanSchema(t *testing.T) {
 		{"orders", "deleted_at"},
 		{"cookies", "auto_consign"},
 		{"cookies", "auto_bargain"},
+		{"cookies", "auto_relist"},
+		{"cookies", "consign_proof_mode"},
+		{"cookies", "consign_proof_text"},
+		{"cookies", "manual_takeover_minutes"},
+		{"cookies", "manual_takeover_scope"},
+		{"cookies", "reply_merge_seconds"},
+		{"keywords", "notify_manual"},
 		{"cards", "image_url"},
 		{"cards", "delay_seconds"},
 		{"keywords", "item_id"},
 		{"keywords", "keyword_expressions"},
 		{"keywords", "match_type"},
+		{"card_sale_records", "content"},
 		{"item_info", "multi_quantity_delivery"},
 		{"item_info", "deleted_at"},
 		{"automation_rules", "deleted_at"},
@@ -199,8 +207,11 @@ func TestMigrate_ExistingAutomationRunsReceiveEmptyDeliveryProof(t *testing.T) {
 	}
 	// finalVersion、versionErr 验证升级已包含当前全部迁移，不能仅证明旧 delivery_proof 列存在。
 	finalVersion, versionErr := goose.GetDBVersion(rawDB)
-	if versionErr != nil || finalVersion != 54 {
+	if versionErr != nil || finalVersion != 72 {
 		t.Fatalf("final migration version=%d err=%v", finalVersion, versionErr)
+	}
+	if !tableExists(t, rawDB, "api_access_tokens") || !columnExists(t, rawDB, "api_access_tokens", "token_hash") || !columnExists(t, rawDB, "api_access_tokens", "scopes_json") {
+		t.Fatal("API access token digest table should be created by migration 00064")
 	}
 	if !tableExists(t, rawDB, "order_ownership_repairs") {
 		t.Fatal("升级后必须创建订单归属修正审计表")
@@ -282,13 +293,13 @@ func TestMigrate_UpgradesDatabaseWithMainChatVersions(t *testing.T) {
 	if !columnExists(t, rawDB, "automation_rule_actions", "delivery_template_id") {
 		t.Fatal("automation_rule_actions should reference delivery templates")
 	}
-	// finalVersion、versionErr 验证迁移账本已推进到关键词多表达式语义的 00054，或记录读取失败。
+	// finalVersion、versionErr 验证迁移账本已推进到最新迁移 00072，或记录读取失败。
 	finalVersion, versionErr := goose.GetDBVersion(rawDB)
 	if versionErr != nil {
 		t.Fatalf("read final migration version: %v", versionErr)
 	}
-	if finalVersion != 54 {
-		t.Fatalf("final migration version=%d, want 54", finalVersion)
+	if finalVersion != 72 {
+		t.Fatalf("final migration version=%d, want 72", finalVersion)
 	}
 	if !columnExists(t, rawDB, "keywords", "keyword_expressions") || !columnExists(t, rawDB, "keywords", "match_type") {
 		t.Fatal("keywords should include expression collection and match type columns")
@@ -433,14 +444,22 @@ func TestLatestMigrationsDownUpSQLite(t *testing.T) {
 		{"automation_runs", "delivery_proof"},
 		{"keywords", "keyword_expressions"},
 		{"keywords", "match_type"},
+		{"card_sale_records", "content"},
+		{"cookies", "manual_takeover_minutes"},
+		{"cookies", "reply_merge_seconds"},
+		{"keywords", "notify_manual"},
+		{"agent_reply_settings", "protocol"},
+		{"agent_reply_settings", "model"},
+		{"agent_reply_settings", "system_prompt"},
+		{"agent_remote_sessions", "session_id"},
 	} {
 		if !columnExists(t, d, c.table, c.col) {
 			t.Fatalf("column missing after re-up: %s.%s", c.table, c.col)
 		}
 	}
-	// finalVersion、versionErr 验证完整回滚后重新升级仍到达最新迁移 00054。
+	// finalVersion、versionErr 验证完整回滚后重新升级仍到达最新迁移 00072。
 	finalVersion, versionErr := goose.GetDBVersion(d)
-	if versionErr != nil || finalVersion != 54 {
+	if versionErr != nil || finalVersion != 72 {
 		t.Fatalf("final migration version=%d err=%v", finalVersion, versionErr)
 	}
 	// val 用于本次流程后续判断的val

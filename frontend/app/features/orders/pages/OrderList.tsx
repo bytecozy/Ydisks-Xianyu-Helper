@@ -1,11 +1,13 @@
-import { ChevronLeft,ChevronRight,Edit,ExternalLink,Eye,PackageCheck,RefreshCw,Save,Trash2,Truck,User as UserIcon,X } from 'lucide-react';
+import { ChevronLeft,ChevronRight,Edit,ExternalLink,Eye,PackageCheck,RefreshCw,Save,Tag,Trash2,Truck,User as UserIcon,X } from 'lucide-react';
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { formatLocalDateTime } from '../../../../dateTime';
 import type { OrderStatus } from '../api';
+import { DeliveredCardsSection } from '../components/DeliveredCardsSection';
 import { OrderFilterBar } from '../components/OrderFilterBar';
 import { useOrderQuery } from '../hooks';
 import { useOrderActions } from '../orderActions';
+import { PageHeader } from '../../../../shared/ui/PageHeader';
 
 // StatusBadge 渲染订单状态徽标。
 const StatusBadge: React.FC<{ /** status 表示状态。 */ status: OrderStatus }> = ({ status }) => {
@@ -55,11 +57,20 @@ const OrderList: React.FC = () => {
     showShipModal,
     shipLoading,
     shipResult,
+    showPriceModal,
+    priceOrder,
+    priceDraft,
+    priceLoading,
+    priceResult,
     syncingOrderId,
     deletingOrderId,
     handleSync,
     handleShip,
     executeShip,
+    handleAdjustPrice,
+    setPriceDraft,
+    executeAdjustPrice,
+    closePriceModal,
     handleViewDetail,
     handleEdit,
     handleSaveEdit,
@@ -89,14 +100,10 @@ const OrderList: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex flex-col md:flex-row justify-between md:items-end gap-4">
-        <div>
-          <h2 className="text-4xl font-extrabold text-gray-900 tracking-tight">订单中心</h2>
-          <p className="text-gray-500 mt-2 font-medium">查看所有闲鱼交易记录与状态。</p>
-        </div>
+    <div className="min-w-0 space-y-8 animate-fade-in">
+      <PageHeader title="订单中心" description="查看所有闲鱼交易记录与状态。">
         <div className="flex items-center gap-3">
-            <button onClick={loadOrders} className="p-3 rounded-2xl bg-white border border-gray-100 text-gray-600 hover:bg-gray-50 hover:text-black transition-colors shadow-sm">
+            <button onClick={loadOrders} className="p-3 rounded-2xl bg-white border border-gray-100 text-gray-600 hover:bg-gray-50 hover:text-ink transition-colors shadow-sm">
                 <RefreshCw className={`w-5 h-5 ${loading ? 'animate-spin' : ''}`} />
             </button>
             <button onClick={handleSync} className="ios-btn-primary px-6 py-3 rounded-2xl font-bold shadow-lg shadow-blue-200 text-sm flex items-center gap-2">
@@ -104,7 +111,7 @@ const OrderList: React.FC = () => {
                 一键同步订单
             </button>
         </div>
-      </div>
+      </PageHeader>
 
       <div className="ios-card rounded-xl overflow-hidden shadow-lg border-0 bg-white">
         <OrderFilterBar
@@ -118,10 +125,10 @@ const OrderList: React.FC = () => {
           onSearchChange={handleSearchChange}
         />
 
-        {/* Table */}
-        <div className="overflow-x-auto min-h-[400px]">
-          <table className="w-full text-left border-collapse table-fixed">
-            <thead>
+        {/* 订单列表：lg 及以上保持原表格列布局；lg 以下同一份 DOM 退化为“每单一张卡片、内部上下排列”，避免五列表格在手机上被挤压。 */}
+        <div className="overflow-x-auto lg:min-h-[400px]">
+          <table className="block w-full text-left border-collapse lg:table lg:table-fixed">
+            <thead className="hidden lg:table-header-group">
               <tr className="bg-white text-gray-400 text-xs font-bold uppercase tracking-wider border-b border-gray-50">
                 <th className="px-6 py-5" style={{width: '28%'}}>订单信息</th>
                 <th className="px-6 py-5" style={{width: '26%'}}>买家信息</th>
@@ -130,11 +137,11 @@ const OrderList: React.FC = () => {
                 <th className="px-6 py-5 text-right" style={{width: '22%'}}>操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-50">
+            <tbody className="block divide-y divide-gray-50 lg:table-row-group">
               {orders.map(/* 当前回调处理集合中的单个元素。 */ (order) => (
-                <tr key={order.id} className="hover:bg-warning-50/50 transition-colors group">
-                  <td className="px-6 py-5">
-                    <div className="flex items-center gap-5">
+                <tr key={order.id} className="grid grid-cols-2 items-center gap-y-3 px-1 py-4 hover:bg-warning-50/50 transition-colors group lg:table-row lg:p-0">
+                  <td className="col-span-2 px-3 lg:table-cell lg:px-6 lg:py-5">
+                    <div className="flex items-center gap-4 lg:gap-5">
                       <div className="w-14 h-14 rounded-xl bg-gray-100 overflow-hidden shadow-sm border border-gray-100 flex-shrink-0">
                         {order.item_image ? (
                             <img src={order.item_image} alt="" className="w-full h-full object-cover" />
@@ -155,7 +162,7 @@ const OrderList: React.FC = () => {
                       </div>
                     </div>
                   </td>
-                  <td className="px-6 py-5">
+                  <td className="col-span-2 border-t border-gray-50 px-3 pt-3 lg:table-cell lg:border-0 lg:px-6 lg:py-5 lg:pt-5">
                       <div className="flex flex-col gap-1">
                           <div className="text-xs text-gray-500">买家ID</div>
                           <div className="text-sm font-bold text-gray-800">{order.buyer_id}</div>
@@ -179,40 +186,50 @@ const OrderList: React.FC = () => {
                           )}
                       </div>
                   </td>
-                  <td className="px-6 py-5 text-base font-extrabold text-gray-900 font-feature-settings-tnum">
+                  <td className="px-3 text-base font-extrabold text-gray-900 font-feature-settings-tnum before:mr-2 before:text-xs before:font-bold before:text-gray-400 before:content-['实付金额'] lg:table-cell lg:px-6 lg:py-5 lg:before:content-none">
                     {order.amount ? `¥${order.amount}` : <span className="text-xs text-amber-600 font-bold">待获取</span>}
                   </td>
-                  <td className="px-6 py-5">
+                  <td className="px-3 text-right lg:table-cell lg:px-6 lg:py-5 lg:text-left">
                     <StatusBadge status={order.status} />
                   </td>
-                  <td className="px-6 py-5 text-right">
+                  <td className="col-span-2 flex flex-wrap items-center justify-end gap-y-2 border-t border-gray-50 px-3 pt-3 lg:table-cell lg:border-0 lg:px-6 lg:py-5 lg:text-right">
                     {order.status === 'pending_ship' && (
                         <button
                             onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleShip(order.order_id)}
-                            className="mr-2 text-white bg-black hover:bg-gray-800 shadow-lg shadow-gray-200 text-xs font-bold px-3 py-2 rounded-xl transition-all active:scale-95"
+                            className="mr-2 text-on-contrast bg-contrast hover:bg-contrast/90 shadow-lg shadow-gray-200 text-xs font-bold px-3 py-2 rounded-xl transition-all active:scale-95"
                         >
                             立即发货
+                        </button>
+                    )}
+                    {order.status === 'processing' && (
+                        <button
+                            onClick={/* 打开该未付款订单的改价弹窗。 */ () => handleAdjustPrice(order)}
+                            className="mr-2 inline-flex items-center gap-1 text-amber-700 bg-amber-50 hover:bg-amber-100 text-xs font-bold px-3 py-2 rounded-xl transition-all active:scale-95"
+                            title="修改未付款订单价格"
+                        >
+                            <Tag className="w-3.5 h-3.5" />
+                            改价
                         </button>
                     )}
                     <a
                       href={`https://www.goofish.com/order-detail?orderId=${order.order_id}&role=seller`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mr-2 inline-flex text-gray-400 hover:text-blue-600 p-2 rounded-xl hover:bg-blue-50 transition-colors"
+                      className="mr-2 inline-flex text-gray-400 hover:text-blue-600 p-3 lg:p-2 rounded-xl hover:bg-blue-50 transition-colors"
                       title="查看闲鱼详情"
                     >
                       <ExternalLink className="w-4 h-4" />
                     </a>
                     <button
                       onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleViewDetail(order)}
-                      className="mr-2 text-gray-400 hover:text-blue-600 p-2 rounded-xl hover:bg-blue-50 transition-colors"
+                      className="mr-2 text-gray-400 hover:text-blue-600 p-3 lg:p-2 rounded-xl hover:bg-blue-50 transition-colors"
                       title="查看详情"
                     >
                       <Eye className="w-4 h-4" />
                     </button>
                     <button
                       onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleEdit(order)}
-                      className="mr-2 text-gray-400 hover:text-black p-2 rounded-xl hover:bg-gray-100 transition-colors"
+                      className="mr-2 text-gray-400 hover:text-ink p-3 lg:p-2 rounded-xl hover:bg-gray-100 transition-colors"
                       title="编辑订单"
                     >
                       <Edit className="w-4 h-4" />
@@ -220,7 +237,7 @@ const OrderList: React.FC = () => {
                     <button
                       onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleSyncSingle(order.order_id)}
                       disabled={syncingOrderId === order.order_id}
-                      className="mr-2 text-gray-400 hover:text-green-600 p-2 rounded-xl hover:bg-green-50 transition-colors disabled:opacity-50"
+                      className="mr-2 text-gray-400 hover:text-green-600 p-3 lg:p-2 rounded-xl hover:bg-green-50 transition-colors disabled:opacity-50"
                       title="同步订单"
                     >
                       <RefreshCw className={`w-4 h-4 ${syncingOrderId === order.order_id ? 'animate-spin' : ''}`} />
@@ -228,7 +245,7 @@ const OrderList: React.FC = () => {
                     <button
                       onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleDelete(order.order_id)}
                       disabled={deletingOrderId === order.order_id}
-                      className="text-gray-400 hover:text-red-500 p-2 rounded-xl hover:bg-red-50 transition-colors disabled:opacity-50"
+                      className="text-gray-400 hover:text-red-500 p-3 lg:p-2 rounded-xl hover:bg-red-50 transition-colors disabled:opacity-50"
                       title="删除订单"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -361,6 +378,9 @@ const OrderList: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {/* 已发卡密：按订单号 key 挂载，切换订单会取消旧请求并清空明文 */}
+              <DeliveredCardsSection key={selectedOrder.order_id} orderId={selectedOrder.order_id} />
             </div>
 
             <div className="modal-footer">
@@ -473,6 +493,86 @@ const OrderList: React.FC = () => {
                 {shipResult?.success ? '完成' : '取消'}
               </button>
             </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Price Modal - 未付款订单改价 */}
+      {showPriceModal && priceOrder && createPortal(
+        <div className="modal-overlay-centered">
+          <div className="modal-container" style={{ maxWidth: '440px' }}>
+            <div className="modal-header">
+              <div className="flex items-center justify-between w-full">
+                <h3 className="text-2xl font-extrabold text-gray-900">修改订单价格</h3>
+                <button
+                  onClick={closePriceModal}
+                  aria-label="关闭改价弹窗"
+                  className="p-2 bg-gray-100 rounded-full hover:bg-gray-200 transition-colors"
+                >
+                  <X className="w-5 h-5 text-gray-600" />
+                </button>
+              </div>
+            </div>
+
+            <form
+              onSubmit={/* 提交改价；Enter 与按钮共用同一提交路径。 */ event => { event.preventDefault(); void executeAdjustPrice(); }}
+            >
+              <div className="modal-body space-y-4">
+                <div className="text-xs text-gray-500 font-medium">
+                  订单ID: {priceOrder.order_id}
+                  <div className="mt-1">当前金额: {priceOrder.amount ? `¥${priceOrder.amount}` : '待获取'}</div>
+                </div>
+                <label className="block">
+                  <span className="text-sm font-bold text-gray-800">改价后的订单总价（元）</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    autoFocus
+                    value={priceDraft}
+                    onChange={/* 同步改价金额草稿。 */ event => setPriceDraft(event.target.value)}
+                    disabled={priceLoading || priceResult?.success === true}
+                    placeholder="例如 8.80"
+                    className="mt-2 w-full rounded-xl border-2 border-gray-200 px-4 py-3 text-base font-bold text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-50"
+                  />
+                </label>
+                <p className="text-xs text-gray-500 leading-relaxed">
+                  仅买家尚未付款的订单可改价，运费固定为 0。改价会直接提交到闲鱼，提交后无法在此撤销，请确认金额无误。
+                </p>
+
+                {priceLoading && (
+                  <div className="flex items-center justify-center gap-2 py-2">
+                    <RefreshCw className="w-4 h-4 animate-spin text-gray-500" />
+                    <span className="text-sm text-gray-500">正在提交改价...</span>
+                  </div>
+                )}
+
+                {priceResult && (
+                  <div role="status" className={`p-3 rounded-xl text-sm ${priceResult.success ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-800'}`}>
+                    {priceResult.success ? '✓ ' : '✗ '}{priceResult.message}
+                  </div>
+                )}
+              </div>
+
+              <div className="modal-footer flex gap-3">
+                <button
+                  type="button"
+                  onClick={closePriceModal}
+                  className="flex-1 px-6 py-3 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold transition-colors"
+                >
+                  {priceResult?.success ? '完成' : '取消'}
+                </button>
+                {!priceResult?.success && (
+                  <button
+                    type="submit"
+                    disabled={priceLoading}
+                    className="flex-1 px-6 py-3 rounded-xl bg-contrast hover:bg-contrast/90 text-on-contrast font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    确认改价
+                  </button>
+                )}
+              </div>
+            </form>
           </div>
         </div>,
         document.body

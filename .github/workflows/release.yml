@@ -80,6 +80,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: 配置 Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: 下载全部构建产物
         uses: actions/download-artifact@v8
         with:
@@ -87,7 +93,7 @@ jobs:
           path: dist/artifacts
           merge-multiple: true
 
-      - name: 校验桌面产物并生成校验和
+      - name: 校验发布产物并生成校验和
         shell: bash
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -131,6 +137,8 @@ jobs:
           find dist/release -maxdepth 1 -type f -printf '%f\n' | sort
           echo "准备发布的 Docker 摘要："
           find dist/digests -maxdepth 1 -type f -printf '%f\n' | sort
+          (cd skills && zip -qr "$GITHUB_WORKSPACE/dist/release/ydxianyu-operator-skill-$APP_VERSION.zip" ydxianyu-operator)
+          bash tools/release/build-cli-archives.sh "$APP_VERSION" dist/release
           (cd dist/release && sha256sum * > SHA256SUMS)
 
       - name: 配置 Docker Buildx
@@ -196,3 +204,39 @@ jobs:
               --notes-file "$release_notes_file" \
               --title "Ydisks 闲鱼助手 $APP_VERSION"
           fi
+
+  npm:
+    name: 发布 ydxianyu-cli 到 npm
+    needs:
+      - prepare
+      - publish
+    # 可信发布配置完成后由仓库变量开启，见 packaging/npm/README.md。
+    if: vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: 检出正式版本代码
+        uses: actions/checkout@v6
+
+      - name: 配置 Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 配置 Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: 构建并发布 npm 包
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+        run: |
+          set -Eeuo pipefail
+          node packaging/npm/build.mjs --version "$APP_VERSION"
+          node packaging/npm/publish.mjs

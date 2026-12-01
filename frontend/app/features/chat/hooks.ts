@@ -1,17 +1,28 @@
 import type React from 'react';
 import { useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState } from 'react';
+import { consumeChatAccountTarget } from '../../../shared/browser/chatAccountTarget';
 import { emojiURL,renderXianyuText,xianyuEmojis } from '../../../chatEmojis';
 import type { AccountDetail,ChatMessage,ChatSession } from './api';
-import { confirmedOutgoingMessageFromError,deleteChatSession,getAccountDetails,getAccountRuntimeStatuses,getChatMessagePage,getChatSessionPage,markChatRead,sendChatImage,sendChatMessage,uncertainOutgoingMessageFromError } from './api';
+import { confirmedOutgoingMessageFromError,deleteChatSession,getAccountDetails,getAccountRuntimeStatuses,getChatMessagePage,getChatSessionPage,markChatRead,sendChatImage,sendChatLibraryImage,sendChatMessage,uncertainOutgoingMessageFromError } from './api';
 import { publishChatUnreadStatus,subscribeToChatLiveEvents } from './liveEvents';
 import { collectChatReadReceipts,filterChatSessions,formatClock,isChatAbortError,isCurrentChatRequest,markOutgoingMessagesReadByIncoming,mergeChatSessions,mergeLiveMessage,mergeOlderMessages,messageTime } from './state';
 import type { ChatFeatureState,ChatLiveState,SessionsByAccount } from './types';
+import type { ChatDeepLink } from '../../../shared/browser/chatDeepLink';
+import { libraryImageContentUrl,type LibraryImageChoice } from '../../../shared/ui/imageSource';
+
+/** ChatImageSource 是一次图片发送的来源：本地文件，或图片库图片（由服务端读取字节）。 */
+type ChatImageSource = File | {
+  /** libraryImageId 是待发送的图片库图片主键，字节由服务端读取。 */
+  libraryImageId: number;
+};
 
 /** PendingImagePreview 描述等待用户确认的本地图片预览及其资源所有权。 */
 type PendingImagePreview = {
-  /** file 保存当前预览会话待发送的图片文件。 */
-  file: File;
-  /** url 保存由浏览器创建、仅在当前预览会话有效的临时地址。 */
+  /** file 保存当前预览会话待发送的本地图片文件；选择图片库图片时为空。 */
+  file?: File;
+  /** libraryImage 保存待发送的图片库图片；选择本地文件时为空。 */
+  libraryImage?: LibraryImageChoice;
+  /** url 保存预览地址：本地文件为浏览器创建的临时地址，图片库图片为内容接口地址。 */
   url: string;
 };
 
@@ -27,9 +38,9 @@ export type UseChatResult = ChatFeatureState & {
   scrollRef: React.MutableRefObject<HTMLDivElement | null>;
   /** 图片文件输入引用。 */
   imageInputRef: React.MutableRefObject<HTMLInputElement | null>;
-  /** 更新当前账号。 */
+  /** 更新当前账号；用户主动切换时同时丢弃尚未消费的深链目标。 */
   setActiveAccountID: React.Dispatch<React.SetStateAction<string>>;
-  /** 更新当前会话。 */
+  /** 更新当前会话；用户手动选择时同时丢弃尚未消费的深链目标。 */
   setActiveChatID: React.Dispatch<React.SetStateAction<string>>;
   /** 更新搜索文本。 */
   setSearch: React.Dispatch<React.SetStateAction<string>>;
@@ -47,6 +58,10 @@ export type UseChatResult = ChatFeatureState & {
   loadOlderMessages: () => Promise<void>;
   /** 根据滚动位置更新自动滚动策略。 */
   handleMessageScroll: () => void;
+  /** 消息区是否离底部较远，用于显示“回到最新消息”悬浮按钮。 */
+  showJumpToBottom: boolean;
+  /** 平滑滚动到最新一条消息并恢复新消息自动跟随。 */
+  scrollToBottom: () => void;
   /** 发送文本消息。 */
   handleSend: () => Promise<void>;
   /** 发送快捷回复且保留正在编辑的普通消息草稿。 */
@@ -55,6 +70,10 @@ export type UseChatResult = ChatFeatureState & {
   handleImage: (file?: File) => Promise<void>;
   /** 从剪贴板候选文件中选择首张图片进入预览。 */
   handlePastedImages: (files: File[]) => Promise<void>;
+  /** 选择图片库图片并进入与本地图片相同的确认预览。 */
+  handleLibraryImage: (image: LibraryImageChoice) => void;
+  /** 直接发送图片快捷回复引用的图片库图片，沿用文字快捷回复的发送保护。 */
+  handleQuickReplyImage: (libraryImageId: number) => Promise<void>;
   /** 确认发送当前预览图片。 */
   confirmSendImage: () => Promise<void>;
   /** 取消当前图片预览并释放临时地址。 */
@@ -87,16 +106,19 @@ export type UseChatResult = ChatFeatureState & {
   messageTime: typeof messageTime;
 };
 
-/** 统一管理聊天账号、会话、消息分页、实时连接和发送重试状态。 */
-export const useChat = (): UseChatResult => {
+/**
+ * 统一管理聊天账号、会话、消息分页、实时连接和发送重试状态。
+ * initialChatLink 是通知深链传入的一次性账号与会话目标；初始加载优先选中该目标，用户后续主动操作会覆盖并清除它。
+ */
+export const useChat = (initialChatLink?: ChatDeepLink): UseChatResult => {
   // accounts 保存启用账号及其运行状态。
   const [accounts, setAccounts] = useState<AccountDetail[]>([]);
-  // activeAccountID 保存当前选中的账号。
-  const [activeAccountID, setActiveAccountID] = useState('');
+  // activeAccountID 保存当前选中的账号；setActiveAccountIDState 只由 Hook 内部初始化写入。
+  const [activeAccountID, setActiveAccountIDState] = useState('');
   // sessionsByAccount 按账号隔离会话列表。
   const [sessionsByAccount, setSessionsByAccount] = useState<SessionsByAccount>({});
-  // activeChatID 保存当前选中的会话。
-  const [activeChatID, setActiveChatID] = useState('');
+  // activeChatID 保存当前选中的会话；setActiveChatIDState 由自动选择和删除收口内部写入。
+  const [activeChatID, setActiveChatIDState] = useState('');
   // messages 保存当前会话消息。
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   // search 保存会话搜索文本。
@@ -144,11 +166,15 @@ export const useChat = (): UseChatResult => {
   // retryText 保存最近失败的文本消息。
   const [retryText, setRetryText] = useState<string | null>(null);
   // retryImage 保存最近失败的图片消息。
-  const [retryImage, setRetryImage] = useState<File | null>(null);
+  const [retryImage, setRetryImage] = useState<ChatImageSource | null>(null);
   // activeAccountRef 供实时回调读取最新账号。
   const activeAccountRef = useRef('');
   // activeChatRef 供实时回调读取最新会话。
   const activeChatRef = useRef('');
+  // pendingDeepLinkChatRef 保存尚未匹配到会话列表的深链目标；匹配成功或用户主动切换账号/会话后清空，避免迟到列表意外覆盖手动选择。
+  const pendingDeepLinkChatRef = useRef<ChatDeepLink | undefined>(
+    initialChatLink && initialChatLink.accountID && initialChatLink.chatID ? initialChatLink : undefined,
+  );
   // sessionsByAccountRef 保存最近一次已提交的本地会话快照，实时消息只用它判断是否允许平台补齐。
   const sessionsByAccountRef = useRef<SessionsByAccount>({});
   // scrollRef 指向消息滚动容器。
@@ -198,13 +224,31 @@ export const useChat = (): UseChatResult => {
 	// deletionNeedsLocalReloadRef 记录删除隔离期间是否收到目标事件，收口后只追加一次本地读取。
 	const deletionNeedsLocalReloadRef = useRef(false);
 
+  /** setActiveAccountID 处理用户主动切换账号，并丢弃尚未消费的深链目标；调用语义与 React setState 一致。 */
+  const setActiveAccountID = useCallback<React.Dispatch<React.SetStateAction<string>>>(/* action 是新的账号标识或基于旧标识的更新函数。 */ action => {
+    pendingDeepLinkChatRef.current = undefined;
+    setActiveAccountIDState(action);
+  }, []);
+
+  /** setActiveChatID 处理用户手动选择会话，并丢弃尚未消费的深链目标；调用语义与 React setState 一致。 */
+  const setActiveChatID = useCallback<React.Dispatch<React.SetStateAction<string>>>(/* action 是新的会话标识或基于旧标识的更新函数。 */ action => {
+    pendingDeepLinkChatRef.current = undefined;
+    setActiveChatIDState(action);
+  }, []);
+
   useEffect(/* 当前回调同步 React 副作用和资源生命周期。 */ () => { activeAccountRef.current = activeAccountID; }, [activeAccountID]);
   useEffect(/* 当前回调同步当前会话并在用户主动选择后解除该账号的自动选择屏蔽。 */ () => {
     activeChatRef.current = activeChatID;
     if (activeChatID && suppressAutoSelectAccountRef.current === activeAccountID) suppressAutoSelectAccountRef.current = '';
   }, [activeAccountID, activeChatID]);
   useLayoutEffect(/* 当前回调在浏览器处理下一条实时事件前同步已经提交的会话列表快照。 */ () => { sessionsByAccountRef.current = sessionsByAccount; }, [sessionsByAccount]);
-  useEffect(/* 当前回调在切换账号或会话时清理只针对旧会话的发送状态收口提示。 */ () => { setSendNotice(''); }, [activeAccountID, activeChatID]);
+  useEffect(/* 当前副作用仅在账号或会话切换时清空草稿、重试来源和错误，防止旧上下文的内容或重试动作被发送到新会话。 */ () => {
+    setDraft('');
+    setRetryText(null);
+    setRetryImage(null);
+    setError('');
+    setSendNotice('');
+  }, [activeAccountID, activeChatID]);
 
   /** 刷新指定账号的联系人列表，并丢弃过期响应。 */
   const reloadSessions = useCallback(/* 当前回调封装可复用的交互处理逻辑。 */ async (accountID: string): Promise<ChatSession[]> => {
@@ -302,11 +346,19 @@ export const useChat = (): UseChatResult => {
         setStoredContactCursors(Object.fromEntries(sessionPages.map(/* 当前回调记录每个账号本地联系人首页的下一游标。 */ ([id, page]) => [id, page.next_stored_cursor])));
         setPlatformHasMoreContacts(Object.fromEntries(sessionPages.map(/* 当前回调记录每个账号平台联系人分页状态。 */ ([id, page]) => [id, page.platform_has_more ?? page.has_more])));
         setStoredHasMoreContacts(Object.fromEntries(sessionPages.map(/* 当前回调记录每个账号本地联系人分页状态。 */ ([id, page]) => [id, page.stored_has_more ?? page.has_more])));
-        // stored 已保存数据。
+        // target 保存账号页交接的一次性目标账号；初始加载只消费一次，避免后续导航复用旧账号。
+        const target = consumeChatAccountTarget();
+        // stored 保存上一次由用户选择的账号标识，作为没有交接目标和深链目标时的回退。
         const stored = window.localStorage.getItem('ydisks.chat.account.v1') || '';
-        // first 首项。
-        const first = enabled.some(/* 当前回调处理集合中的单个元素。 */ account => account.id === stored) ? stored : enabled[0]?.id || '';
-        setActiveAccountID(first);
+        // deepLinkAccountID 保存 URL 深链指定的账号；只有该账号仍启用时才会被优先选中。
+        const deepLinkAccountID = initialChatLink?.accountID || '';
+        // first 保存初始选中的账号：优先 URL 深链，其次账号页交接目标，再次上次选择，最后首个启用账号。
+        const first = enabled.some(/* 当前回调判断深链账号是否为当前可用的启用账号。 */ account => account.id === deepLinkAccountID)
+          ? deepLinkAccountID
+          : enabled.some(/* 当前回调判断交接目标是否为当前可用的启用账号。 */ account => account.id === target)
+            ? target
+            : enabled.some(/* 当前回调判断上次选择是否仍为当前可用的启用账号。 */ account => account.id === stored) ? stored : enabled[0]?.id || '';
+        setActiveAccountIDState(first);
       } catch (/* loadError 表示加载错误。 */ loadError) {
         if (!controller.signal.aborted) setError(loadError instanceof Error ? loadError.message : '加载聊天数据失败');
       } finally {
@@ -349,13 +401,20 @@ export const useChat = (): UseChatResult => {
     };
   }, []);
 
-  useEffect(/* 当前回调同步 React 副作用和资源生命周期。 */ () => {
+  useEffect(/* 当前副作用在账号切换或会话列表变化时修正当前会话，并消费一次性深链目标。 */ () => {
     if (!activeAccountID) return;
     window.localStorage.setItem('ydisks.chat.account.v1', activeAccountID);
-    // sessions 会话列表。
+    // sessions 保存当前账号已加载的会话列表；深链会话可能分布在后续分页中。
     const sessions = sessionsByAccount[activeAccountID] || [];
+    // deepLink 保存尚未消费的深链目标；只有账号匹配且目标会话已加载时才消费，未命中时保留等待后续会话更新。
+    const deepLink = pendingDeepLinkChatRef.current;
+    if (deepLink && deepLink.accountID === activeAccountID && sessions.some(/* 当前回调判断深链会话是否已出现在当前账号列表中。 */ session => session.chat_id === deepLink.chatID)) {
+      pendingDeepLinkChatRef.current = undefined;
+      setActiveChatIDState(deepLink.chatID);
+      return;
+    }
     if (suppressAutoSelectAccountRef.current === activeAccountID && !activeChatRef.current) return;
-    setActiveChatID(/* 当前回调处理集合中的单个元素。 */ current => sessions.some(/* 当前回调处理集合中的单个元素。 */ session => session.chat_id === current) ? current : sessions[0]?.chat_id || '');
+    setActiveChatIDState(/* 当前回调在会话上下文失效时回退到首条会话。 */ current => sessions.some(/* 当前回调判断当前会话是否仍属于最新会话列表。 */ session => session.chat_id === current) ? current : sessions[0]?.chat_id || '');
   }, [activeAccountID, sessionsByAccount]);
 
   useEffect(/* 当前副作用将所有已加载账号会话的未读聚合状态回传给应用壳，红点只能在没有任何未读时消失。 */ () => {
@@ -459,7 +518,7 @@ export const useChat = (): UseChatResult => {
     // preview 保存本次渲染仍然拥有的图片预览；状态替换或组件卸载时释放地址。
     const preview = pendingImage;
     return /* 当前回调释放已不再使用的图片对象地址。 */ () => {
-      if (preview) URL.revokeObjectURL(preview.url);
+      if (preview?.file) URL.revokeObjectURL(preview.url);
     };
   }, [pendingImage]);
 
@@ -551,6 +610,18 @@ export const useChat = (): UseChatResult => {
     return subscribeToChatLiveEvents(handleLiveEvent);
   }, [handleLiveMessage]);
 
+  // showJumpToBottom 表示用户已向上翻看历史，需要显示回到底部按钮；由滚动位置驱动，只在跨越阈值时变化。
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  /** 平滑滚动到最新消息并恢复自动跟随。 */
+  const scrollToBottom = useCallback(/* 点击悬浮按钮时回到底部。 */ () => {
+    // container 消息滚动容器。
+    const container = scrollRef.current;
+    if (!container) return;
+    shouldScrollToBottomRef.current = true;
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+  }, []);
+
   /** 根据滚动位置决定新消息是否自动滚到底部。 */
   const handleMessageScroll = useCallback(/* 当前回调封装可复用的交互处理逻辑。 */ () => {
     // container 容器。
@@ -559,6 +630,7 @@ export const useChat = (): UseChatResult => {
     // distanceFromBottom 距离FromBottom，负责当前功能中的对应处理。
     const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
     shouldScrollToBottomRef.current = distanceFromBottom <= 48;
+    setShowJumpToBottom(distanceFromBottom > 240);
   }, []);
 
   useLayoutEffect(/* 当前回调处理用户交互或异步状态变化。 */ () => {
@@ -661,7 +733,7 @@ export const useChat = (): UseChatResult => {
   }, [activeAccountID, selectedSession, sending]);
 
   /** 发送图片消息并记录失败重试数据。 */
-  const sendImage = useCallback(/* 当前回调封装可复用的交互处理逻辑。 */ async (file: File, rememberRetry: boolean): Promise<void> => {
+  const sendImage = useCallback(/* 当前回调封装可复用的交互处理逻辑。 */ async (source: ChatImageSource, rememberRetry: boolean): Promise<void> => {
     if (!selectedSession || !activeAccountID || sending) return;
     // sequence 请求序号。
     const sequence = ++sendSequence.current;
@@ -674,7 +746,12 @@ export const useChat = (): UseChatResult => {
     setSendNotice('');
     try {
       // result 处理结果。
-      const result = await sendChatImage({ account_id: activeAccountID, chat_id: selectedSession.chat_id, peer_user_id: selectedSession.peer_user_id, peer_name: selectedSession.peer_name, peer_avatar_url: selectedSession.peer_avatar_url, item_id: selectedSession.item_id, item_title: selectedSession.item_title, image: file }, { signal: controller.signal });
+      // target 保存与图片来源无关的会话定位字段，本地文件与图片库图片共用。
+      const target = { account_id: activeAccountID, chat_id: selectedSession.chat_id, peer_user_id: selectedSession.peer_user_id, peer_name: selectedSession.peer_name, peer_avatar_url: selectedSession.peer_avatar_url, item_id: selectedSession.item_id, item_title: selectedSession.item_title };
+      // result 保存发送接口返回的出站消息，本地文件与图库图片返回同一形状。
+      const result = source instanceof File
+        ? await sendChatImage({ ...target, image: source }, { signal: controller.signal })
+        : await sendChatLibraryImage({ ...target, library_image_id: source.libraryImageId }, { signal: controller.signal });
       if (!isCurrentChatRequest(sendSequence.current, sequence, controller.signal)) return;
       setRetryImage(null);
       setMessages(/* 当前回调处理用户交互或异步状态变化。 */ current => mergeLiveMessage(current, result.message));
@@ -692,7 +769,7 @@ export const useChat = (): UseChatResult => {
           setMessages(/* 当前回调把已确认或待确认的图片消息合并到当前会话。 */ current => mergeLiveMessage(current, resolved));
           setSendNotice(confirmed ? '消息已发送，但本地状态同步失败，请刷新会话确认状态。' : '发送结果待确认，请先到闲鱼核对，避免重复发送。');
         } else {
-          if (rememberRetry) setRetryImage(file);
+          if (rememberRetry) setRetryImage(source);
           if (!isChatAbortError(sendError)) setError(sendError instanceof Error ? sendError.message : '图片发送失败');
         }
       }
@@ -731,6 +808,19 @@ export const useChat = (): UseChatResult => {
     setPendingImage({ file, url: URL.createObjectURL(file) });
   }, [activeAccountID, selectedSession, sending]);
 
+  /** 选择图片库图片并进入确认预览，不直接触发平台发送。 */
+  const handleLibraryImage = useCallback(/* 当前回调接收图片库选择结果并创建确认预览。 */ (image: LibraryImageChoice): void => {
+    if (!selectedSession || !activeAccountID || sending) return;
+    setError('');
+    setPendingImage({ libraryImage: image, url: libraryImageContentUrl(image.id) });
+  }, [activeAccountID, selectedSession, sending]);
+
+  /** 直接发送图片快捷回复；失败时记录为可重试的图片。 */
+  const handleQuickReplyImage = useCallback(/* 当前回调把图片快捷回复交给既有图片发送流程。 */ async (libraryImageId: number): Promise<void> => {
+    if (libraryImageId <= 0 || !selectedSession || !activeAccountID || sending) return;
+    await sendImage({ libraryImageId }, true);
+  }, [activeAccountID, selectedSession, sendImage, sending]);
+
   /** 从剪贴板文件中选择首张图片，其余文件仍由原生文本粘贴流程处理。 */
   const handlePastedImages = useCallback(/* 当前回调从剪贴板候选文件中筛选图片。 */ async (files: File[]): Promise<void> => {
     // image 保存剪贴板中的首张图片，只有图片才会阻止原生文本粘贴。
@@ -747,10 +837,10 @@ export const useChat = (): UseChatResult => {
   /** 确认发送当前预览图片，发送流程沿用已有请求代次和失败重试保护。 */
   const confirmSendImage = useCallback(/* 当前回调提交用户确认的图片预览。 */ async (): Promise<void> => {
     if (!pendingImage || !selectedSession || !activeAccountID || sending) return;
-    // file 保存用户确认后要提交的平台图片文件。
-    const file = pendingImage.file;
+    // source 保存用户确认后要提交的图片来源：本地文件或图片库图片。
+    const source: ChatImageSource | null = pendingImage.file ?? (pendingImage.libraryImage ? { libraryImageId: pendingImage.libraryImage.id } : null);
     setPendingImage(null);
-    await sendImage(file, true);
+    if (source) await sendImage(source, true);
   }, [activeAccountID, pendingImage, selectedSession, sendImage, sending]);
 
   /** 重试最近一次失败的文本或图片发送。 */
@@ -800,7 +890,7 @@ export const useChat = (): UseChatResult => {
 				olderController.current?.abort();
 				sendSequence.current += 1;
 				sendController.current?.abort();
-				setActiveChatID('');
+				setActiveChatIDState('');
 				setMessages([]);
 				setMessagesLoading(false);
 				setOlderLoading(false);
@@ -860,7 +950,7 @@ export const useChat = (): UseChatResult => {
   return {
     accounts, activeAccountID, activeSessions, selectedSession, activeAccount, messages, search, unreadOnly, draft, loading, messagesLoading, olderLoading, hasOlder, contactsLoading, hasMoreContacts: platformHasMoreContacts[activeAccountID] === true || storedHasMoreContacts[activeAccountID] === true, emojiOpen, sending, error, sendNotice, liveState, pendingImage,
     activeChatID, filteredSessions, scrollRef, imageInputRef, setActiveAccountID, setActiveChatID, setSearch, setUnreadOnly, setDraft, setEmojiOpen,
-		reloadSessions, loadMoreContacts, loadOlderMessages, handleMessageScroll, handleSend, handleQuickReply, handleImage, handlePastedImages, confirmSendImage, closeImagePreview, retrySend, retryAvailable: Boolean(retryText || retryImage), deletingChatID, deleteError, deleteConversation, clearDeleteError, acceptOutgoingMessage, unreadForAccount,
+		reloadSessions, loadMoreContacts, loadOlderMessages, handleMessageScroll, showJumpToBottom, scrollToBottom, handleSend, handleQuickReply, handleQuickReplyImage, handleLibraryImage, handleImage, handlePastedImages, confirmSendImage, closeImagePreview, retrySend, retryAvailable: Boolean(retryText || retryImage), deletingChatID, deleteError, deleteConversation, clearDeleteError, acceptOutgoingMessage, unreadForAccount,
     emojiURL, xianyuEmojis, renderXianyuText, formatClock, messageTime,
   };
 };

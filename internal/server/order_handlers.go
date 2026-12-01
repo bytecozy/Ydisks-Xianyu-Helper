@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -50,7 +51,7 @@ func (s *Server) listOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, orderListResponse{
@@ -132,6 +133,7 @@ func (s *Server) refreshSingleOrder(w http.ResponseWriter, r *http.Request) {
 	// result、err 用于本次流程后续判断的result、err
 	result, err := s.orders().RefreshSingle(ctx, sess.UserID, orderID)
 	if errors.Is(err, context.DeadlineExceeded) {
+		logInternalFailure(r.Context(), http.StatusGatewayTimeout, err)
 		writeErrDetails(w, http.StatusGatewayTimeout, "order_refresh_timeout", "订单刷新超时："+err.Error(), "", nil)
 		return
 	}
@@ -144,7 +146,7 @@ func (s *Server) refreshSingleOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, errOrderDetailUnsupported) {
-		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		writeInternalErr(w, r, http.StatusServiceUnavailable, err.Error(), err)
 		return
 	}
 	if errors.Is(err, errOrderCredentialChanged) {
@@ -152,7 +154,7 @@ func (s *Server) refreshSingleOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeInternalErr(w, r, http.StatusBadGateway, err.Error(), err)
 		return
 	}
 	if !result.Success {
@@ -224,7 +226,7 @@ func (s *Server) updateOrder(w http.ResponseWriter, r *http.Request) {
 		} else if errors.Is(err, orderapp.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "订单不存在")
 		} else {
-			writeErr(w, http.StatusInternalServerError, "更新失败")
+			writeInternalErr(w, r, http.StatusInternalServerError, "更新失败", err)
 		}
 		return
 	}
@@ -270,7 +272,7 @@ func (s *Server) manualShipOrders(w http.ResponseWriter, r *http.Request) {
 		UserID: sess.UserID, OrderIDs: req.OrderIDs, ShipMode: req.ShipMode,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "查询账号失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询账号失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, manualShipResponse{
@@ -279,6 +281,45 @@ func (s *Server) manualShipOrders(w http.ResponseWriter, r *http.Request) {
 		// Results 保留逐订单兼容字段，便于旧客户端展示失败原因。
 		SuccessCount: result.SuccessCount, FailedCount: result.FailedCount, Results: result.Results,
 	})
+}
+
+// adjustOrderPrice 处理单个未付款订单改价；请求体 price 为元文本，业务规则全部在应用层。
+func (s *Server) adjustOrderPrice(w http.ResponseWriter, r *http.Request) {
+	// req 保存具名改价请求。
+	var req adjustOrderPriceRequestDTO
+	if // err 是请求体解码错误，格式错误统一返回 400。
+	err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	// sess 是当前登录会话，用于订单归属校验。
+	sess := auth.SessionFromContext(r.Context())
+	// price 优先使用元文本，兼容货源台传入的整数分 price_cents。
+	price := req.Price
+	if strings.TrimSpace(price) == "" && req.PriceCents != nil && *req.PriceCents > 0 {
+		price = orderapp.FormatCents(*req.PriceCents)
+	}
+	// result、err 是改价用例结果和错误。
+	result, err := s.orders().AdjustPrice(r.Context(), orderapp.AdjustPriceRequest{UserID: sess.UserID, OrderID: chi.URLParam(r, "order_id"), Price: price})
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, adjustOrderPriceResponseDTO{Success: true, OrderID: result.OrderID, Amount: result.Amount, Status: result.Status, Message: result.Message})
+	case errors.Is(err, orderapp.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "订单不存在")
+	case errors.Is(err, orderapp.ErrForbidden):
+		writeErr(w, http.StatusForbidden, "无权操作此订单")
+	case errors.Is(err, orderapp.ErrInvalidPrice):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, orderapp.ErrOrderNotAwaitingPayment):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, orderapp.ErrPriceAdjustUnavailable):
+		writeInternalErr(w, r, http.StatusServiceUnavailable, err.Error(), err)
+	case errors.Is(err, orderapp.ErrPriceAdjustRejected):
+		logInternalFailure(r.Context(), http.StatusBadGateway, err)
+		writeErrDetails(w, http.StatusBadGateway, "order_price_failed", err.Error(), "", nil)
+	default:
+		writeInternalErr(w, r, http.StatusInternalServerError, "订单改价失败", err)
+	}
 }
 
 // importOrders 为旧客户端保留明确的退役响应；w 输出统一错误，r 不解析请求正文，也不执行订单写入。

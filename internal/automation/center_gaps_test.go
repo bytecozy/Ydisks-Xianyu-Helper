@@ -80,11 +80,18 @@ func TestHandleTaskGapBranches(t *testing.T) {
 		// store、cleanup 保存隔离数据库。
 		store, cleanup := newAutomationTestStore(t)
 		defer cleanup()
-		// replayed 是延期重放的未知角色付款任务，本地没有订单。
-		replayed := Task{Source: "ws", AccountID: "cid", TriggerType: TriggerOrderPaid, OrderID: "gap-none", Raw: map[string]any{"automation_deferred_replay": true}}
+		// 订单已由本账号订单同步写入，但对应商品尚未同步：卖家身份基本确定，仅等待商品事实。
+		if upsertErr := store.Orders.Upsert(ctx, "gap-pending", db.OrderUpsertOpts{CookieID: "cid", ItemID: "gap-unsynced-item", OrderStatus: "paid"}); upsertErr != nil {
+			t.Fatal(upsertErr)
+		}
+		// replayed 是延期重放的未知角色付款任务，本地有订单但缺商品。
+		replayed := Task{Source: "ws", AccountID: "cid", TriggerType: TriggerOrderPaid, OrderID: "gap-pending", Raw: map[string]any{"automation_deferred_replay": true}}
 		// err 保存被测调用返回的错误，用于断言失败分支是否按预期触发。
 		if _, err := New(store, nil, nil).handleTask(ctx, replayed); !errors.Is(err, errSellerRoleEvidencePending) {
 			t.Fatalf("err=%v", err)
+		} else if !strings.Contains(err.Error(), "missing_local_item") {
+			// 错误文本必须带出具体拒绝原因，供日志与人工处理通知区分缺订单和缺商品。
+			t.Fatalf("错误未携带拒绝原因: %v", err)
 		}
 	})
 	t.Run("未知角色首次事件保存失败", func(t *testing.T) {
@@ -92,8 +99,12 @@ func TestHandleTaskGapBranches(t *testing.T) {
 		store, cleanup := newAutomationTestStore(t)
 		defer cleanup()
 		execGapSQL(t, store, `ALTER TABLE automation_pending_tasks RENAME TO automation_pending_gap_hidden`)
+		// 订单已在本地但商品未同步，首次事件需要写入延期队列。
+		if upsertErr := store.Orders.Upsert(ctx, "gap-first", db.OrderUpsertOpts{CookieID: "cid", ItemID: "gap-unsynced-item", OrderStatus: "paid"}); upsertErr != nil {
+			t.Fatal(upsertErr)
+		}
 		// first 是首次到达的未知角色付款任务。
-		first := Task{Source: "ws", AccountID: "cid", TriggerType: TriggerOrderPaid, OrderID: "gap-none"}
+		first := Task{Source: "ws", AccountID: "cid", TriggerType: TriggerOrderPaid, OrderID: "gap-first"}
 		// err 保存被测调用返回的错误，用于断言失败分支是否按预期触发。
 		if _, err := New(store, nil, nil).handleTask(ctx, first); err == nil {
 			t.Fatal("保存延期任务失败应返回错误")
@@ -268,8 +279,33 @@ func TestPrepareTaskGapBranches(t *testing.T) {
 		// center 的详情查询返回空详情。
 		center := NewWithDependencies(store, nil, nil, CenterDependencies{OrderDetailFetcher: testFetcher{}})
 		// err 保存被测调用返回的错误，用于断言失败分支是否按预期触发；got 保存被测函数的实际返回值，供断言比较。
-		if got, err := center.prepareTask(ctx, paid); err != nil || got.OrderID != "prep-order" {
-			t.Fatalf("got=%+v err=%v", got, err)
+		if got, err := center.prepareTask(ctx, paid); err == nil || !strings.Contains(err.Error(), "购买数量") {
+			t.Fatalf("没有可靠数量时应拒绝自动发货: got=%+v err=%v", got, err)
+		}
+		// withQuantity 已带可靠数量的付款任务，详情为空时仍可继续。
+		withQuantity := paid
+		withQuantity.Quantity = "2"
+		// got、err 保存已有可靠数量任务的准备结果。
+		if got, err := center.prepareTask(ctx, withQuantity); err != nil || got.OrderID != "prep-order" || got.Quantity != "2" {
+			t.Fatalf("已有可靠数量应继续: got=%+v err=%v", got, err)
+		}
+	})
+	t.Run("详情缺少数量不默认一件", func(t *testing.T) {
+		// store、cleanup 保存隔离数据库。
+		store, cleanup := newAutomationTestStore(t)
+		defer cleanup()
+		// center 的详情查询成功但没有返回购买数量。
+		center := NewWithDependencies(store, nil, nil, CenterDependencies{OrderDetailFetcher: testFetcher{detail: &OrderDetail{Amount: "9.9"}}})
+		// err 保存缺少数量时的准备阶段错误。
+		if _, err := center.prepareTask(ctx, paid); err == nil || !strings.Contains(err.Error(), "购买数量") {
+			t.Fatalf("缺少数量应拒绝自动发货: %v", err)
+		}
+		// invalid 的数量文本无法识别，同样不得退化为一件。
+		invalid := paid
+		invalid.Quantity = "abc"
+		// err 保存无法识别数量时的准备阶段错误。
+		if _, err := center.prepareTask(ctx, invalid); err == nil {
+			t.Fatal("无法识别的数量应拒绝自动发货")
 		}
 	})
 	t.Run("详情写回失败", func(t *testing.T) {

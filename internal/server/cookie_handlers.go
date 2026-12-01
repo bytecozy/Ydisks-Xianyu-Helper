@@ -49,7 +49,7 @@ func (s *Server) getLongLoginSettings(w http.ResponseWriter, r *http.Request) {
 	// result 保存应用服务返回的不含凭证的长登录状态。
 	result, err := s.accountLongLoginApplication().Query(r.Context(), ownedDetail.UserID, cid)
 	if err != nil {
-		s.writeLongLoginError(w, err)
+		s.writeLongLoginError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, longLoginResponse{CanOpenLongLogin: result.CanOpenLongLogin, Enabled: result.Enabled})
@@ -74,27 +74,27 @@ func (s *Server) setLongLoginSettings(w http.ResponseWriter, r *http.Request) {
 	// result 保存应用服务返回的不含凭证的长登录状态。
 	result, err := s.accountLongLoginApplication().Set(r.Context(), ownedDetail.UserID, cid, *req.Enabled)
 	if err != nil {
-		s.writeLongLoginError(w, err)
+		s.writeLongLoginError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, longLoginResponse{CanOpenLongLogin: result.CanOpenLongLogin, Enabled: result.Enabled})
 }
 
 // writeLongLoginError 将长登录应用错误映射为兼容现有客户端的 HTTP 状态。
-func (s *Server) writeLongLoginError(w http.ResponseWriter, err error) {
+func (s *Server) writeLongLoginError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, accountapp.ErrForbidden) || errors.Is(err, accountapp.ErrNotFound) || errors.Is(err, accountapp.ErrCredentialNotFound) {
 		writeErr(w, http.StatusNotFound, "账号不存在")
 		return
 	}
 	if errors.Is(err, accountapp.ErrLongLoginPlatform) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeInternalErr(w, r, http.StatusBadGateway, err.Error(), err)
 		return
 	}
 	if strings.Contains(err.Error(), "平台") || strings.Contains(err.Error(), "HTTP") {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeInternalErr(w, r, http.StatusBadGateway, err.Error(), err)
 		return
 	}
-	writeErr(w, http.StatusInternalServerError, "保存续期 Cookie 失败")
+	writeInternalErr(w, r, http.StatusInternalServerError, "保存续期 Cookie 失败", err)
 }
 
 // updateRunningCookie 封装updateRunning登录凭证业务协调。
@@ -112,17 +112,27 @@ func (s *Server) updateRunningCookie(ctx context.Context, cookieID, value string
 
 // updateCookieSettingsRequest 用于本次流程后续判断的update登录凭证设置请求
 type updateCookieSettingsRequest struct {
-	Cookie        *string  `json:"cookie"`
-	Remark        *string  `json:"remark"`
-	AutoConfirm   *bool    `json:"auto_confirm"`
-	AutoConsign   *bool    `json:"auto_consign"`
-	AutoBargain   *bool    `json:"auto_bargain"`
-	PauseDuration *int     `json:"pause_duration"`
-	Username      *string  `json:"username"`
-	LoginPassword *string  `json:"login_password"`
-	ClearPassword bool     `json:"clear_password"`
-	ShowBrowser   *bool    `json:"show_browser"`
-	ChannelIDs    *[]int64 `json:"channel_ids"`
+	Cookie      *string `json:"cookie"`
+	Remark      *string `json:"remark"`
+	AutoConfirm *bool   `json:"auto_confirm"`
+	AutoConsign *bool   `json:"auto_consign"`
+	AutoBargain *bool   `json:"auto_bargain"`
+	AutoRelist  *bool   `json:"auto_relist"`
+	// ConsignProofMode 是确认发货凭证模式（delivery/fixed/none），省略时保持原值。
+	ConsignProofMode *string `json:"consign_proof_mode"`
+	// ConsignProofText 是固定文字模式的凭证文本，省略时保持原值。
+	ConsignProofText *string `json:"consign_proof_text"`
+	// ManualTakeoverMinutes 是人工介入暂停分钟数（0 关闭，最大 1440），省略时保持原值。
+	ManualTakeoverMinutes *int `json:"manual_takeover_minutes"`
+	// ManualTakeoverScope 是人工介入暂停范围（ai/all），省略时保持原值。
+	ManualTakeoverScope *string  `json:"manual_takeover_scope"`
+	ReplyMergeSeconds   *int     `json:"reply_merge_seconds"` // 买家分段消息的合并等待秒数（1–10），省略时保持原值
+	PauseDuration       *int     `json:"pause_duration"`
+	Username            *string  `json:"username"`
+	LoginPassword       *string  `json:"login_password"`
+	ClearPassword       bool     `json:"clear_password"`
+	ShowBrowser         *bool    `json:"show_browser"`
+	ChannelIDs          *[]int64 `json:"channel_ids"`
 }
 
 // longLoginSettingsRequest 是更新账号长登录开关的 HTTP 请求 DTO。
@@ -227,7 +237,9 @@ func (s *Server) updateCookieSettings(w http.ResponseWriter, r *http.Request) {
 	// settingsResult、err 保存应用服务返回的暂停截止时间、补偿错误和主写入错误。
 	settingsResult, err := s.accountSettingsApplication().UpdateSettings(r.Context(), accountapp.SettingsUpdateInput{
 		UserID: ownedDetail.UserID, AccountID: cid, Cookie: req.Cookie, Remark: req.Remark,
-		AutoConfirm: req.AutoConfirm, AutoConsign: req.AutoConsign, AutoBargain: req.AutoBargain, PauseDuration: req.PauseDuration, Username: req.Username,
+		AutoConfirm: req.AutoConfirm, AutoConsign: req.AutoConsign, AutoBargain: req.AutoBargain, AutoRelist: req.AutoRelist, PauseDuration: req.PauseDuration, Username: req.Username,
+		ConsignProofMode: req.ConsignProofMode, ConsignProofText: req.ConsignProofText,
+		ManualTakeoverMinutes: req.ManualTakeoverMinutes, ManualTakeoverScope: req.ManualTakeoverScope, ReplyMergeSeconds: req.ReplyMergeSeconds,
 		Password: password, ShowBrowser: req.ShowBrowser, ChannelIDs: req.ChannelIDs,
 	})
 	if err != nil {
@@ -261,7 +273,7 @@ func (s *Server) listCookies(w http.ResponseWriter, r *http.Request) {
 	sess := auth.SessionFromContext(r.Context())                                     // sess 是当前认证会话。
 	ids, err := s.accountSummaryApplication().ListOwnedIDs(r.Context(), sess.UserID) // ids 和 err 是账号 ID 列表及查询错误。
 	if err != nil {
-		writeErrRequest(w, r, http.StatusInternalServerError, "获取账号失败")
+		writeInternalErrRequest(w, r, http.StatusInternalServerError, "获取账号失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, ids)
@@ -272,7 +284,7 @@ func (s *Server) listCookieDetails(w http.ResponseWriter, r *http.Request) {
 	sess := auth.SessionFromContext(r.Context())                                            // sess 是当前认证会话。
 	summaries, err := s.accountSummaryApplication().ListSummaries(r.Context(), sess.UserID) // summaries 和 err 是账号摘要及查询错误。
 	if err != nil {
-		writeErrRequest(w, r, http.StatusInternalServerError, "获取账号失败")
+		writeInternalErrRequest(w, r, http.StatusInternalServerError, "获取账号失败", err)
 		return
 	}
 	result := make([]cookieSummaryResponse, 0, len(summaries)) // result 是非敏感详情响应列表。
@@ -290,31 +302,37 @@ func (s *Server) listCookieDetails(w http.ResponseWriter, r *http.Request) {
 		// enabled、statusErr 保存当前账号启用状态及查询错误。
 		enabled, statusErr := s.accountSummaryApplication().StatusOwned(r.Context(), sess.UserID, summary.ID)
 		result = append(result, cookieSummaryResponse{
-			ID:                summary.ID,
-			HasCookie:         true,
-			Enabled:           statusErr == nil && enabled,
-			AutoConfirm:       summary.AutoConfirm,
-			AutoConsign:       summary.AutoConsign,
-			AutoBargain:       summary.AutoBargain,
-			Remark:            summary.Remark,
-			PauseDuration:     summary.PauseDuration,
-			PausedUntil:       summary.PausedUntil,
-			Paused:            summary.PausedUntil > time.Now().UTC().Unix(),
-			ShowBrowser:       summary.ShowBrowser,
-			Username:          summary.Username,
-			Nickname:          cachedCookieSummaryNickname(summary),
-			AvatarURL:         summary.AvatarURL,
-			LoginMethod:       summary.LoginMethod,
-			LastLoginAt:       summary.LastLoginAt,
-			ProfileError:      "",
-			AIEnabled:         false,
-			AutoRateEnabled:   tasks.AutoRateEnabled,
-			RateContent:       tasks.RateContent,
-			AutoPolishEnabled: tasks.AutoPolishEnabled,
-			PolishTime:        tasks.PolishTime,
-			LastRateScanAt:    tasks.LastRateScanAt,
-			LastPolishDate:    tasks.LastPolishDate,
-			LastPolishAt:      tasks.LastPolishAt,
+			ID:                    summary.ID,
+			HasCookie:             true,
+			Enabled:               statusErr == nil && enabled,
+			AutoConfirm:           summary.AutoConfirm,
+			AutoConsign:           summary.AutoConsign,
+			AutoBargain:           summary.AutoBargain,
+			AutoRelist:            summary.AutoRelist,
+			ConsignProofMode:      summary.ConsignProofMode,
+			ConsignProofText:      summary.ConsignProofText,
+			ManualTakeoverMinutes: summary.ManualTakeoverMinutes,
+			ManualTakeoverScope:   summary.ManualTakeoverScope,
+			ReplyMergeSeconds:     summary.ReplyMergeSeconds,
+			Remark:                summary.Remark,
+			PauseDuration:         summary.PauseDuration,
+			PausedUntil:           summary.PausedUntil,
+			Paused:                summary.PausedUntil > time.Now().UTC().Unix(),
+			ShowBrowser:           summary.ShowBrowser,
+			Username:              summary.Username,
+			Nickname:              cachedCookieSummaryNickname(summary),
+			AvatarURL:             summary.AvatarURL,
+			LoginMethod:           summary.LoginMethod,
+			LastLoginAt:           summary.LastLoginAt,
+			ProfileError:          "",
+			AIEnabled:             false,
+			AutoRateEnabled:       tasks.AutoRateEnabled,
+			RateContent:           tasks.RateContent,
+			AutoPolishEnabled:     tasks.AutoPolishEnabled,
+			PolishTime:            tasks.PolishTime,
+			LastRateScanAt:        tasks.LastRateScanAt,
+			LastPolishDate:        tasks.LastPolishDate,
+			LastPolishAt:          tasks.LastPolishAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -343,9 +361,12 @@ func (s *Server) getCookieDetails(w http.ResponseWriter, r *http.Request) {
 	enabled, statusErr := s.accountSummaryApplication().StatusOwned(r.Context(), sess.UserID, cid)
 	writeJSON(w, http.StatusOK, cookieDetailResponse{
 		ID: summary.ID, Enabled: statusErr == nil && enabled, AutoConfirm: summary.AutoConfirm,
-		AutoConsign: summary.AutoConsign,
-		AutoBargain: summary.AutoBargain,
-		Remark:      summary.Remark, PauseDuration: summary.PauseDuration, PausedUntil: summary.PausedUntil,
+		AutoConsign:      summary.AutoConsign,
+		AutoBargain:      summary.AutoBargain,
+		AutoRelist:       summary.AutoRelist,
+		ConsignProofMode: summary.ConsignProofMode, ConsignProofText: summary.ConsignProofText,
+		ManualTakeoverMinutes: summary.ManualTakeoverMinutes, ManualTakeoverScope: summary.ManualTakeoverScope, ReplyMergeSeconds: summary.ReplyMergeSeconds,
+		Remark: summary.Remark, PauseDuration: summary.PauseDuration, PausedUntil: summary.PausedUntil,
 		Paused: summary.PausedUntil > time.Now().UTC().Unix(), ShowBrowser: summary.ShowBrowser,
 		Username: summary.Username, Nickname: cachedCookieSummaryNickname(summary), AvatarURL: summary.AvatarURL,
 		LoginMethod: summary.LoginMethod, LastLoginAt: summary.LastLoginAt, ProfileError: "", HasCookie: true,
@@ -385,7 +406,7 @@ func (s *Server) refreshCookieProfile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "无权限操作该账号")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "刷新账号资料失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "刷新账号资料失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, cookieProfileResponse{
@@ -512,7 +533,7 @@ func (s *Server) updateCookieLoginInfo(w http.ResponseWriter, r *http.Request) {
 	if err := s.accountSettingsApplication().UpdateLoginInfo(r.Context(), accountapp.LoginInfoUpdateInput{
 		UserID: detail.UserID, AccountID: cid, Username: req.Username, Password: password, ShowBrowser: req.ShowBrowser,
 	}); err != nil {
-		writeErr(w, http.StatusInternalServerError, "更新失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "更新失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
@@ -545,7 +566,7 @@ func (s *Server) setCookieStatus(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "账号不存在")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "更新失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "更新失败", err)
 		return
 	}
 	if result.RuntimeError != nil {
@@ -598,7 +619,7 @@ func (s *Server) deleteCookie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if deleteErr != nil {
-		writeErr(w, http.StatusInternalServerError, "删除失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "删除失败", deleteErr)
 		return
 	}
 	s.Logger.Info("账号已删除",
@@ -635,7 +656,7 @@ func (s *Server) setCookieAutoConfirm(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "无权操作该账号")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "保存自动确认设置失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存自动确认设置失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
@@ -675,7 +696,7 @@ func (s *Server) setCookieRemark(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "无权操作该账号")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "保存账号备注失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存账号备注失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, operationResponse{Success: true})
@@ -708,7 +729,7 @@ func (s *Server) setCookiePauseDuration(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusForbidden, "无权操作该账号")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "保存暂停时长失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "保存暂停时长失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, cookieSettingsResponse{

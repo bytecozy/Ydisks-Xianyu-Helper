@@ -8,13 +8,17 @@ getItemPublishBatches,
 getItems,
 getShippingRules,
 } from '../api';
-import { batchStatusClass,batchStatusText } from '../batchState';
+import { batchStatusClass,batchStatusText,toBatchFallbackCategory } from '../batchState';
 import { BatchPhaseIndicator } from '../components/BatchPhaseIndicator';
+import { CategoryCandidatePicker } from '../components/CategoryCandidatePicker';
+import ItemTable from '../components/ItemTable';
 import { ManualLocationPicker } from '../components/ManualLocationPicker';
-import { consumeSelectedFile } from '../fileInput';
+import { consumeSelectedFile } from '../../../../shared/browser/fileInput';
 import { useItemPublishBatch } from '../hooks';
 import { useItemActions } from '../itemActions';
+import { matchesRuleCoverageFilter,paginateItems,TRADE_AUTOMATION_TRIGGERS,type RuleCoverageFilter } from '../ruleCoverage';
 import type { ItemListProps } from '../types';
+import { PageHeader } from '../../../../shared/ui/PageHeader';
 
 // formatItemPrice 将商品价格转换为本地化展示文本。
 const formatItemPrice = (price?: string) => {
@@ -22,6 +26,21 @@ const formatItemPrice = (price?: string) => {
   const value = String(price || '').trim();
   if (!value) return '-';
   return /^[¥￥]/.test(value) ? value : `¥${value}`;
+};
+
+// ITEM_VIEW_MODE_KEY 是浏览器本地保存商品页视图偏好的存储键，只属于当前浏览器，不写入服务端。
+const ITEM_VIEW_MODE_KEY = 'ydisks.items.view_mode';
+
+// ItemViewMode 是商品页的两种展示模式：卡片或列表。
+type ItemViewMode = 'card' | 'list';
+
+// readItemViewMode 读取上次选择的视图模式；存储不可用或值非法时回到卡片模式。
+const readItemViewMode = (): ItemViewMode => {
+  try {
+    return window.localStorage.getItem(ITEM_VIEW_MODE_KEY) === 'list' ? 'list' : 'card';
+  } catch {
+    return 'card';
+  }
 };
 
 // itemAIStatusText 将商品级 AI 三态转换为卡片中的简短状态文本。
@@ -39,7 +58,9 @@ const itemAIStatusClass: Record<ItemAIOverride, string> = {
 };
 
 // ItemList 渲染商品列表组件。
-const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesEditor: ImagesEditor, publishSpecsEditor: SpecsEditor, itemAISettingsModal: ItemAISettingsModal }) => {
+const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesEditor: ImagesEditor, publishSpecsEditor: SpecsEditor, itemAISettingsModal: ItemAISettingsModal, itemStockModal: ItemStockModal, libraryImagePicker: LibraryPicker }) => {
+  // libraryPickerOpen 表示单品发布的图片库选择器是否打开，属于瞬时 UI 状态。
+  const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
   // [items, 解构得到当前 Hook 返回的状态和操作函数。
   const [items, setItems] = useState<Item[]>([]);
   // [shippingRules, 解构得到当前 Hook 返回的状态和操作函数。
@@ -50,8 +71,16 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
   const [selectedAccount, setSelectedAccount] = useState<string>('');
   // [accountFilter, 解构得到当前 Hook 返回的状态和操作函数。
   const [accountFilter, setAccountFilter] = useState<string>('');
+  // ruleFilter 保存用户选择的交易自动化覆盖筛选，空串表示不筛选；可见商品由它与规则列表推导，不存副本。
+  const [ruleFilter, setRuleFilter] = useState<RuleCoverageFilter>('');
+  // viewMode 是用户选择的商品展示模式，初值读取本地偏好。
+  const [viewMode, setViewMode] = useState<ItemViewMode>(readItemViewMode);
+  // listPage 是列表模式的请求页码，渲染时会修正到合法范围；筛选变化时回到第一页。
+  const [listPage, setListPage] = useState(1);
   // [itemAISettingsTarget, setItemAISettingsTarget] 保存当前打开商品级 AI 配置的商品。
   const [itemAISettingsTarget, setItemAISettingsTarget] = useState<Item | null>(null);
+  // [itemStockTarget, setItemStockTarget] 保存当前打开库存调整的商品；只有用户点击才会触发库存读取。
+  const [itemStockTarget, setItemStockTarget] = useState<Item | null>(null);
   // itemsRequestGeneration 标识商品列表最新一次读取，旧响应不得覆盖较新的同步或刷新结果。
   const itemsRequestGeneration = useRef(0);
   // shippingRulesRequestGeneration 标识发货规则最新一次读取，旧响应不得覆盖较新的规则配置。
@@ -88,6 +117,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
     batchCategoryKeyword,
     setBatchCategoryKeyword,
     batchCategoryLoading,
+    batchCategoryCandidates,
     batchFallbackCategory,
     setBatchFallbackCategory,
     batchPreview,
@@ -140,6 +170,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
     publishCategoryKeyword,
     setPublishCategoryKeyword,
     publishCategoryLoading,
+    publishCategoryCandidates,
     publishCategory,
     setPublishCategory,
     selectedItem,
@@ -221,9 +252,20 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
   );
   // visibleItems 可见商品列表。
   const visibleItems = useMemo(
-    /* 当前回调处理集合中的单个元素。 */ () => accountFilter ? items.filter(/* 当前回调处理集合中的单个元素。 */ item => item.cookie_id === accountFilter) : items,
-    [accountFilter, items],
+    /* 先按账号再按交易自动化覆盖情况筛选商品。 */ () => items.filter(/* item 是待判断的商品。 */ item => (!accountFilter || item.cookie_id === accountFilter) && matchesRuleCoverageFilter(item, ruleFilter, shippingRules)),
+    [accountFilter, ruleFilter, items, shippingRules],
   );
+  // pagedItems 是列表模式当前页的分页结果，由可见商品与页码推导。
+  const pagedItems = useMemo(/* 按请求页码切分可见商品。 */ () => paginateItems(visibleItems, listPage), [visibleItems, listPage]);
+  // changeViewMode 切换展示模式并尽力保存偏好；存储失败不影响本次切换。
+  const changeViewMode = (mode: ItemViewMode) => {
+    setViewMode(mode);
+    try {
+      window.localStorage.setItem(ITEM_VIEW_MODE_KEY, mode);
+    } catch {
+      // 隐私模式禁止写入本地存储时，仅本次页面生命周期使用该模式。
+    }
+  };
   // accountName 账号名称。
   const accountName = (cookieId: string) => {
     // account 账号。
@@ -250,33 +292,9 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
   }, [itemAISettingsTarget]);
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex flex-col xl:flex-row xl:justify-between xl:items-center gap-4">
-        <div>
-          <h2 className="text-3xl font-bold text-gray-900">商品管理</h2>
-          <p className="text-gray-500 mt-2 text-sm">监控并管理所有账号下的闲鱼商品。</p>
-        </div>
+    <div className="min-w-0 space-y-8 animate-fade-in">
+      <PageHeader title="商品管理" description="监控并管理所有账号下的闲鱼商品。">
         <div className="flex flex-wrap items-end gap-3">
-            <div className="flex min-w-[200px] flex-col gap-1.5">
-              <label htmlFor="item-account-filter" className="px-1 text-[11px] font-extrabold tracking-wide text-gray-500">
-                商品列表筛选
-              </label>
-              <div className="relative">
-                <Filter className="w-4 h-4 absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-                <select
-                  id="item-account-filter"
-                  aria-label="按账号筛选商品列表"
-                  className="ios-input w-full pl-10 pr-9 py-3 rounded-xl text-sm"
-                  value={accountFilter}
-                  onChange={/* 当前回调处理用户交互或异步状态变化。 */ event => setAccountFilter(event.target.value)}
-                >
-                  <option value="">全部账号</option>
-                  {accounts.map(/* 当前回调处理集合中的单个元素。 */ account => (
-                    <option key={account.id} value={account.id}>{accountName(account.id)}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
             <div className="flex min-w-[200px] flex-col gap-1.5">
               <label htmlFor="item-sync-account" className="px-1 text-[11px] font-extrabold tracking-wide text-gray-500">
                 同步商品账号
@@ -307,7 +325,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
             </button>
             <button
               onClick={openAddModal}
-              className="px-5 py-3 rounded-2xl font-bold bg-gray-900 text-white hover:bg-gray-800 transition-colors flex items-center gap-2 shadow-lg"
+              className="px-5 py-3 rounded-2xl font-bold bg-contrast text-on-contrast hover:bg-contrast/90 transition-colors flex items-center gap-2 shadow-lg"
             >
               <Plus className="w-4 h-4" />
               添加商品
@@ -335,14 +353,92 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
               </button>
             )}
         </div>
+      </PageHeader>
+
+      <div className="flex flex-wrap items-end gap-3">
+            <div className="flex min-w-[200px] flex-col gap-1.5">
+              <label htmlFor="item-account-filter" className="px-1 text-[11px] font-extrabold tracking-wide text-gray-500">
+                商品列表筛选
+              </label>
+              <div className="relative">
+                <Filter className="w-4 h-4 absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+                <select
+                  id="item-account-filter"
+                  aria-label="按账号筛选商品列表"
+                  className="ios-input w-full pl-10 pr-9 py-3 rounded-xl text-sm"
+                  value={accountFilter}
+                  onChange={/* 切换账号筛选并回到列表第一页。 */ event => { setAccountFilter(event.target.value); setListPage(1); }}
+                >
+                  <option value="">全部账号</option>
+                  {accounts.map(/* 当前回调处理集合中的单个元素。 */ account => (
+                    <option key={account.id} value={account.id}>{accountName(account.id)}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex min-w-[200px] flex-col gap-1.5">
+              <label htmlFor="item-rule-filter" className="px-1 text-[11px] font-extrabold tracking-wide text-gray-500">
+                自动化规则筛选
+              </label>
+              <select
+                id="item-rule-filter"
+                aria-label="按交易自动化规则筛选商品列表"
+                className="ios-input w-full px-4 py-3 rounded-xl text-sm"
+                value={ruleFilter}
+                onChange={/* event 是规则筛选下拉框的选择事件；切换后回到列表第一页。 */ event => { setRuleFilter(event.target.value as RuleCoverageFilter); setListPage(1); }}
+              >
+                <option value="">全部商品</option>
+                <option value="any">未配置任何交易自动化</option>
+                {TRADE_AUTOMATION_TRIGGERS.map(/* entry 是一类可筛选的交易自动化触发器。 */ entry => (
+                  <option key={entry.trigger} value={entry.trigger}>未配置{entry.label}</option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <span className="px-1 text-[11px] font-extrabold tracking-wide text-gray-500">展示方式</span>
+              <div role="group" aria-label="商品展示方式" className="flex rounded-xl bg-gray-100 p-1">
+                {(['card', 'list'] as const).map(/* mode 是一种展示模式按钮。 */ mode => (
+                  <button key={mode} type="button" aria-pressed={viewMode === mode} onClick={/* 点击切换到该展示模式。 */ () => changeViewMode(mode)}
+                    className={`rounded-lg px-4 py-2 text-sm font-bold ${viewMode === mode ? 'bg-white text-gray-900 shadow' : 'text-gray-500'}`}>
+                    {mode === 'card' ? '卡片' : '列表'}
+                  </button>
+                ))}
+              </div>
+            </div>
       </div>
 
+      {viewMode === 'list' ? (
+        <div className="space-y-4">
+          <ItemTable
+            items={pagedItems.rows}
+            rules={shippingRules}
+            accountNickname={accountNickname}
+            formatPrice={formatItemPrice}
+            aiStatusText={itemAIStatusText}
+            onConfigureDelivery={onConfigureDelivery}
+            onOpenAISettings={setItemAISettingsTarget}
+            onOpenStock={ItemStockModal ? setItemStockTarget : undefined}
+            onEdit={handleEdit}
+            onDelete={handleDelete}
+            emptyText={ruleFilter ? '没有符合该规则筛选条件的商品' : accountFilter ? '该账号暂无商品数据' : '暂无商品数据，请选择账号进行同步'}
+          />
+          {pagedItems.totalPages > 1 && (
+            <div className="flex items-center justify-center gap-3 text-sm text-gray-600">
+              <button type="button" disabled={pagedItems.page <= 1} onClick={/* 跳转到上一页。 */ () => setListPage(pagedItems.page - 1)} className="rounded-lg bg-gray-100 px-3 py-1.5 font-bold disabled:opacity-40">上一页</button>
+              <span>第 {pagedItems.page} / {pagedItems.totalPages} 页，共 {visibleItems.length} 件</span>
+              <button type="button" disabled={pagedItems.page >= pagedItems.totalPages} onClick={/* 跳转到下一页。 */ () => setListPage(pagedItems.page + 1)} className="rounded-lg bg-gray-100 px-3 py-1.5 font-bold disabled:opacity-40">下一页</button>
+            </div>
+          )}
+        </div>
+      ) : (
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
           {visibleItems.map(/* 当前回调处理集合中的单个元素。 */ item => {
             // linkedRules 关联规则列表。
             const linkedRules = rulesForItem(item);
             // hasRule 是否存在规则。
             const hasRule = linkedRules.length > 0;
+            // deliveryRuleCount 是该商品生效范围内的付款后自动发货规则条数，用于按钮文案。
+            const deliveryRuleCount = linkedRules.filter(/* rule 是关联规则。 */ rule => rule.trigger_type === 'order_paid').length;
             // aiOverride 是列表 DTO 提供的商品级 AI 摘要状态，缺省时按继承账号处理。
             const aiOverride = item.ai_override || 'inherit';
             return (
@@ -398,11 +494,16 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                         <span className="flex min-w-0 items-center gap-1.5"><Bot className="h-3.5 w-3.5 shrink-0" /><span className="truncate">AI 客服</span></span>
                         <span className="shrink-0">{itemAIStatusText[aiOverride]}</span>
                       </button>
+                      {ItemStockModal && (
+                        <button type="button" onClick={/* itemStockOpenHandler 仅在用户点击时打开弹窗并触发库存读取。 */ () => setItemStockTarget(item)} className="flex w-full items-center justify-between gap-2 rounded-lg bg-gray-100 px-2.5 py-2 text-[11px] font-extrabold text-gray-700 transition-colors hover:bg-gray-200" aria-label={`调整库存：${item.item_title || item.item_id}`}>
+                          <span>调整库存</span>
+                        </button>
+                      )}
                       <button
                         onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => onConfigureDelivery(item)}
-                        className={`w-full flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-[11px] font-extrabold transition-all ${hasRule ? 'bg-gray-900 text-white hover:bg-black' : 'bg-brand text-white hover:bg-brand-highlight shadow-md shadow-blue-100'}`}
+                        className={`w-full flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-[11px] font-extrabold transition-all ${hasRule ? 'bg-contrast text-on-contrast hover:bg-contrast/90' : 'bg-brand text-on-contrast hover:bg-brand-highlight shadow-md shadow-blue-100'}`}
                       >
-                        <span className="flex items-center gap-1.5"><Link2 className="w-3.5 h-3.5" />{hasRule ? '查看发货规则' : '关联发货规则'}</span>
+                        <span className="flex items-center gap-1.5"><Link2 className="w-3.5 h-3.5" />{deliveryRuleCount > 0 ? `${deliveryRuleCount} 条发货规则` : hasRule ? '查看发货规则' : '关联发货规则'}</span>
                         <ArrowRight className="w-3.5 h-3.5" />
                       </button>
                   </div>
@@ -412,10 +513,11 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
           {visibleItems.length === 0 && (
              <div className="col-span-full py-20 text-center text-gray-400">
                  <ShoppingBag className="w-12 h-12 mx-auto mb-4 opacity-30" />
-                 {accountFilter ? '该账号暂无商品数据' : '暂无商品数据，请选择账号进行同步'}
+                 {ruleFilter ? '没有符合该规则筛选条件的商品' : accountFilter ? '该账号暂无商品数据' : '暂无商品数据，请选择账号进行同步'}
              </div>
           )}
       </div>
+      )}
 
       {showEditModal && selectedItem && createPortal(
         <div className="modal-overlay-centered">
@@ -548,6 +650,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                     {publishCategoryLoading ? '匹配中...' : '获取类目'}
                   </button>
                 </div>
+                <CategoryCandidatePicker candidates={publishCategoryCandidates} selectedCatId={publishCategory?.cat_id} onSelect={setPublishCategory} />
                 {publishCategory ? (
                   <div className="flex items-center justify-between gap-3 rounded-xl bg-white px-3 py-2 text-sm">
                     <div><span className="font-bold text-gray-900">{publishCategory.cat_name}</span><span className="ml-2 font-mono text-xs text-gray-500">{publishCategory.cat_id} · 频道 {publishCategory.channel_cat_id}</span></div>
@@ -597,7 +700,8 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
 				  {publishLocations.map(/* 当前回调处理集合中的单个元素。 */ (item, index) => <option key={`${item.division_id}-${item.poi_id}-${index}`} value={String(index)}>{[item.province, item.city, item.area, item.poi_name].filter(Boolean).join(' ')}</option>)}
 				</select>}
 			  </div>
-              {ImagesEditor && <ImagesEditor images={publishForm.images} previews={publishImagePreviews} onChange={/* publishImagesChangeAction 将图片追加、删除或排序后的列表写回发布草稿。 */ (images) => setPublishForm(/* previous 保存上一次发布草稿状态。 */ previous => ({ ...previous, images }))} />}
+              {ImagesEditor && <ImagesEditor images={publishForm.images} previews={publishImagePreviews} onPickFromLibrary={LibraryPicker ? /* 打开图片库选择器。 */ () => setLibraryPickerOpen(true) : undefined} onChange={/* publishImagesChangeAction 将图片追加、删除或排序后的列表写回发布草稿。 */ (images) => setPublishForm(/* previous 保存上一次发布草稿状态。 */ previous => ({ ...previous, images }))} />}
+              {LibraryPicker && <LibraryPicker open={libraryPickerOpen} maxSelect={Math.max(1, 9 - publishForm.images.length)} onClose={/* 关闭图片库选择器。 */ () => setLibraryPickerOpen(false)} onPick={/* 图片库文件追加到发布草稿，最多 9 张。 */ files => { setPublishForm(/* previous 是追加前的发布草稿。 */ previous => ({ ...previous, images: [...previous.images, ...files].slice(0, 9) })); setLibraryPickerOpen(false); }} />}
             </div>
             <div className="modal-footer">
               <button disabled={publishing} onClick={handlePublishItem} className="w-full bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 text-white px-6 py-3.5 rounded-xl font-bold flex items-center justify-center gap-2">
@@ -692,6 +796,11 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                         {batchCategoryLoading ? '匹配中...' : '获取类目'}
                       </button>
                     </div>
+                    <CategoryCandidatePicker
+                      candidates={batchCategoryCandidates}
+                      selectedCatId={batchFallbackCategory.catId}
+                      onSelect={/* 把点选的候选类目写回批量默认类目。 */ candidate => setBatchFallbackCategory(toBatchFallbackCategory(candidate))}
+                    />
                     {batchFallbackCategory.catId ? (
                       <div className="flex min-h-[46px] items-center justify-between gap-3 border-t border-amber-200 pt-3">
                         <div className="min-w-0">
@@ -787,8 +896,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                       <p className="mt-3 leading-5 text-blue-800">
                         每一组依次写“卡密组 ID : 每件发送几份 : 等待几秒”。份数不写时按 1 份处理，等待时间不写时立即发送。需要发送多种卡密时，用英文分号 <code className="font-bold">;</code> 隔开。
                       </p>
-                    </div>
-                    <div className="overflow-x-auto rounded-xl border border-gray-100 bg-white">
+                    </div>                    <div className="overflow-x-auto rounded-xl border border-gray-100 bg-white">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-gray-50 text-gray-500">
                           <tr>
@@ -805,7 +913,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                             ['价格', '每个商品都要填', '只填数字，例如 19.90'],
                             ['原价', '可以留空', '需要展示划线原价时填写，例如 29.90'],
                             ['库存', '可以留空', '留空按 1 件处理；填写时必须大于 0'],
-                            ['邮费模式', '可以留空', '留空表示包邮；包邮填 free，固定邮费填 fixed'],
+                            ['邮费模式', '可以留空', '留空表示包邮。包邮填 free（或“包邮”）；网盘、虚拟资源等无需邮寄填 none（或“无需邮寄”）；按距离计费填 distance；固定邮费填 fixed'],
                             ['邮费', '邮费模式填 fixed 时填写', '只填数字，例如 8.00'],
                             ['图片', '每个商品都要填', '填写 zip 内图片路径或图片网址；多张图片用英文分号隔开'],
                             ['类目ID', '需要指定当前行默认类目时填写', '必须和“类目名称、频道类目ID”同时填写；优先于自动识别'],
@@ -813,9 +921,11 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                             ['频道类目ID', '覆盖类目时必填', '必须填写闲鱼返回的准确频道类目 ID'],
                             ['淘宝类目ID', '按闲鱼返回填写', '“电子资料”无淘宝类目 ID，保持为空'],
                             ['付款发货启用', '需要付款后自动发货时填写', '填“是”表示开启；不需要时填“否”或留空'],
-                            ['付款发货内容', '“付款发货启用”填“是”时填写', '从“卡密库存”页面取得卡密组 ID，按上方示例填写'],
+                            ['付款发货内容', '“付款发货启用”填“是”时填写', '从“卡密库存”页面取得卡密组 ID，按上方示例填写；每个商品发不同链接时，填共用发货模板 T模板ID（如 T1、T1:30），链接写在“变量.xxx”列，导入不会新建卡密或模板'],
                             ['评价赠品启用', '需要评价赠品时填写', '填“是”表示开启；不需要时填“否”或留空'],
-                            ['评价赠品内容', '“评价赠品启用”填“是”时填写', '格式和付款发货内容相同，也可以同时发送多个卡密组'],
+                            ['评价赠品内容', '“评价赠品启用”填“是”时填写', '格式和付款发货内容相同，也可以同时发送多个卡密组或使用 T模板ID'],
+                            ['变量.xxx', '使用的发货模板含 {{custom.xxx}} 时填写', '表头写“变量.”加变量名，例如 变量.link；每行填本商品的取值，如网盘链接，可包含冒号和分号'],
+                            ['模板卡密.xxx', '使用的发货模板含 {{cards.xxx}} 时填写', '表头写“模板卡密.”加变量名；每行填“卡密组ID:每件份数”，例如 101:1'],
                             ['求评价启用', '需要自动求评价时填写', '填“是”表示开启；不需要时填“否”或留空'],
                             ['求评价等待小时', '“求评价启用”填“是”时填写', '填写等待小时数；留空按 72 小时处理'],
                             ['求评价文案', '“求评价启用”填“是”时填写', '填写要发送给买家的求评价消息'],
@@ -974,7 +1084,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
               {(batchPhase === 'running' || batchPhase === 'done') && batchDetail && (
                 <div className="flex gap-3 w-full">
                   {batchDetail.status === 'running' ? (
-                    <button disabled={batchLoading} onClick={handleCancelBatch} className="flex-1 px-6 py-3.5 rounded-xl bg-gray-900 text-white hover:bg-black font-bold">
+                    <button disabled={batchLoading} onClick={handleCancelBatch} className="flex-1 px-6 py-3.5 rounded-xl bg-contrast text-on-contrast hover:bg-contrast/90 font-bold">
                       取消任务
                     </button>
                   ) : batchDetail.status === 'canceling' ? (
@@ -982,7 +1092,7 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
                       正在保存远端结果并安全取消…
                     </button>
                   ) : (
-                    <button onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => window.open(`/api/v1/items/publish-batches/${batchDetail.id}/result.csv`, '_blank')} className="flex-1 px-6 py-3.5 rounded-xl bg-gray-900 text-white hover:bg-black font-bold">
+                    <button onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => window.open(`/api/v1/items/publish-batches/${batchDetail.id}/result.csv`, '_blank')} className="flex-1 px-6 py-3.5 rounded-xl bg-contrast text-on-contrast hover:bg-contrast/90 font-bold">
                       下载结果
                     </button>
                   )}
@@ -1016,6 +1126,15 @@ const ItemList: React.FC<ItemListProps> = ({ onConfigureDelivery, publishImagesE
             open
             onClose={/* itemAISettingsCloseHandler 关闭商品级 AI 配置弹窗。 */ () => setItemAISettingsTarget(null)}
             onSaved={handleItemAISettingsSaved}
+          />
+        </Suspense>
+      )}
+      {ItemStockModal && itemStockTarget && (
+        <Suspense fallback={null}>
+          <ItemStockModal
+            item={itemStockTarget}
+            open
+            onClose={/* itemStockCloseHandler 关闭库存调整弹窗。 */ () => setItemStockTarget(null)}
           />
         </Suspense>
       )}

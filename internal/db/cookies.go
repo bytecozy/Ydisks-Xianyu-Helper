@@ -33,12 +33,24 @@ type AccountSettingsUpdate struct {
 	AutoConfirm *bool
 	AutoConsign *bool
 	// AutoBargain 是砍价“待刀成”阶段是否自动免拼的独立开关，不从自动发货开关派生。
-	AutoBargain   *bool
-	PauseDuration *int
-	Username      *string
-	Password      *string
-	ShowBrowser   *bool
-	ChannelIDs    *[]int64
+	AutoBargain *bool
+	// AutoRelist 是商品售出后自动重新上架的独立开关，默认关闭；nil 保持原值。
+	AutoRelist *bool
+	// ConsignProofMode 是确认发货携带凭证的模式（delivery/fixed/none）；nil 保持原值。
+	ConsignProofMode *string
+	// ConsignProofText 是固定文字模式提交给平台的文本；nil 保持原值。
+	ConsignProofText *string
+	// ManualTakeoverMinutes 是人工回复后会话暂停自动回复的分钟数（0 关闭）；nil 保持原值。
+	ManualTakeoverMinutes *int
+	// ManualTakeoverScope 是人工介入暂停范围（ai/all）；nil 保持原值。
+	ManualTakeoverScope *string
+	// ReplyMergeSeconds 是买家分段消息的合并等待秒数（1–10）；nil 保持原值。
+	ReplyMergeSeconds *int
+	PauseDuration     *int
+	Username          *string
+	Password          *string
+	ShowBrowser       *bool
+	ChannelIDs        *[]int64
 }
 
 // UpdateSettings 在一个事务中更新账号字段及通知绑定，避免前端并行请求只成功一部分。
@@ -53,8 +65,10 @@ func (c *Cookies) UpdateSettings(ctx context.Context, cookieID string, input Acc
 	var ownerID int64
 	// metadataJSON 用于本次流程后续判断的metadataJSON
 	var metadataJSON string
+	// currentProofMode、currentProofText 是加锁读取的当前确认发货凭证配置，用于校验本次保存后的最终状态。
+	var currentProofMode, currentProofText string
 	if // err 用于本次流程后续判断的err
-	err := tx.QueryRowContext(ctx, c.cookieSelectForUpdate(`user_id,COALESCE(metadata_json,'')`), cookieID).Scan(&ownerID, &metadataJSON); err != nil {
+	err := tx.QueryRowContext(ctx, c.cookieSelectForUpdate(`user_id,COALESCE(metadata_json,''),COALESCE(consign_proof_mode,''),COALESCE(consign_proof_text,'')`), cookieID).Scan(&ownerID, &metadataJSON, &currentProofMode, &currentProofText); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, ErrNotFound
 		}
@@ -105,6 +119,17 @@ func (c *Cookies) UpdateSettings(ctx context.Context, cookieID string, input Acc
 		assignments = append(assignments, "auto_bargain=?")
 		args = append(args, boolToInt(*input.AutoBargain))
 	}
+	if input.AutoRelist != nil {
+		assignments = append(assignments, "auto_relist=?")
+		args = append(args, boolToInt(*input.AutoRelist))
+	}
+	// proofErr 保存确认发货凭证最终状态校验错误；固定文字模式下文字为空时整笔保存回滚。
+	var proofErr error
+	assignments, args, proofErr = appendConsignProofAssignments(assignments, args, input, currentProofMode, currentProofText)
+	if proofErr != nil {
+		return 0, proofErr
+	}
+	assignments, args = appendManualTakeoverAssignments(assignments, args, input)
 	// pausedUntil 用于本次流程后续判断的pausedUntil
 	pausedUntil := int64(0)
 	if input.PauseDuration != nil {
@@ -426,6 +451,9 @@ func deleteCookieTx(ctx context.Context, tx *sql.Tx, cookieID string) error {
 	// table 表示当前遍历过程中的table
 	for _, table := range []string{
 		"item_replay",
+		"item_greeting_records",
+		"item_greeting_rule_items",
+		"item_greeting_rules",
 		"scheduled_cookies_refresh_log",
 		"scheduled_login_renew_log",
 		"scheduled_api_cookie_renew_log",
@@ -435,6 +463,18 @@ func deleteCookieTx(ctx context.Context, tx *sql.Tx, cookieID string) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE cookie_id=?`, cookieID); err != nil {
 			return err
 		}
+	}
+	// 账号删除后订单随之级联删除，待补偿记录再也无法完成；保留记录作为“外部动作可能已成功”的证据，只停止重试。
+	// err 保存终止补偿记录的错误。
+	if _, err := tx.ExecContext(ctx, `UPDATE order_reconciliations SET status='abandoned',error_message=?,updated_at=CURRENT_TIMESTAMP WHERE cookie_id=? AND status='pending'`,
+		"账号已删除，停止自动补偿；外部动作可能已成功，请按订单号人工核对", cookieID); err != nil {
+		return err
+	}
+	// 必须先显式删除规则动作：MySQL 由 SQL 层处理外键时（上游缺陷 #121367），从账号级联到规则的删除
+	// 只会清理第一条规则的动作，其余成为孤儿并继续引用卡密与模板。变量绑定随动作单层级联删除。
+	// err 保存删除规则动作的错误。
+	if _, err := tx.ExecContext(ctx, `DELETE FROM automation_rule_actions WHERE rule_id IN (SELECT id FROM automation_rules WHERE cookie_id=?)`, cookieID); err != nil {
+		return err
 	}
 	if // err 用于本次流程后续判断的err
 	_, err := tx.ExecContext(ctx, `DELETE FROM cookies WHERE id=?`, cookieID); err != nil {
@@ -641,6 +681,21 @@ func (c *Cookies) GetAutoBargain(ctx context.Context, cookieID string) (bool, er
 	return enabled != 0, nil
 }
 
+// GetAutoRelist 读取账号是否开启“售出后自动上架”。
+func (c *Cookies) GetAutoRelist(ctx context.Context, cookieID string) (bool, error) {
+	// enabled 保存数据库中的独立自动上架开关值。
+	var enabled int
+	// err 保存读取账号设置时的数据库错误。
+	err := c.DB.QueryRowContext(ctx, `SELECT auto_relist FROM cookies WHERE id=?`, cookieID).Scan(&enabled)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	return enabled != 0, nil
+}
+
 // SetStatus 启用/禁用账号（cookie_status 表）。
 func (c *Cookies) SetStatus(ctx context.Context, cookieID string, enabled bool) error {
 	return c.SetStatusWithReason(ctx, cookieID, enabled, "")
@@ -708,4 +763,29 @@ func (c *Cookies) StatusWithReason(ctx context.Context, cookieID string) (bool, 
 		return false, "", err
 	}
 	return enabled != 0, reason, nil
+}
+
+// GetDisplayName 返回通知等非敏感展示场景使用的账号名称：用户备注优先，其次平台昵称，最后回退账号 ID。
+// 查询只读取 remark 与 nickname 两个非敏感列，不读取、不解密 Cookie、Token、密码或加密 metadata。
+// 账号不存在时返回 ErrNotFound；空值或纯空白字段视为未设置。
+func (c *Cookies) GetDisplayName(ctx context.Context, cookieID string) (string, error) {
+	// remark、nickname 分别保存用户备注和平台昵称缓存，均只用于展示，不含任何平台凭证。
+	var remark, nickname string
+	// queryErr 表示账号不存在或非敏感名称查询失败的原因。
+	if queryErr := c.DB.QueryRowContext(ctx, `SELECT COALESCE(remark,''), COALESCE(nickname,'') FROM cookies WHERE id=?`, cookieID).
+		Scan(&remark, &nickname); queryErr != nil {
+		if errors.Is(queryErr, sql.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", queryErr
+	}
+	// displayName 按备注、昵称、账号 ID 的顺序回退，确保调用方总能得到可展示名称。
+	displayName := strings.TrimSpace(remark)
+	if displayName == "" {
+		displayName = strings.TrimSpace(nickname)
+	}
+	if displayName == "" {
+		displayName = cookieID
+	}
+	return displayName, nil
 }

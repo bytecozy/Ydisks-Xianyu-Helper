@@ -9,34 +9,78 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
-
-	"github.com/sashabaranov/go-openai"
 
 	"xianyu-go/internal/db"
-	"xianyu-go/internal/netguard"
+	"xianyu-go/internal/llmclient"
 )
 
 // defaultAIBaseURL 用于本次流程后续判断的defaultAIBaseURL
 const (
 	defaultAIBaseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 	defaultAIModel   = "qwen-plus"
+	// defaultAnthropicBaseURL 是 Anthropic 协议未配置地址时使用的官方地址。
+	defaultAnthropicBaseURL = "https://api.anthropic.com"
 )
 
-// newAIHTTPClient 用于本次流程后续判断的newAIHTTPClient
-var newAIHTTPClient = func(baseURL string) (*http.Client, error) {
-	return netguard.ConfiguredEndpointHTTPClient(baseURL, 30*time.Second)
+// isTruthySetting 判断系统设置里的布尔文本是否为开启（true/1/on/yes，忽略大小写）。
+func isTruthySetting(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "1", "on", "yes":
+		return true
+	}
+	return false
 }
+
+// buyerImageURL 返回买家图片消息的公网图片地址；非图片消息或提取不到地址时返回空串。
+// AI 回复与 Agent 回复共用，保证两条链路对“是否为图片消息”的判断一致。
+func buyerImageURL(m ChatMessage) string {
+	if strings.TrimSpace(m.Text) != agentImagePlaceholder {
+		return ""
+	}
+	return extractImageObservationContent(m.Raw)
+}
+
+// buyerImageURLs 返回本次回复应交给模型或 Agent 的买家图片公网地址（按时间顺序，最多 replyMergedMaxImages 张）。
+// 合并批次使用合并时提取的图片；单条消息退回 buyerImageURL。AI 回复与 Agent 回复共用。
+func buyerImageURLs(m ChatMessage) []string {
+	if len(m.Parts) > 0 {
+		return m.Images
+	}
+	// imageURL 是买家消息中的图片地址，非图片消息为空。
+	if imageURL := buyerImageURL(m); imageURL != "" {
+		return []string{imageURL}
+	}
+	return nil
+}
+
+// modelUserInput 返回本轮交给大模型的买家文字与图片：有图片时文字部分不再只是占位符，
+// 纯图片消息用统一提示语，图文混合时在文字后追加提示语。没有可用图片时原样返回合并文字。
+func modelUserInput(m ChatMessage) (string, []string) {
+	// images 是本轮可发送的买家图片地址。
+	images := buyerImageURLs(m)
+	if len(images) == 0 {
+		return m.Text, nil
+	}
+	if strings.TrimSpace(m.Text) == agentImagePlaceholder {
+		return llmclient.ImagePrompt, images
+	}
+	return m.Text + "\n" + llmclient.ImagePrompt, images
+}
+
+// newAIHTTPClient 按用户配置的模型地址构造 AI 调用使用的 HTTP 客户端，整体与响应头超时均为 llmclient.RequestTimeout；
+// 声明为变量以便测试注入失败或本地客户端。
+var newAIHTTPClient = llmclient.NewHTTPClient
 
 // AIReplierImpl AI 回复实现。
 type AIReplierImpl struct {
 	cookieID string
 	store    *db.Store
 	logger   *slog.Logger
+	// orders 是买家订单阶段只读端口，仅在账号开启“向 AI 提供订单阶段”时使用；为 nil 表示订单阶段不可用。
+	orders buyerOrderFactsFinder
 }
 
 // NewAIReplier 构造。
@@ -48,6 +92,7 @@ func NewAIReplier(cookieID string, store *db.Store, logger *slog.Logger) *AIRepl
 		cookieID: cookieID,
 		store:    store,
 		logger:   logger.With("account", cookieID, "subsys", "ai"),
+		orders:   orderFactsFinderFromStore(store),
 	}
 }
 
@@ -117,52 +162,55 @@ func (a *AIReplierImpl) Reply(ctx context.Context, m ChatMessage) (*ReplyResult,
 		cfg.MaxDiscountPercent, cfg.MaxDiscountAmount, cfg.MaxBargainRounds, bargainCount, cfg.AutoAdjustPriceEnabled,
 		aiMode, isBargainMessage,
 	)
+	if cfg.OrderContextEnabled {
+		// orderStages、orderAvailable、orderErr 保存买家订单阶段、事实是否可用及本地查询错误；
+		// 查询失败只降级为“无法确认”，不影响本次回复。
+		orderStages, orderAvailable, orderErr := loadOrderContext(ctx, a.orders, a.cookieID, m)
+		if orderErr != nil {
+			a.logger.WarnContext(ctx, "读取买家订单阶段失败，按无法确认继续回复", "err", orderErr)
+		}
+		systemPrompt = appendOrderContext(systemPrompt, orderStages, orderAvailable)
+	}
 	if !withinBargainLimit {
 		systemPrompt += "\n当前买家已经超过最大砍价轮次。不得继续降价，只能礼貌说明价格不再优惠。"
 	}
 
-	// 调 OpenAI 兼容接口。
-	clientCfg := openai.DefaultConfig(aiCfg.APIKey)
-	if aiCfg.BaseURL != "" {
-		clientCfg.BaseURL = aiCfg.BaseURL
-	}
-	clientCfg.HTTPClient, err = newAIHTTPClient(clientCfg.BaseURL)
+	// 按全局协议调用模型端点（OpenAI 兼容或 Anthropic）。
+	httpClient, err := newAIHTTPClient(aiCfg.BaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("AI API 地址无效: %w", err)
 	}
-	// client 用于本次流程后续判断的client
-	client := openai.NewClientWithConfig(clientCfg)
-
-	// messages 用于本次流程后续判断的消息列表
-	messages := []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleSystem, Content: systemPrompt}}
-	// message 表示当前遍历过程中的消息
+	// turns 是历史对话（纯文字，图片不进入历史）。
+	turns := make([]llmclient.Turn, 0, len(history))
+	// message 表示当前遍历过程中的历史消息
 	for _, message := range history {
-		// role 用于本次流程后续判断的role
-		role := openai.ChatMessageRoleUser
-		if message.Role == "assistant" {
-			role = openai.ChatMessageRoleAssistant
-		}
-		messages = append(messages, openai.ChatCompletionMessage{Role: role, Content: truncateAIContent(message.Content)})
+		turns = append(turns, llmclient.Turn{Role: message.Role, Text: truncateAIContent(message.Content)})
 	}
-	messages = append(messages, openai.ChatCompletionMessage{Role: openai.ChatMessageRoleUser, Content: m.Text})
+	// userText、images 是本轮买家输入（合并批次时是合并后的文字）：仅在开启图片识别且取到公网图片地址时附带图片，文字部分不再只是占位符。
+	userText, images := m.Text, []string(nil)
+	if aiCfg.VisionEnabled {
+		userText, images = modelUserInput(m)
+	}
 
-	// aiCtx、cancel 用于本次流程后续判断的人工智能Ctx、cancel
-	aiCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// aiCtx、cancel 是模型调用的上下文及其取消函数：随买家新消息到达而取消，另受 llmclient.RequestTimeout（60 秒）总时长约束。
+	aiCtx, cancel := context.WithTimeout(m.Turn.Context(ctx), llmclient.RequestTimeout)
 	defer cancel()
-	// resp、err 用于本次流程后续判断的resp、err
-	resp, err := client.CreateChatCompletion(aiCtx, openai.ChatCompletionRequest{
-		Model:       aiCfg.Model,
-		Messages:    messages,
-		Temperature: 0.7,
-	})
+	// completion、err 保存模型结果与调用错误；端点拒绝图片时 llmclient 已自动降级为纯文字重试一次。
+	completion, err := llmclient.Complete(aiCtx, llmclient.Endpoint{
+		Protocol: aiCfg.Protocol, BaseURL: aiCfg.BaseURL, APIKey: aiCfg.APIKey, Model: aiCfg.Model, HTTPClient: httpClient,
+	}, llmclient.Request{System: systemPrompt, History: turns, UserText: userText, ImageURLs: images})
 	if err != nil {
 		return nil, fmt.Errorf("AI 调用失败: %w", err)
 	}
-	if len(resp.Choices) == 0 {
+	if completion.ImageDropped {
+		a.logger.WarnContext(ctx, "AI 端点不支持图片输入，已降级为纯文字", "status", completion.Status, "protocol", aiCfg.Protocol)
+	}
+	if completion.Refused {
+		a.logger.WarnContext(ctx, "AI 模型拒绝回答，交给后续回复", "protocol", aiCfg.Protocol)
 		return nil, nil
 	}
 	// reply 用于本次流程后续判断的回复
-	reply, markerPrice, markerOK := extractExecutableOffer(strings.TrimSpace(resp.Choices[0].Message.Content))
+	reply, markerPrice, markerOK := extractExecutableOffer(completion.Text)
 	if reply == "" {
 		return nil, nil
 	}
@@ -191,21 +239,26 @@ func (a *AIReplierImpl) Reply(ctx context.Context, m ChatMessage) (*ReplyResult,
 			quote = &AIPriceQuoteProposal{PriceCents: priceToCents(markerPrice)}
 		}
 	}
+	// result 是待发送的回复；对话历史推迟到回复确认可以发送（本轮未被买家新消息顶替）之后再保存。
+	result := &ReplyResult{Text: reply, AutoPriceQuote: quote}
 	if m.ChatID != "" && m.ItemID != "" {
-		// intent 用于本次流程后续判断的intent
+		// intent 是本轮买家消息的意图标签：砍价或普通咨询。
 		intent := "chat"
 		if isBargain {
 			intent = "bargain"
 		}
-		if // err 用于本次流程后续判断的err
-		err := a.store.AIReply.AddConversationExchange(ctx, a.cookieID, m.ChatID, m.SenderUserID, m.ItemID,
-			db.AIConversationMessage{Role: "user", Content: m.Text, Intent: intent, BargainCount: bargainCount},
-			db.AIConversationMessage{Role: "assistant", Content: reply, Intent: "reply", BargainCount: bargainCount},
-		); err != nil {
-			return nil, fmt.Errorf("保存 AI 对话失败: %w", err)
+		result.Persist = func(persistCtx context.Context) error {
+			// err 是保存本轮对话（买家合并后的文字与助手回复）的错误。
+			if err := a.store.AIReply.AddConversationExchange(persistCtx, a.cookieID, m.ChatID, m.SenderUserID, m.ItemID,
+				db.AIConversationMessage{Role: "user", Content: m.Text, Intent: intent, BargainCount: bargainCount},
+				db.AIConversationMessage{Role: "assistant", Content: reply, Intent: "reply", BargainCount: bargainCount},
+			); err != nil {
+				return fmt.Errorf("保存 AI 对话失败: %w", err)
+			}
+			return nil
 		}
 	}
-	return &ReplyResult{Text: reply, AutoPriceQuote: quote}, nil
+	return result, nil
 }
 
 // defaultAIReplySettings 返回商品强制启用但账号尚无配置时使用的向后兼容默认策略。
@@ -238,44 +291,80 @@ type globalAIConfig struct {
 	APIKey  string
 	BaseURL string
 	Model   string
+	// Protocol 是模型协议（openai 或 anthropic），未配置时为 openai。
+	Protocol string
+	// VisionEnabled 表示是否把买家图片发给模型；默认关闭，因为不是所有端点都支持图片输入。
+	VisionEnabled bool
 }
 
 // globalAIConfig 封装globalAI配置业务协调。
 func (a *AIReplierImpl) globalAIConfig(ctx context.Context) (*globalAIConfig, error) {
+	return loadGlobalAIConfig(ctx, a.store, a.cookieID)
+}
+
+// loadGlobalAIConfig 读取并规范化全局 AI 配置；cookieID 用于敏感设置读取审计。聊天 AI 回复与好评文案生成共用。
+func loadGlobalAIConfig(ctx context.Context, store *db.Store, cookieID string) (*globalAIConfig, error) {
 	// apiKey、err 用于本次流程后续判断的apiKey、err
-	apiKey, err := a.store.ReadSensitiveSettingForAccount(ctx, a.cookieID, "ai_api_key", "settings.use", "ai_reply")
+	apiKey, err := store.ReadSensitiveSettingForAccount(ctx, cookieID, "ai_api_key", "settings.use", "ai_reply")
 	if err != nil {
 		return nil, err
 	}
 	// baseURL、err 用于本次流程后续判断的baseURL、err
-	baseURL, err := a.store.Settings.Get(ctx, "ai_api_url")
+	baseURL, err := store.Settings.Get(ctx, "ai_api_url")
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(baseURL) == "" {
-		baseURL, err = a.store.Settings.Get(ctx, "ai_base_url")
+		baseURL, err = store.Settings.Get(ctx, "ai_base_url")
 		if err != nil {
 			return nil, err
 		}
 	}
 	// model、err 用于本次流程后续判断的model、err
-	model, err := a.store.Settings.Get(ctx, "ai_model")
+	model, err := store.Settings.Get(ctx, "ai_model")
 	if err != nil {
 		return nil, err
 	}
 
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if baseURL == "" {
-		baseURL = defaultAIBaseURL
+	// rawProtocol、vision 分别是协议与图片识别开关的原始设置值。
+	rawProtocol, err := store.Settings.Get(ctx, "ai_api_protocol")
+	if err != nil {
+		return nil, err
 	}
+	// vision 是全局“识别买家图片”开关的原始字符串；err 是读取失败原因，读取失败按关闭处理。
+	vision, err := store.Settings.Get(ctx, "ai_vision_enabled")
+	if err != nil {
+		return nil, err
+	}
+	// protocol 无法识别时回退到 openai，保证历史或手工写入的异常值不会让 AI 回复整体失效。
+	protocol, protocolErr := llmclient.NormalizeProtocol(rawProtocol)
+	if protocolErr != nil {
+		protocol = llmclient.ProtocolOpenAI
+	}
+
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	model = strings.TrimSpace(model)
-	if model == "" {
-		model = defaultAIModel
+	if protocol == llmclient.ProtocolAnthropic {
+		if baseURL == "" {
+			baseURL = defaultAnthropicBaseURL
+		}
+		if model == "" {
+			model = llmclient.DefaultAnthropicModel
+		}
+	} else {
+		if baseURL == "" {
+			baseURL = defaultAIBaseURL
+		}
+		if model == "" {
+			model = defaultAIModel
+		}
 	}
 	return &globalAIConfig{
-		APIKey:  strings.TrimSpace(apiKey),
-		BaseURL: baseURL,
-		Model:   model,
+		APIKey:        strings.TrimSpace(apiKey),
+		BaseURL:       baseURL,
+		Model:         model,
+		Protocol:      protocol,
+		VisionEnabled: isTruthySetting(vision),
 	}, nil
 }
 

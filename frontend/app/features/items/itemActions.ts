@@ -2,7 +2,9 @@ import { useCallback,useEffect,useRef,useState,type Dispatch,type SetStateAction
 import type { Item } from './api';
 import type { PublishLocation } from './api';
 import { createItem,deleteItem,getPublishLocations,itemErrorMessage,publishItem,recommendPublishCategory as recommendItemPublishCategory,syncItemsFromAccount,updateItem } from './api';
-import type { PublishSkuRow, PublishSpec } from './publishSpecs';
+import type { PublishSkuRow, PublishSpec } from '../../../shared/ui/publish/publishSpecs';
+import { downloadCsv } from '../../../shared/browser/csvDownload';
+import { categoryCandidatesOf } from './batchState';
 import type { PublishCategory } from './types';
 
 // AddItemForm 描述手动添加商品弹窗的表单字段。
@@ -103,6 +105,8 @@ export interface ItemActionsState {
   setPublishCategoryKeyword: Dispatch<SetStateAction<string>>;
   // publishCategoryLoading 表示普通发布类目推荐是否正在执行。
   publishCategoryLoading: boolean;
+  // publishCategoryCandidates 保存最近一次类目推荐返回的候选类目，供用户改选；仅在已选中类目且候选多于一项时展示。
+  publishCategoryCandidates: PublishCategory[];
   // publishCategory 保存普通发布当前选中的类目；为空时由后端自动识别并兜底。
   publishCategory: PublishCategory | null;
   // setPublishCategory 更新普通发布当前选中的类目。
@@ -175,6 +179,8 @@ export const useItemActions = ({ selectedAccount, setSelectedAccount, setItems, 
   const [publishCategoryKeyword, setPublishCategoryKeyword] = useState('');
   // publishCategoryLoading 表示当前普通发布类目推荐请求是否运行中。
   const [publishCategoryLoading, setPublishCategoryLoading] = useState(false);
+  // publishCategoryCandidates 保存当前推荐返回的候选类目。
+  const [publishCategoryCandidates, setPublishCategoryCandidates] = useState<PublishCategory[]>([]);
   // publishCategory 保存当前普通发布选中的完整类目。
   const [publishCategory, setPublishCategory] = useState<PublishCategory | null>(null);
   // selectedItem 保存当前编辑或删除的商品。
@@ -382,6 +388,7 @@ export const useItemActions = ({ selectedAccount, setSelectedAccount, setItems, 
       const result = await recommendItemPublishCategory(cookieID, keyword, { signal: controller.signal });
       if (controller.signal.aborted || generation !== publishCategoryGeneration.current) return;
       setPublishCategory(result.category);
+      setPublishCategoryCandidates(categoryCandidatesOf(result));
     } catch (/* error 表示类目推荐请求异常。 */ error: unknown) {
       if (controller.signal.aborted || generation !== publishCategoryGeneration.current) return;
       console.error('获取普通发布类目失败:', error);
@@ -396,27 +403,15 @@ export const useItemActions = ({ selectedAccount, setSelectedAccount, setItems, 
 
   // downloadPublishTemplate 生成并下载普通发布 CSV 模板。
   const downloadPublishTemplate = useCallback(/* templateAction 下载普通发布模板。 */ () => {
-    // headers 保存模板列名。
-    const headers = ['账号ID', '标题', '描述', '价格', '原价', '库存', '邮费模式', '邮费', '图片', '类目ID', '类目名称', '频道类目ID', '淘宝类目ID', '付款发货启用', '付款发货内容', '评价赠品启用', '评价赠品内容', '求评价启用', '求评价等待小时', '求评价文案', '求评价最多次数'];
-    // rows 保存模板示例行。
+    // headers 保存模板列名；原有列顺序保持不变，末尾的“变量.link”对应发货模板中的 {{custom.link}}，旧表格不含该列也能照常导入。
+    const headers = ['账号ID', '标题', '描述', '价格', '原价', '库存', '邮费模式', '邮费', '图片', '类目ID', '类目名称', '频道类目ID', '淘宝类目ID', '付款发货启用', '付款发货内容', '评价赠品启用', '评价赠品内容', '求评价启用', '求评价等待小时', '求评价文案', '求评价最多次数', '变量.link'];
+    // rows 保存模板示例行：卡密组合包、普通商品，以及引用共享发货模板 1 并按行填写网盘链接的无需邮寄资源。
     const rows = [
-      ['', '会员组合包自动发货', '下单后发送主卡和附赠卡。', '19.90', '29.90', '10', 'free', '', 'images/bundle-1.jpg;images/bundle-2.jpg', '', '', '', '', '是', '101:1;102:1', '是', '201:1;202:2', '是', '72', '亲，满意的话麻烦给个评价，谢谢～', '1'],
-      ['', '普通商品', '仅发布商品，不创建自动化规则。', '49.90', '', '10', 'fixed', '8.00', 'https://example.com/product.jpg', '', '', '', '', '否', '', '否', '', '否', '', '', ''],
+      ['', '会员组合包自动发货', '下单后发送主卡和附赠卡。', '19.90', '29.90', '10', 'free', '', 'images/bundle-1.jpg;images/bundle-2.jpg', '', '', '', '', '是', '101:1;102:1', '是', '201:1;202:2', '是', '72', '亲，满意的话麻烦给个评价，谢谢～', '1', ''],
+      ['', '普通商品', '仅发布商品，不创建自动化规则。', '49.90', '', '10', 'fixed', '8.00', 'https://example.com/product.jpg', '', '', '', '', '否', '', '否', '', '否', '', '', '', ''],
+      ['', '网盘资源自动发链接', '付款后自动发送网盘链接。', '9.90', '', '99', 'none', '', 'images/resource.jpg', '', '', '', '', '是', 'T1', '否', '', '否', '', '', '', 'https://pan.example.com/s/xxxx'],
     ];
-    // csv 保存转义后的模板文本。
-    const csv = [headers, ...rows].map(/* 当前回调处理模板行。 */ row => row.map(/* 当前回调处理模板单元格。 */ cell => `"${String(cell).replace(/"/g, '""')}"`).join(',')).join('\n');
-    // blob 保存生成的 CSV 文件对象。
-    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
-    // url 保存模板文件临时地址。
-    const url = URL.createObjectURL(blob);
-    // link 保存触发下载的临时链接。
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = '批量铺货模板.csv';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    downloadCsv('批量铺货模板.csv', [headers, ...rows]);
   }, []);
 
   // openAddModal 打开添加商品弹窗并回填当前账号。
@@ -482,5 +477,5 @@ export const useItemActions = ({ selectedAccount, setSelectedAccount, setItems, 
     }
   }, [cancelLocationLookup, publishForm.cookie_id, selectedAccount, setBatchLocation, setBatchLocations]);
 
-  return { selectedAccount, setSelectedAccount, loading, publishing, showEditModal, setShowEditModal, showAddModal, setShowAddModal, showPublishModal, setShowPublishModal, locationLoading, publishLocations, setPublishLocations, publishLocation, setPublishLocation, publishCategoryKeyword, setPublishCategoryKeyword, publishCategoryLoading, publishCategory, setPublishCategory, selectedItem, editForm, setEditForm, addForm, setAddForm, publishForm, setPublishForm, publishImagePreviews, handleSync, handleEdit, handleSaveEdit, handleDelete, handleAddItem, handlePublishItem, handleRecommendPublishCategory, downloadPublishTemplate, openAddModal, openPublishModal, locateForPublish };
+  return { selectedAccount, setSelectedAccount, loading, publishing, showEditModal, setShowEditModal, showAddModal, setShowAddModal, showPublishModal, setShowPublishModal, locationLoading, publishLocations, setPublishLocations, publishLocation, setPublishLocation, publishCategoryKeyword, setPublishCategoryKeyword, publishCategoryLoading, publishCategoryCandidates, publishCategory, setPublishCategory, selectedItem, editForm, setEditForm, addForm, setAddForm, publishForm, setPublishForm, publishImagePreviews, handleSync, handleEdit, handleSaveEdit, handleDelete, handleAddItem, handlePublishItem, handleRecommendPublishCategory, downloadPublishTemplate, openAddModal, openPublishModal, locateForPublish };
 };

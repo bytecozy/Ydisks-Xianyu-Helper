@@ -6,6 +6,8 @@ import (
 	"log/slog"
 
 	"xianyu-go/internal/adapter"
+	accountapp "xianyu-go/internal/application/account"
+	apikeyapp "xianyu-go/internal/application/apikey"
 	"xianyu-go/internal/application/lifecycle"
 	orderapp "xianyu-go/internal/application/orders"
 	"xianyu-go/internal/auth"
@@ -13,6 +15,7 @@ import (
 	"xianyu-go/internal/browser"
 	composition "xianyu-go/internal/composition"
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/logging"
 	"xianyu-go/internal/netguard"
 	"xianyu-go/internal/renewal"
 	"xianyu-go/internal/server"
@@ -28,6 +31,8 @@ type RuntimeOptions struct {
 	WebDir string
 	// Addr 是 HTTP 监听地址。
 	Addr string
+	// PublicBaseURL 是用户访问管理后台的对外根地址，用于通知中的查看链接；空值表示不生成链接。
+	PublicBaseURL string
 }
 
 // RuntimeInfrastructure 是 cmd 打开后交给组合根的基础设施资源。
@@ -65,8 +70,11 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 	if !options.NoBrowser {
 		browserManager = browser.NewManager(infrastructure.Logger)
 	}
-	// runtimeBundle、bundleErr 分别是账号运行时依赖集合及其构造失败原因。
-	runtimeBundle, bundleErr := adapter.NewRuntimeBundle(infrastructure.Store, browserManager, infrastructure.Logger, initialOrderSync)
+	// runtimeBundle、bundleErr 分别是账号运行时依赖集合及其构造失败原因；对外地址只影响通知链接生成。
+	runtimeBundle, bundleErr := adapter.NewRuntimeBundle(infrastructure.Store, browserManager, infrastructure.Logger, initialOrderSync,
+		adapter.RuntimeBundleOptions{PublicBaseURL: options.PublicBaseURL, SoldItemRelist: func(ctx context.Context, accountID, itemID, orderID string) {
+			services.RelistSoldItem(ctx, accountID, itemID, orderID) // services 为 nil（尚未装配）时方法直接返回
+		}})
 	if bundleErr != nil {
 		return Runtime{}, fmt.Errorf("构造账号运行时依赖失败: %w", bundleErr)
 	}
@@ -82,6 +90,10 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 	automationScheduler := automation.NewScheduler(runtimeBundle.Automation)
 	// renewalScheduler 负责账号凭证的定期续期，其运行与停止由生命周期协调器统一拥有。
 	renewalScheduler := renewal.NewScheduler(infrastructure.Store, runtimeBundle.Manager, runtimeBundle.Adapter, infrastructure.Logger, runtimeBundle.Notifier)
+	// pendingVerifications 是调度器（登记）与 HTTP 验证用例（取走）共享的内存登记表，进程重启后清空；
+	// 调度器在 Run 之前设置，之后只读，不构成运行期 setter。
+	pendingVerifications := accountapp.NewPendingVerificationRegistry()
+	renewalScheduler.SetVerificationRegistry(pendingVerifications)
 	// component 是按依赖顺序登记的基础后台组件，协调器负责后续取消和等待。
 	for _, component := range []lifecycle.NamedComponent{
 		{Name: "notifier", Component: lifecycle.FuncComponent{StartFunc: func(ctx context.Context) error { runtimeBundle.Notifier.Start(ctx); return nil }, CloseFunc: runtimeBundle.Notifier.WaitContext}},
@@ -158,6 +170,7 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 	transportApplications, transportErr := adapter.NewTransportApplicationServices(adapter.TransportApplicationServiceOptions{
 		AutomationDependencies: automationDependencies, MiscDependencies: miscDependencies, AdminSettingsDependencies: adminSettingsDependencies,
 		AdminRuntime: runtimeBundle.Manager, AccountTaskRunner: adapter.NewAccountTaskRunner(runtimeBundle.Automation), ChannelSender: runtimeBundle.Notifier, ModelClient: adapter.NewAIModelClient(), OutboundPolicy: netguard.DefaultPolicy(),
+		RuntimeLogSource: adapter.NewRuntimeLogSource(logging.CurrentRuntimeBuffer()),
 	})
 	if transportErr != nil {
 		return Runtime{}, fmt.Errorf("构造 transport 应用服务失败: %w", transportErr)
@@ -183,14 +196,21 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 		OrderReconciliationRecovery: orderReconciliationRecovery, Manager: runtimeBundle.Manager, Automation: runtimeBundle.Automation, OrderDetails: runtimeBundle.OrderDetails,
 		Notifier: runtimeBundle.Notifier, Chat: runtimeBundle.Chat, ChatApplication: runtimeBundle.ChatApplication, Logger: infrastructure.Logger,
 		MTopClient: platformDependencies.MTOPClient, LongLoginClient: platformDependencies.LongLoginClient, QRLogin: platformDependencies.QRLoginService(),
-		UpdateRunningCookie: updateRunningCookie, SessionRecovery: sessionRecovery, LifecycleContext: lifecycleCoordinator.Context,
+		PendingVerifications: pendingVerifications,
+		UpdateRunningCookie:  updateRunningCookie, SessionRecovery: sessionRecovery, LifecycleContext: lifecycleCoordinator.Context,
 	})
 	if buildErr != nil {
 		return Runtime{}, fmt.Errorf("构造应用服务集合失败: %w", buildErr)
 	}
+	// apiAccessTokens 是基于已迁移数据库仓储构造的访问令牌管理用例。
+	apiAccessTokens, apiAccessTokensErr := apikeyapp.NewService(adapter.NewAPIAccessTokenRepository(infrastructure.Store.APIAccessTokens))
+	if apiAccessTokensErr != nil {
+		return Runtime{}, fmt.Errorf("构造 API 访问令牌服务失败: %w", apiAccessTokensErr)
+	}
 	// serverDependencies、dependenciesErr 分别是投影给 HTTP transport 的依赖快照及其构造错误。
 	serverDependencies, dependenciesErr := ServerDependencies(services, HTTPDependencies{
-		Auth: &auth.Service{Store: infrastructure.Store, Logger: infrastructure.Logger, Secure: options.SecureCookie}, WebDir: options.WebDir, Addr: options.Addr,
+		Auth:            &auth.Service{Store: infrastructure.Store, Logger: infrastructure.Logger, Secure: options.SecureCookie},
+		APIAccessTokens: apiAccessTokens, WebDir: options.WebDir, Addr: options.Addr,
 		Logger: infrastructure.Logger, DatabaseHealth: databaseHealth,
 	}, sessionRecovery)
 	if dependenciesErr != nil {

@@ -41,7 +41,7 @@ func (s *Server) listAutomationIssues(w http.ResponseWriter, r *http.Request) {
 	// runs、tasks、err 用于本次流程后续判断的runs、tasks、err
 	runs, tasks, err := s.automationIssuesApplication().ListIssues(r.Context(), sess.UserID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "查询自动化异常任务失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询自动化异常任务失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, automationIssuesResponse{
@@ -60,7 +60,7 @@ func automationRunIssueDTOs(issues []automationapp.RunIssue) []automationRunIssu
 			ID: issue.ID, CookieID: issue.CookieID, OrderID: issue.OrderID,
 			TriggerType: issue.TriggerType, ErrorMessage: issue.ErrorMessage,
 			IssueKind: issue.IssueKind, AllowedResolutions: issue.AllowedResolutions,
-			ActionCursor: issue.ActionCursor, SentCount: issue.SentCount, UpdatedAt: issue.UpdatedAt,
+			ActionCursor: issue.ActionCursor, SentCount: issue.SentCount, UpdatedAt: issue.UpdatedAt, RuleDeleted: issue.RuleDeleted,
 		})
 	}
 	return result

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 )
@@ -43,6 +44,29 @@ func TestSendTextRequiresExactSuccessCode(t *testing.T) {
 				t.Fatalf("code=%d sent %d business frames, want 1", testCase.code, len(requests))
 			}
 		})
+	}
+}
+
+// TestSendTextPreservesPlatformRejectionReason 验证平台 400 拒绝响应中的 reason 与 moreInfo 会透传到 SendError。
+func TestSendTextPreservesPlatformRejectionReason(t *testing.T) {
+	body := map[string]any{
+		"reason":   "亲爱的会员，您的内容存在不当信息，为避免不必要的纠纷投诉，请调整后再次发送，感谢您的支持！^-^",
+		"moreInfo": "CSI_FORBID||安全拦截",
+	}
+	connection, _ := newAPIResponseConn(t, body, http.StatusBadRequest)
+	sendErr := connection.SendText(context.Background(), "100", "chat-1", "200", "含敏感词消息")
+	var typed *SendError
+	if !errors.As(sendErr, &typed) {
+		t.Fatalf("want *SendError, got %T (%v)", sendErr, sendErr)
+	}
+	if typed.Kind != SendRejected || typed.Code != http.StatusBadRequest {
+		t.Fatalf("kind=%q code=%d, want rejected/400", typed.Kind, typed.Code)
+	}
+	if typed.UserReason != body["reason"] || typed.MoreInfo != body["moreInfo"] {
+		t.Fatalf("userReason=%q moreInfo=%q", typed.UserReason, typed.MoreInfo)
+	}
+	if typed.Reason != "reason="+body["reason"].(string) {
+		t.Fatalf("reason=%q", typed.Reason)
 	}
 }
 

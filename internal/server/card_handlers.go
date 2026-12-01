@@ -29,6 +29,8 @@ type cardMutationRequest struct {
 	ExpectedDataContent *string `json:"expected_data_content"`
 	// ImageURL 是 image 类型自动发货时发送的图片地址。
 	ImageURL string `json:"image_url"`
+	// LibraryImageID 是 image 类型引用的图片库图片主键；与 image_url 互斥，0 或省略表示未使用图片库。
+	LibraryImageID int64 `json:"library_image_id,omitempty"`
 	// Description 是用户维护的卡券组说明。
 	Description string `json:"description"`
 	// Enabled 表示保存后是否允许自动化规则使用该卡券组。
@@ -113,7 +115,7 @@ func (s *Server) testCardAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	config, err = s.cardsApplication().PrepareAPITest(r.Context(), session.UserID, request.CardID, config)
 	if err != nil {
-		writeCardAPIError(w, err)
+		writeCardAPIError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -155,7 +157,7 @@ func (s *Server) getCard(w http.ResponseWriter, r *http.Request) {
 	// card、err 保存应用服务返回的卡券组及所有权或查询错误。
 	card, err := s.cardsApplication().Get(r.Context(), session.UserID, cardID)
 	if err != nil {
-		writeCardReadError(w, err)
+		writeCardReadError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, newCardResponse(card))
@@ -180,7 +182,7 @@ func (s *Server) createCard(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &validationError):
 			writeErr(w, http.StatusBadRequest, validationError.Error())
 		default:
-			writeErr(w, http.StatusInternalServerError, "创建失败")
+			writeInternalErr(w, r, http.StatusInternalServerError, "创建失败", err)
 		}
 		return
 	}
@@ -218,7 +220,7 @@ func (s *Server) updateCard(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, cardsapp.ErrDataStockChanged):
 			writeErr(w, http.StatusConflict, cardsapp.ErrDataStockChanged.Error())
 		default:
-			writeErr(w, http.StatusInternalServerError, "更新失败")
+			writeInternalErr(w, r, http.StatusInternalServerError, "更新失败", err)
 		}
 		return
 	}
@@ -238,13 +240,17 @@ func (s *Server) deleteCard(w http.ResponseWriter, r *http.Request) {
 	// err 是应用服务返回的资源、所有权或删除持久化错误。
 	err := s.cardsApplication().Delete(r.Context(), session.UserID, cardID)
 	if err != nil {
+		// inUseError 用于识别可直接返回客户端的引用冲突提示。
+		var inUseError *cardsapp.InUseError
 		switch {
+		case errors.As(err, &inUseError):
+			writeErr(w, http.StatusConflict, inUseError.Error())
 		case errors.Is(err, cardsapp.ErrNotFound) || errors.Is(err, cardsapp.ErrInvalidCardID):
 			writeErr(w, http.StatusNotFound, "卡券不存在")
 		case errors.Is(err, cardsapp.ErrForbidden):
 			writeErr(w, http.StatusForbidden, "无权操作该卡密组")
 		default:
-			writeErr(w, http.StatusInternalServerError, "删除失败")
+			writeInternalErr(w, r, http.StatusInternalServerError, "删除失败", err)
 		}
 		return
 	}
@@ -291,7 +297,7 @@ func decodeCardDraft(r *http.Request) (cardsapp.Draft, error) {
 	}
 	return cardsapp.Draft{
 		Name: request.Name, Type: request.Type, APIConfig: apiConfig,
-		TextContent: request.TextContent, DataContent: dataContent, DataContentSet: dataContentSet, ImageURL: request.ImageURL,
+		TextContent: request.TextContent, DataContent: dataContent, DataContentSet: dataContentSet, ImageURL: request.ImageURL, LibraryImageID: request.LibraryImageID,
 		ExpectedDataContent: expectedData, ExpectedDataContentSet: expectedDataSet,
 		Description: request.Description, Enabled: request.Enabled, DelaySeconds: request.DelaySeconds,
 		IsMultiSpec: isMultiSpec, IsMultiSpecSet: isMultiSpecSet,
@@ -331,13 +337,13 @@ func decodeCardAPIConfig(raw json.RawMessage) (string, error) {
 }
 
 // writeCardReadError 将详情查询的应用错误映射为既有 HTTP 状态和统一错误响应。
-func writeCardReadError(w http.ResponseWriter, err error) {
+func writeCardReadError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, cardsapp.ErrNotFound) || errors.Is(err, cardsapp.ErrInvalidCardID):
 		writeErr(w, http.StatusNotFound, "卡券不存在")
 	case errors.Is(err, cardsapp.ErrForbidden):
 		writeErr(w, http.StatusForbidden, "无权操作该卡密组")
 	default:
-		writeErr(w, http.StatusInternalServerError, "查询失败")
+		writeInternalErr(w, r, http.StatusInternalServerError, "查询失败", err)
 	}
 }

@@ -5,12 +5,15 @@ import (
 	"log/slog"
 
 	adminapp "xianyu-go/internal/application/admin"
+	agentreplyapp "xianyu-go/internal/application/agentreply"
 	analyticsapp "xianyu-go/internal/application/analytics"
 	automationapp "xianyu-go/internal/application/automation"
 	cardsapp "xianyu-go/internal/application/cards"
 	defaultreplyapp "xianyu-go/internal/application/defaultreply"
 	deliveryapp "xianyu-go/internal/application/deliverytemplate"
+	itemgreetingapp "xianyu-go/internal/application/itemgreeting"
 	keywordsapp "xianyu-go/internal/application/keywords"
+	logsapp "xianyu-go/internal/application/logs"
 	notificationsapp "xianyu-go/internal/application/notifications"
 	settingsapp "xianyu-go/internal/application/settings"
 )
@@ -33,6 +36,8 @@ type TransportApplicationServiceOptions struct {
 	ModelClient settingsapp.ModelClient
 	// OutboundPolicy 提供系统设置切换用户可配置 HTTP 出站策略的运行时 Port。
 	OutboundPolicy settingsapp.OutboundPolicy
+	// RuntimeLogSource 提供进程内已脱敏运行日志的只读来源；为空时查询返回空页。
+	RuntimeLogSource logsapp.Reader
 }
 
 // TransportApplicationServices 是由进程组合根一次性构造并注入 Server 的应用服务集合。
@@ -52,6 +57,8 @@ type TransportApplicationServices struct {
 	Analytics *analyticsapp.Service
 	// AutomationIssues 提供自动化异常查询和人工处理用例。
 	AutomationIssues *automationapp.IssueService
+	// AutomationAudit 提供规则日志（自动化行为审计）分页查询用例。
+	AutomationAudit *automationapp.AuditService
 	// AutomationRules 提供自动化规则校验、分页和持久化用例。
 	AutomationRules *automationapp.RuleService
 	// DeliveryTemplates 提供发货模板 CRUD 用例。
@@ -64,8 +71,14 @@ type TransportApplicationServices struct {
 	PublishAutomationRules *automationapp.PublishRuleService
 	// DefaultReplies 提供默认回复配置与投递记录用例。
 	DefaultReplies *defaultreplyapp.Service
+	// ItemGreetings 提供商品首次回复规则用例。
+	ItemGreetings *itemgreetingapp.Service
+	// AgentReplies 提供账号外部 Agent 回复配置与连接测试用例。
+	AgentReplies *agentreplyapp.Service
 	// Keywords 提供关键词和指定商品回复规则用例。
 	Keywords *keywordsapp.Service
+	// RuntimeLogs 提供管理员运行日志查询用例。
+	RuntimeLogs *logsapp.Service
 }
 
 // NewTransportApplicationServices 在进程启动期构造不依赖 Server callback 的 transport-facing 应用服务集合。
@@ -96,16 +109,20 @@ func NewTransportApplicationServices(options TransportApplicationServiceOptions)
 		Admin:                  adminapp.NewServiceWithRuntime(options.AdminSettingsDependencies.NewAdminRepository(), options.AdminRuntime),
 		AccountTasks:           automationapp.NewService(options.AutomationDependencies.NewAccountTaskRepository(), options.AccountTaskRunner),
 		UncertainNotifications: notificationsapp.New(options.MiscDependencies.NewNotificationUncertainRepository()),
-		NotificationChannels:   notificationsapp.NewChannelService(options.MiscDependencies.NewNotificationChannelRepository(), options.ChannelSender),
+		NotificationChannels:   notificationsapp.NewChannelServiceWithFeishu(options.MiscDependencies.NewNotificationChannelRepository(), options.ChannelSender, NewFeishuRegistrar()),
 		Analytics:              analyticsapp.NewService(options.MiscDependencies.NewAnalyticsRepository()),
 		AutomationIssues:       automationapp.NewIssueService(automationRepository),
+		AutomationAudit:        automationapp.NewAuditService(automationRepository),
 		AutomationRules:        automationapp.NewRuleService(automationRepository, automationRepository),
 		DeliveryTemplates:      deliveryapp.NewService(options.AutomationDependencies.NewDeliveryTemplateRepository()),
 		Cards:                  cardsapp.NewService(options.MiscDependencies.NewCardsRepository()),
 		APICardTester:          options.MiscDependencies.NewAPICardTester(slog.Default()),
 		PublishAutomationRules: automationapp.NewPublishRuleService(automationRepository),
 		DefaultReplies:         defaultreplyapp.NewService(options.AutomationDependencies.NewDefaultReplyRepository()),
+		ItemGreetings:          itemgreetingapp.NewService(options.AutomationDependencies.NewItemGreetingRepository()),
+		AgentReplies:           agentreplyapp.NewService(options.AutomationDependencies.NewAgentReplyRepository(), NewAgentReplyTester()),
 		Keywords:               keywordsapp.NewService(options.AutomationDependencies.NewKeywordRepository()),
+		RuntimeLogs:            logsapp.NewService(options.RuntimeLogSource),
 	}
 	// validationErr 表示服务集合字段缺失或半初始化，启动流程必须立即终止。
 	if validationErr := services.Validate(); validationErr != nil {
@@ -119,7 +136,7 @@ func (services *TransportApplicationServices) Validate() error {
 	if services == nil {
 		return fmt.Errorf("transport 应用服务集合不能为空")
 	}
-	if services.Settings == nil || services.Admin == nil || services.AccountTasks == nil || services.UncertainNotifications == nil || services.NotificationChannels == nil || services.Analytics == nil || services.AutomationIssues == nil || services.AutomationRules == nil || services.DeliveryTemplates == nil || services.Cards == nil || services.APICardTester == nil || services.PublishAutomationRules == nil || services.DefaultReplies == nil || services.Keywords == nil {
+	if services.Settings == nil || services.Admin == nil || services.AccountTasks == nil || services.UncertainNotifications == nil || services.NotificationChannels == nil || services.Analytics == nil || services.AutomationIssues == nil || services.AutomationAudit == nil || services.AutomationRules == nil || services.DeliveryTemplates == nil || services.Cards == nil || services.APICardTester == nil || services.PublishAutomationRules == nil || services.DefaultReplies == nil || services.ItemGreetings == nil || services.AgentReplies == nil || services.Keywords == nil || services.RuntimeLogs == nil {
 		return fmt.Errorf("transport 应用服务集合存在未装配服务")
 	}
 	return nil

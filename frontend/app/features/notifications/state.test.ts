@@ -1,11 +1,11 @@
-import { expect,test } from 'vitest';
+import { describe,expect,test } from 'vitest';
 import type { NotificationChannel } from './api';
-import { buildNotificationPayload,emptyNotificationForm,isCurrentNotificationRequest,normalizeNotificationForm,notificationErrorMessage,notificationEventSummary,notificationEvents,validateNotificationForm } from './state';
+import { buildNotificationPayload,emptyNotificationForm,isCurrentNotificationRequest,manualNotificationChannelTypes,normalizeNotificationForm,notificationErrorMessage,notificationEventSummary,notificationEvents,notificationChannelTypes,validateNotificationForm } from './state';
 import type { NotificationForm } from './types';
 
 // createForm 创建通知渠道校验使用的最小表单对象。
 const createForm = (overrides: Partial<NotificationForm> = {}): NotificationForm => ({
-  name: '测试渠道', type: 'bark', enabled: true, config: { server_url: 'https://api.day.app', device_key: 'device-key' }, event_types: [], ...overrides,
+  name: '测试渠道', type: 'bark', enabled: true, config: { server_url: 'https://api.day.app', device_key: 'device-key' }, event_types: [], account_ids: [], ...overrides,
 });
 
 test('通知渠道校验阻止缺少名称和必填配置',
@@ -22,6 +22,23 @@ test('通知事件摘要为空时表示订阅全部事件',
   () => {
     expect(notificationEventSummary([])).toBe('全部事件');
     expect(notificationEventSummary(['account_offline', 'system_error'])).toBe('掉线通知、系统错误');
+    expect(notificationEventSummary(['chat_message_received'])).toBe('新消息');
+    expect(notificationEvents.find(
+      // event 是当前待匹配的通知事件定义。
+      event => event.value === 'chat_message_received',
+    )?.description).toContain('同一会话短时间连续消息会合并');
+  });
+
+test('扫码飞书渠道不可手动新建但保留渠道元数据',
+  // 渠道元数据测试验证扫码渠道的标签、空配置字段和新建选择过滤。
+  () => {
+    // feishuAppMeta 是扫码飞书渠道的静态展示配置。
+    const feishuAppMeta = notificationChannelTypes.feishu_app;
+    expect(feishuAppMeta.label).toBe('飞书机器人（扫码）');
+    expect(feishuAppMeta.fields).toEqual([]);
+    expect(feishuAppMeta.manualCreatable).toBe(false);
+    expect(manualNotificationChannelTypes).not.toContain('feishu_app');
+    expect(manualNotificationChannelTypes).toContain('feishu');
   });
 
 test('旧版统一交易开关归一为自动化与人工处理开关',
@@ -40,6 +57,9 @@ test('旧版统一交易开关归一为自动化与人工处理开关',
     event => event.value.startsWith('automation_'),
   )).toHaveLength(4);
   expect(notificationEventSummary(['manual_intervention_required'])).toBe('需要人工处理');
+  // 买家请求人工客服是独立类别，不属于自动化任务，也不被旧版统一交易开关展开。
+  expect(notificationEventSummary(['chat_manual_requested'])).toBe('人工客服');
+  expect(normalized.event_types).not.toContain('chat_manual_requested');
   });
 
 test('通知请求代次拒绝过期响应',
@@ -80,4 +100,13 @@ test('邮件编辑保留现有 SMTP，显式替换仍需完整配置', /* preser
   expect(validateNotificationForm({ ...form, preserveSMTP: false })).toContain('SMTP 服务器');
   expect(validateNotificationForm({ ...form, config: {} })).toContain('收件邮箱');
   expect(buildNotificationPayload({ ...form, preserveSMTP: false, config: { to_email: 'new@example.com', use_custom_smtp: false } })).toMatchObject({ config: { to_email: 'new@example.com', use_custom_smtp: false } });
+});
+
+describe('Agent 事件渠道校验', /* 覆盖签名密钥长度边界。 */ () => {
+  test('密钥不足 16 个字符被拒绝，足够时通过', /* 验证最短密钥规则。 */ () => {
+    // base 是除密钥外已填写完整的表单。
+    const base = { name: 'agent', type: 'agent_event' as const, enabled: true, event_types: [], account_ids: [] };
+    expect(validateNotificationForm({ ...base, config: { webhook_url: 'http://127.0.0.1:8787', secret: 'short' } })).toContain('16');
+    expect(validateNotificationForm({ ...base, config: { webhook_url: 'http://127.0.0.1:8787', secret: '0123456789abcdef' } })).toBe('');
+  });
 });

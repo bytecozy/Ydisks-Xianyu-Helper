@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"xianyu-go/internal/agentevent"
 )
 
 var (
@@ -140,6 +143,8 @@ type ChannelRepository interface {
 	GetBindingIDs(ctx context.Context, cookieID string) ([]int64, error)
 	// SetBindings 覆盖保存账号的渠道绑定。
 	SetBindings(ctx context.Context, cookieID string, channelIDs []int64) error
+	// SetChannelAccounts 在一个事务内整体替换渠道绑定的账号集合，并校验渠道与账号归属。
+	SetChannelAccounts(ctx context.Context, userID, channelID int64, cookieIDs []string) error
 	// SetSingleBinding 更新单个账号渠道绑定状态。
 	SetSingleBinding(ctx context.Context, cookieID string, channelID int64, enabled bool) error
 	// DeleteBinding 删除指定用户的一条绑定。
@@ -154,17 +159,45 @@ type ChannelSender interface {
 	SendToChannel(channelID int64, body string) error
 }
 
-// ChannelService 编排通知渠道 CRUD、账号绑定和测试发送，不依赖 HTTP 或数据库模型。
+// ChannelService 编排通知渠道 CRUD、账号绑定、测试发送与飞书应用扫码绑定，不依赖 HTTP 或数据库模型。
 type ChannelService struct {
 	// repository 保存渠道与绑定的最小持久化端口。
 	repository ChannelRepository
 	// sender 保存测试通知发送端口；普通 CRUD 不依赖该端口。
 	sender ChannelSender
+	// registrar 保存飞书扫码注册协议端口；为空时仅飞书绑定能力不可用。
+	registrar FeishuRegistrar
+	// feishuMu 保护 feishuSessions、会话字段及 now/newSessionID 的测试注入；锁内禁止外部 HTTP 或数据库 I/O。
+	feishuMu sync.Mutex
+	// feishuSessions 保存当前进程内的扫码绑定会话，按随机 session_id 索引。
+	feishuSessions map[string]*feishuBindingSession
+	// now 返回当前时间，默认 time.Now；测试可替换以确定会话过期和轮询节流。
+	now func() time.Time
+	// newSessionID 生成不可猜测的会话标识，默认使用 crypto/rand；测试可替换以保证稳定断言。
+	newSessionID func() (string, error)
 }
 
-// NewChannelService 构造通知渠道应用服务。
+// NewChannelService 构造不启用飞书扫码绑定的通知渠道应用服务，供既有 CRUD 与测试路径保持兼容。
 func NewChannelService(repository ChannelRepository, sender ChannelSender) *ChannelService {
-	return &ChannelService{repository: repository, sender: sender}
+	return newChannelService(repository, sender, nil)
+}
+
+// NewChannelServiceWithFeishu 构造启用飞书应用扫码绑定的通知渠道应用服务。
+// registrar 是调用方注入的消费者定义端口；生产装配必须提供，测试可注入本地替身。
+func NewChannelServiceWithFeishu(repository ChannelRepository, sender ChannelSender, registrar FeishuRegistrar) *ChannelService {
+	return newChannelService(repository, sender, registrar)
+}
+
+// newChannelService 统一初始化会话状态与会话标识生成器，避免构造路径遗漏可变字段默认值。
+func newChannelService(repository ChannelRepository, sender ChannelSender, registrar FeishuRegistrar) *ChannelService {
+	return &ChannelService{
+		repository:     repository,
+		sender:         sender,
+		registrar:      registrar,
+		feishuSessions: make(map[string]*feishuBindingSession),
+		now:            time.Now,
+		newSessionID:   newFeishuSessionID,
+	}
 }
 
 // ListChannels 查询用户拥有的非敏感通知渠道摘要。
@@ -229,6 +262,10 @@ func (s *ChannelService) CreateChannel(ctx context.Context, userID int64, input 
 	if validationErr := validateChannelFields(input.Name, input.Type); validationErr != nil {
 		return 0, validationErr
 	}
+	// validationErr 表示 Agent 事件渠道的地址与签名密钥校验结果。
+	if validationErr := validateAgentEventConfig(input.Type, input.Config); validationErr != nil {
+		return 0, validationErr
+	}
 	return s.repository.CreateChannel(ctx, userID, input)
 }
 
@@ -274,6 +311,13 @@ func (s *ChannelService) UpdateChannel(ctx context.Context, userID, channelID in
 	// validationErr 表示合并后的渠道名称和协议类型校验结果。
 	if validationErr := validateChannelFields(record.Name, record.Type); validationErr != nil {
 		return validationErr
+	}
+	// 仅在类型或配置发生变化时校验，使启停等部分更新不受影响。
+	if patch.Type != nil || patch.Config != nil {
+		// validationErr 表示合并后的 Agent 事件渠道配置校验结果。
+		if validationErr := validateAgentEventConfig(record.Type, record.Config); validationErr != nil {
+			return validationErr
+		}
 	}
 	record.UserID = userID
 	return s.repository.UpdateChannel(ctx, userID, *record)
@@ -375,6 +419,15 @@ func (s *ChannelService) SetBindings(ctx context.Context, userID int64, cookieID
 	return s.repository.SetBindings(ctx, cookieID, channelIDs)
 }
 
+// SetChannelAccounts 整体替换渠道绑定的账号集合：accountIDs 中的账号绑定到该渠道，其余账号解绑，空集合表示全部解绑。
+// 渠道与全部账号必须属于 userID；写入在一个事务内完成，失败时不产生部分绑定。该入口与账号管理里的“通知渠道绑定”读写同一份数据。
+func (s *ChannelService) SetChannelAccounts(ctx context.Context, userID, channelID int64, accountIDs []string) error {
+	if s == nil || s.repository == nil || userID <= 0 || channelID <= 0 {
+		return ErrChannelInvalidInput
+	}
+	return s.repository.SetChannelAccounts(ctx, userID, channelID, accountIDs)
+}
+
 // SetSingleBinding 校验账号和渠道归属后更新单条绑定状态。
 func (s *ChannelService) SetSingleBinding(ctx context.Context, userID int64, cookieID string, channelID int64, enabled bool) error {
 	// validationErr 表示账号归属校验结果。
@@ -428,6 +481,26 @@ func (s *ChannelService) validateAccount(ctx context.Context, userID int64, cook
 // validateChannelFields 校验业务必填字段，避免将无名或无类型渠道写入存储。
 func validateChannelFields(name, channelType string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(channelType) == "" {
+		return ErrChannelInvalidInput
+	}
+	return nil
+}
+
+// validateAgentEventConfig 要求 Agent 事件渠道提供 http(s) 接收地址和足够长的签名密钥；错误不回显配置值。
+func validateAgentEventConfig(channelType, config string) error {
+	if channelType != agentevent.ChannelType {
+		return nil
+	}
+	// fields 是渠道配置中参与校验的字段；Secret 为敏感明文，只在此处检查长度。
+	var fields struct {
+		// WebhookURL 是事件接收地址。
+		WebhookURL string `json:"webhook_url"`
+		// Secret 是签名密钥。
+		Secret string `json:"secret"`
+	}
+	if json.Unmarshal([]byte(config), &fields) != nil ||
+		(!strings.HasPrefix(fields.WebhookURL, "http://") && !strings.HasPrefix(fields.WebhookURL, "https://")) ||
+		len(fields.Secret) < agentevent.MinSecretLength {
 		return ErrChannelInvalidInput
 	}
 	return nil

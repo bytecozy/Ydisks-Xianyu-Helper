@@ -1,7 +1,7 @@
 # 货源台专用商品接口（goofish fork）
 
-本文件只存在于 `bytecozy/Ydisks-Xianyu-Helper` 的 `goofish` 分支。分支基于上游 tag `v1.0.14`，
-镜像 tag 形如 `ghcr.io/bytecozy/ydisks-xianyu-helper:v1.0.14-goofish.N`。
+本文件只存在于 `bytecozy/Ydisks-Xianyu-Helper` 的 `goofish` 分支。分支基于上游 tag `v1.1.0`（及之后合入的 `main` 修复），
+镜像 tag 形如 `ghcr.io/bytecozy/ydisks-xianyu-helper:v1.1.0-goofish.N`。
 
 货源台（佳佳游戏库铺货）通过这组接口在服务器上发布、编辑、下架、擦亮闲鱼商品和对账，不再依赖运营电脑上的 Chrome 插件。
 

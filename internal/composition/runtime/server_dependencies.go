@@ -171,13 +171,13 @@ func (transport ordersTransport) ManualShip(ctx context.Context, request orderap
 }
 
 // CloseOrder 转发卖家关闭订单用例（货源台专用）。
-func (transport ordersTransport) CloseOrder(ctx context.Context, request orderapp.CloseOrderRequest) (orderapp.AdjustPriceResult, error) {
+func (transport ordersTransport) CloseOrder(ctx context.Context, request orderapp.CloseOrderRequest) (orderapp.CloseOrderResult, error) {
 	return transport.services.ManualShip.CloseOrder(ctx, request)
 }
 
-// AdjustOrderPrice 转发待付款订单改价用例（货源台专用）。
-func (transport ordersTransport) AdjustOrderPrice(ctx context.Context, request orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error) {
-	return transport.services.ManualShip.AdjustPrice(ctx, request)
+// AdjustPrice 转发未付款订单改价用例。
+func (transport ordersTransport) AdjustPrice(ctx context.Context, request orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error) {
+	return transport.services.AdjustPrice.AdjustPrice(ctx, request)
 }
 
 // Recover 对确认会话失效的平台错误启动账号恢复。
@@ -189,6 +189,8 @@ func (transport sessionRecoveryTransport) Recover(ctx context.Context, accountID
 type HTTPDependencies struct {
 	// Auth 是会话认证服务。
 	Auth *auth.Service
+	// APIAccessTokens 是当前用户管理外部 API 访问令牌的应用服务。
+	APIAccessTokens server.APIAccessTokensPort
 	// WebDir 是静态前端资源目录。
 	WebDir string
 	// Addr 是已经由 cmd 配置解析的 HTTP 监听地址。
@@ -216,18 +218,18 @@ func ServerDependencies(services *composition.Services, base HTTPDependencies, s
 			ItemSinglePublish: ports.ItemSinglePublish, ItemBatchPreview: ports.ItemBatchPreview, GoofishItems: ports.GoofishItems,
 			ItemBatchManagement: ports.ItemBatchManagement, ItemCategoryRecommendation: ports.ItemCategoryRecommendation,
 			ItemBatchPreviewPersistence: ports.ItemBatchPreviewPersistence, ItemBatchLocalPublish: ports.ItemBatchLocalPublish,
-			ItemSync: ports.ItemSync, ItemCatalog: ports.ItemCatalog, ItemCatalogMutation: ports.ItemCatalogMutation, ItemAISettings: ports.ItemAISettings,
+			ItemSync: ports.ItemSync, ItemCatalog: ports.ItemCatalog, ItemCatalogMutation: ports.ItemCatalogMutation, ItemPlatformLifecycle: ports.ItemPlatformLifecycle, ItemStock: ports.ItemStock, ItemAISettings: ports.ItemAISettings,
 			AccountLogin:        accountLoginTransport{service: ports.AccountLogin},
 			QRLogin:             qrLoginTransport{service: ports.QRLogin},
 			SessionRecovery:     sessionRecoveryTransport{handler: sessionRecovery},
 			PlatformCredentials: ports.PlatformCredentials, Authentication: ports.Authentication, LoginAudit: ports.LoginAudit,
 			PasswordLogin: ports.PasswordLogin, AccountDelete: ports.AccountDelete, AccountProfile: ports.AccountProfile,
-			AccountLongLogin: ports.AccountLongLogin, AccountSettings: ports.AccountSettings, AccountRuntime: ports.AccountRuntime,
+			AccountLongLogin: ports.AccountLongLogin, CredentialVerification: ports.CredentialVerification, AccountSettings: ports.AccountSettings, AccountRuntime: ports.AccountRuntime,
 			AccountSummaries: ports.AccountSummaries, AccountTasks: ports.AccountTasks, Chat: ports.Chat,
 			UncertainNotifications: ports.UncertainNotifications, NotificationChannels: ports.NotificationChannels,
-			Analytics: ports.Analytics, AutomationIssues: ports.AutomationIssues, AutomationRules: ports.AutomationRules, DeliveryTemplates: ports.DeliveryTemplates,
-			Cards: ports.Cards, APIRequestTester: ports.APICardTester, PublishAutomationRules: ports.PublishAutomationRules, DefaultReplies: ports.DefaultReplies,
-			Keywords: ports.Keywords, Settings: ports.Settings, Admin: ports.Admin,
+			Analytics: ports.Analytics, AutomationIssues: ports.AutomationIssues, AutomationAudit: ports.AutomationAudit, AutomationRules: ports.AutomationRules, DeliveryTemplates: ports.DeliveryTemplates,
+			Cards: ports.Cards, APIRequestTester: ports.APICardTester, PublishAutomationRules: ports.PublishAutomationRules, DefaultReplies: ports.DefaultReplies, ItemGreetings: ports.ItemGreetings, AgentReplies: ports.AgentReplies, Library: ports.Library,
+			Keywords: ports.Keywords, Settings: ports.Settings, Admin: ports.Admin, RuntimeLogs: ports.RuntimeLogs, APIAccessTokens: base.APIAccessTokens,
 		}),
 	}, nil
 }

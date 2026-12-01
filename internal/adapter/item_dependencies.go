@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"xianyu-go/internal/db"
@@ -31,6 +32,22 @@ func (d *ItemDependencies) NewItemBatchRepository() *ItemBatchRepository {
 	return NewItemBatchRepository(d.store)
 }
 
+// NewLibraryImageRepository 创建资源库图片元数据适配器。
+func (d *ItemDependencies) NewLibraryImageRepository() *LibraryImageRepository {
+	if d == nil {
+		return nil
+	}
+	return NewLibraryImageRepository(d.store)
+}
+
+// NewLibraryTemplateRepository 创建商品模板适配器。
+func (d *ItemDependencies) NewLibraryTemplateRepository() *LibraryTemplateRepository {
+	if d == nil {
+		return nil
+	}
+	return NewLibraryTemplateRepository(d.store)
+}
+
 // NewItemBatchPreviewPort 创建批量预检所需的归属和本地文件端口。
 func (d *ItemDependencies) NewItemBatchPreviewPort() *ItemBatchPreviewPort {
 	if d == nil {
@@ -45,6 +62,14 @@ func (d *ItemDependencies) NewItemBatchPublishPort(client func() MTOPClient, log
 		return nil
 	}
 	return NewItemBatchPublishPort(d.store, client, logger, update, recover, readFile, download)
+}
+
+// NewAutoRelistRepository 创建自动上架所需的本地事实仓储（账号开关、归属与商品归属）。
+func (d *ItemDependencies) NewAutoRelistRepository() (*AutoRelistRepository, error) {
+	if d == nil {
+		return nil, fmt.Errorf("商品基础设施依赖未初始化")
+	}
+	return NewAutoRelistRepository(d.store)
 }
 
 // NewItemPublishPort 创建单商品发布与类目推荐共用的平台端口。

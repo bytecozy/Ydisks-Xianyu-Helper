@@ -2,9 +2,11 @@
 import { act,renderHook,waitFor } from '@testing-library/react';
 import { beforeEach,describe,expect,test,vi } from 'vitest';
 import type { AccountDetail,ChatMessage,ChatSession } from './api';
-import { confirmedOutgoingMessageFromError,deleteChatSession,getAccountDetails,getAccountRuntimeStatuses,getChatMessagePage,getChatSessionPage,markChatRead,sendChatImage,sendChatMessage,uncertainOutgoingMessageFromError } from './api';
+import { confirmedOutgoingMessageFromError,deleteChatSession,getAccountDetails,getAccountRuntimeStatuses,getChatMessagePage,getChatSessionPage,markChatRead,sendChatImage,sendChatLibraryImage,sendChatMessage,uncertainOutgoingMessageFromError } from './api';
 import { useChat } from './hooks';
 import { publishChatConnectionState,publishChatLiveMessage } from './liveEvents';
+import { requestChatAccount } from '../../../shared/browser/chatAccountTarget';
+import type { ChatDeepLink } from '../../router/routes';
 
 vi.mock('./api', /* chatApiMockFactory 提供聊天 Hook 的确定性 API 替身。 */ () => ({
   getAccountDetails: vi.fn(),
@@ -14,6 +16,7 @@ vi.mock('./api', /* chatApiMockFactory 提供聊天 Hook 的确定性 API 替身
 	deleteChatSession: vi.fn(),
   markChatRead: vi.fn(),
   sendChatImage: vi.fn(),
+  sendChatLibraryImage: vi.fn(),
   sendChatMessage: vi.fn(),
 	confirmedOutgoingMessageFromError: vi.fn(),
 	uncertainOutgoingMessageFromError: vi.fn(),
@@ -33,6 +36,8 @@ const deleteSessionMock = vi.mocked(deleteChatSession);
 const markReadMock = vi.mocked(markChatRead);
 // sendImageMock 是聊天图片发送请求的可控替身。
 const sendImageMock = vi.mocked(sendChatImage);
+// sendLibraryImageMock 是聊天图库图片发送请求的可控替身。
+const sendLibraryImageMock = vi.mocked(sendChatLibraryImage);
 // sendMessageMock 是聊天文字发送请求的可控替身。
 const sendMessageMock = vi.mocked(sendChatMessage);
 // confirmedOutgoingMock 是远端已发送状态收口失败错误的可控适配器替身。
@@ -69,11 +74,14 @@ describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时
     markReadMock.mockResolvedValue({ success: true });
     sendMessageMock.mockResolvedValue({ message: sentMessageFixture });
     sendImageMock.mockResolvedValue({ message: sentMessageFixture });
+    sendLibraryImageMock.mockResolvedValue({ message: sentMessageFixture });
 	confirmedOutgoingMock.mockReturnValue(undefined);
 	uncertainOutgoingMock.mockReturnValue(undefined);
     publishChatConnectionState('connecting');
     // localStorageStub 是聊天 Hook 记忆账号选择所需的浏览器存储替身。
     Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: vi.fn().mockReturnValue(''), setItem: vi.fn(), removeItem: vi.fn() } });
+    // 清空账号页交接目标，避免上一个测试留下的一次性账号影响当前初始化选择。
+    window.sessionStorage.removeItem('ydisks.chat.targetAccount.v1');
     // createObjectURLMock 和 revokeObjectURLMock 模拟浏览器图片预览地址的创建与释放。
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(/* 当前回调为测试图片生成稳定的临时地址。 */ (file: File) => `blob:${file.name}`) });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
@@ -163,6 +171,27 @@ describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时
       // nullScrollAction 验证滚动容器缺失守卫。
       () => hook.result.current.handleMessageScroll(),
     );
+    hook.unmount();
+  });
+
+  test('向上翻看历史时显示回到底部按钮，点击后滚到底并隐藏', /* 当前回调验证悬浮按钮的显示阈值与回底行为。 */ async () => {
+    // hook 是验证回底悬浮按钮状态的聊天 Hook。
+    const hook = renderHook(/* 当前回调创建聊天 Hook。 */ () => useChat());
+    await waitFor(/* 等待消息加载完成。 */ () => expect(hook.result.current.messagesLoading).toBe(false));
+    // scrollTo 记录回底调用参数；jsdom 不实现该方法。
+    const scrollTo = vi.fn();
+    // container 是模拟的消息滚动容器，距底部 1000px。
+    const container = { scrollHeight: 2000, scrollTop: 500, clientHeight: 500, scrollTo } as unknown as HTMLDivElement;
+    hook.result.current.scrollRef.current = container;
+    act(/* 触发滚动事件。 */ () => hook.result.current.handleMessageScroll());
+    expect(hook.result.current.showJumpToBottom).toBe(true);
+    act(/* 点击回底按钮。 */ () => hook.result.current.scrollToBottom());
+    expect(scrollTo).toHaveBeenCalledWith({ top: 2000, behavior: 'smooth' });
+    Object.assign(container, { scrollTop: 1500 });
+    act(/* 到达底部后的滚动事件。 */ () => hook.result.current.handleMessageScroll());
+    expect(hook.result.current.showJumpToBottom).toBe(false);
+    hook.result.current.scrollRef.current = null;
+    act(/* 容器缺失时回底不报错。 */ () => hook.result.current.scrollToBottom());
     hook.unmount();
   });
 
@@ -394,6 +423,57 @@ describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时
       async () => hook.result.current.retrySend(),
     );
     expect(sendImageMock).toHaveBeenCalledTimes(2);
+    hook.unmount();
+  });
+
+  test('图片库图片经预览确认发送，快捷回复图片直接发送，失败后可原样重试', /* 当前回调验证图库图片复用既有发送、预览与重试流程。 */ async () => {
+    // hook 是聊天 Hook 的渲染结果。
+    const hook = renderHook(
+      // chatHookFactory 创建聊天 Hook。
+      () => useChat(),
+    );
+    await waitFor(
+      // readyAssertion 等待会话与消息加载完成。
+      () => expect(hook.result.current.messagesLoading).toBe(false),
+    );
+    await waitFor(
+      // activeChatAssertion 等待默认会话被选中。
+      () => expect(hook.result.current.activeChatID).toBe('chat-1'),
+    );
+    await act(
+      // pickAction 选择图片库图片，只进入预览，不触发任何发送请求。
+      async () => hook.result.current.handleLibraryImage({ id: 7, filename: 'a.png' }),
+    );
+    expect(hook.result.current.pendingImage).toMatchObject({ libraryImage: { id: 7 }, url: '/api/v1/library/images/7/content' });
+    expect(sendLibraryImageMock).not.toHaveBeenCalled();
+    await act(
+      // confirmAction 确认预览后提交图库图片。
+      async () => hook.result.current.confirmSendImage(),
+    );
+    expect(sendLibraryImageMock).toHaveBeenCalledWith(expect.objectContaining({ account_id: 'account-1', chat_id: 'chat-1', peer_user_id: 'buyer-1', library_image_id: 7 }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(sendImageMock).not.toHaveBeenCalled();
+    expect(hook.result.current.pendingImage).toBeNull();
+
+    sendLibraryImageMock.mockRejectedValueOnce(new Error('图库图片发送失败'));
+    await act(
+      // quickImageAction 直接发送图片快捷回复引用的图片，失败时记录重试来源。
+      async () => hook.result.current.handleQuickReplyImage(9),
+    );
+    expect(hook.result.current.error).toBe('图库图片发送失败');
+    expect(hook.result.current.retryAvailable).toBe(true);
+    await act(
+      // retryAction 重试时仍使用同一张图库图片，而不是文件接口。
+      async () => hook.result.current.retrySend(),
+    );
+    expect(sendLibraryImageMock).toHaveBeenLastCalledWith(expect.objectContaining({ library_image_id: 9 }), expect.anything());
+    expect(sendImageMock).not.toHaveBeenCalled();
+    expect(hook.result.current.retryAvailable).toBe(false);
+
+    await act(
+      // invalidAction 非法主键不会触发任何请求。
+      async () => hook.result.current.handleQuickReplyImage(0),
+    );
+    expect(sendLibraryImageMock).toHaveBeenCalledTimes(3);
     hook.unmount();
   });
 
@@ -920,4 +1000,158 @@ describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时
     await act(/* 当前回调完成新删除并释放所有 Promise。 */ async () => { newDeletePending.resolve({ success: true }); await newDelete; });
     hook.unmount();
   });
+
+  test('初始加载优先采用账号页交接目标并只消费一次', /* 当前回调验证目标账号优先于本地记忆且读取后清除。 */ async () => {
+    // secondAccount 是账号页交接指定的启用账号。
+    const secondAccount: AccountDetail = { ...accountFixture, id: 'account-2', nickname: '第二账号' };
+    // secondSession 是该账号用于确认选中结果的隔离会话。
+    const secondSession: ChatSession = { ...sessionFixture, account_id: 'account-2', chat_id: 'chat-2', peer_user_id: 'buyer-2' };
+    getDetailsMock.mockResolvedValue([accountFixture, secondAccount]);
+    getRuntimeMock.mockResolvedValue({
+      'account-1': { state: 'online', connected: true, failures: 0, updated_at: '2026-08-15T00:00:00Z' },
+      'account-2': { state: 'online', connected: true, failures: 0, updated_at: '2026-08-15T00:00:00Z' },
+    });
+    getSessionPageMock.mockImplementation(/* accountID 指定初始化请求返回哪个账号的隔离会话。 */ async accountID => ({ sessions: accountID === 'account-2' ? [secondSession] : [sessionFixture], has_more: false }));
+    // 本地记忆指向 account-1，交接目标必须优先于该回退。
+    vi.mocked(window.localStorage.getItem).mockReturnValue('account-1');
+    // 记录用户从账号页进入聊天时的一次性目标账号。
+    requestChatAccount('account-2');
+    // hook 是目标账号交接场景的聊天 Hook 渲染结果。
+    const hook = renderHook(
+      // targetHookFactory 创建一次性目标账号场景的聊天 Hook。
+      () => useChat(),
+    );
+    await waitFor(
+      // targetAccountAssertion 等待交接目标账号成为当前账号。
+      () => expect(hook.result.current.activeAccountID).toBe('account-2'),
+    );
+    await waitFor(
+      // targetChatAssertion 等待目标账号的会话被自动选中。
+      () => expect(hook.result.current.activeChatID).toBe('chat-2'),
+    );
+    expect(window.sessionStorage.getItem('ydisks.chat.targetAccount.v1')).toBeNull();
+    hook.unmount();
+  });
+
+  test('切换账号或会话会清空草稿、错误和发送重试状态', /* 当前回调验证旧上下文的发送状态不会带到新账号或新会话。 */ async () => {
+    // secondAccount 是账号切换测试的目标账号。
+    const secondAccount: AccountDetail = { ...accountFixture, id: 'account-2', nickname: '第二账号' };
+    // secondSession 是目标账号用于验证账号切换清理的默认会话。
+    const secondSession: ChatSession = { ...sessionFixture, account_id: 'account-2', chat_id: 'chat-2', peer_user_id: 'buyer-2' };
+    // thirdSession 是目标账号用于验证同一账号内会话切换清理的第二条会话。
+    const thirdSession: ChatSession = { ...secondSession, chat_id: 'chat-3', peer_user_id: 'buyer-3' };
+    getDetailsMock.mockResolvedValue([accountFixture, secondAccount]);
+    getRuntimeMock.mockResolvedValue({
+      'account-1': { state: 'online', connected: true, failures: 0, updated_at: '2026-08-15T00:00:00Z' },
+      'account-2': { state: 'online', connected: true, failures: 0, updated_at: '2026-08-15T00:00:00Z' },
+    });
+    getSessionPageMock.mockImplementation(/* accountID 指定当前初始化请求返回哪个账号的隔离会话。 */ async accountID => ({ sessions: accountID === 'account-2' ? [secondSession, thirdSession] : [sessionFixture], has_more: false }));
+    // hook 是账号与会话切换清理场景的聊天 Hook 渲染结果。
+    const hook = renderHook(
+      // switchCleanupHookFactory 创建包含两个账号和两条会话的聊天 Hook。
+      () => useChat(),
+    );
+    await waitFor(
+      // firstChatAssertion 等待初始账号和会话完成选择。
+      () => expect(hook.result.current.activeChatID).toBe('chat-1'),
+    );
+    await act(
+      // firstDraftAction 在初始会话写入一段待发送草稿。
+      () => hook.result.current.setDraft('hello'),
+    );
+    sendMessageMock.mockRejectedValueOnce(new Error('发送失败'));
+    await act(
+      // failedSendAction 提交失败消息以产生错误和可重试状态。
+      async () => { await hook.result.current.handleSend(); },
+    );
+    expect(hook.result.current.error).toBe('发送失败');
+    expect(hook.result.current.retryAvailable).toBe(true);
+    await act(
+      // accountSwitchAction 切换到第二账号，旧会话草稿和重试状态必须立即失效。
+      () => hook.result.current.setActiveAccountID('account-2'),
+    );
+    await waitFor(
+      // secondChatAssertion 等待第二账号的默认会话完成选择。
+      () => expect(hook.result.current.activeChatID).toBe('chat-2'),
+    );
+    expect(hook.result.current.draft).toBe('');
+    expect(hook.result.current.retryAvailable).toBe(false);
+    expect(hook.result.current.error).toBe('');
+
+    await act(
+      // secondDraftAction 在第二账号当前会话写入新草稿。
+      () => hook.result.current.setDraft('second'),
+    );
+    sendMessageMock.mockRejectedValueOnce(new Error('第二账号发送失败'));
+    await act(
+      // secondFailedSendAction 再次制造会话级错误和重试状态。
+      async () => { await hook.result.current.handleSend(); },
+    );
+    expect(hook.result.current.error).toBe('第二账号发送失败');
+    expect(hook.result.current.retryAvailable).toBe(true);
+    await act(
+      // chatSwitchAction 在同一账号内切换到另一条会话，草稿和错误必须清空。
+      () => hook.result.current.setActiveChatID('chat-3'),
+    );
+    await waitFor(
+      // thirdChatAssertion 等待另一条会话成为当前会话。
+      () => expect(hook.result.current.activeChatID).toBe('chat-3'),
+    );
+    expect(hook.result.current.draft).toBe('');
+    expect(hook.result.current.retryAvailable).toBe(false);
+    expect(hook.result.current.error).toBe('');
+    hook.unmount();
+  });
+
+	test('初始加载优先选择 URL 深链的账号与会话', /* 当前回调验证深链优先级高于账号页交接和本地记忆。 */ async () => {
+		// secondAccount 是深链指定的启用账号。
+		const secondAccount: AccountDetail = { ...accountFixture, id: 'account-2', nickname: '第二账号' };
+		// secondSession 是该账号的深链目标会话。
+		const secondSession: ChatSession = { ...sessionFixture, account_id: 'account-2', chat_id: 'chat-2', peer_user_id: 'buyer-2' };
+		// onlineStatus 是初始化加载两个账号时需要的在线运行状态。
+		const onlineStatus = { state: 'online' as const, connected: true, failures: 0, updated_at: '2026-08-15T00:00:00Z' };
+		getDetailsMock.mockResolvedValue([accountFixture, secondAccount]);
+		getRuntimeMock.mockResolvedValue({ 'account-1': onlineStatus, 'account-2': onlineStatus });
+		getSessionPageMock.mockImplementation(/* accountID 指定当前初始化请求返回哪个账号的隔离会话。 */ async accountID => ({ sessions: accountID === 'account-2' ? [secondSession] : [sessionFixture], has_more: false }));
+		// 本地记忆和账号页交接都指向 account-1，深链目标必须仍有更高优先级。
+		vi.mocked(window.localStorage.getItem).mockReturnValue('account-1');
+		requestChatAccount('account-1');
+		// deepLink 是通知深链传入的初始账号与会话目标。
+		const deepLink: ChatDeepLink = { accountID: 'account-2', chatID: 'chat-2' };
+		// hook 是深链优先级测试的聊天 Hook 渲染结果。
+		const hook = renderHook(/* deepLinkHookFactory 创建带初始深链目标的聊天 Hook。 */ () => useChat(deepLink));
+		await waitFor(/* accountAssertion 等待深链账号成为当前账号。 */ () => expect(hook.result.current.activeAccountID).toBe('account-2'));
+		await waitFor(/* chatAssertion 等待深链会话成为当前会话。 */ () => expect(hook.result.current.activeChatID).toBe('chat-2'));
+		hook.unmount();
+	});
+
+	test('深链账号不可用时回退到本地记忆的启用账号', /* 当前回调验证无效深链账号不会阻止既有回退选择。 */ async () => {
+		// 本地记忆指向唯一启用账号，深链目标不存在时必须回退到它。
+		vi.mocked(window.localStorage.getItem).mockReturnValue('account-1');
+		// deepLink 指向不存在的账号与会话，用于验证安全回退。
+		const deepLink: ChatDeepLink = { accountID: 'account-missing', chatID: 'chat-missing' };
+		// hook 是深链账号缺失场景的聊天 Hook 渲染结果。
+		const hook = renderHook(/* missingDeepLinkHookFactory 创建带无效深链目标的聊天 Hook。 */ () => useChat(deepLink));
+		await waitFor(/* accountAssertion 等待本地记忆账号成为当前账号。 */ () => expect(hook.result.current.activeAccountID).toBe('account-1'));
+		await waitFor(/* chatAssertion 等待该账号的默认会话被选中。 */ () => expect(hook.result.current.activeChatID).toBe('chat-1'));
+		hook.unmount();
+	});
+
+	test('深链会话迟到时继续等待，手动选择后不再自动跳转', /* 当前回调验证深链引用在匹配前保留、手动切换后清除。 */ async () => {
+		// lateSession 是后续会话更新才出现的深链目标会话。
+		const lateSession: ChatSession = { ...sessionFixture, chat_id: 'chat-9', peer_user_id: 'buyer-9', peer_name: '深链买家' };
+		// deepLink 是当前账号下尚未加载的深链会话目标。
+		const deepLink: ChatDeepLink = { accountID: 'account-1', chatID: 'chat-9' };
+		// hook 是深链会话迟到场景的聊天 Hook 渲染结果。
+		const hook = renderHook(/* pendingDeepLinkHookFactory 创建等待迟到会话的聊天 Hook。 */ () => useChat(deepLink));
+		await waitFor(/* fallbackAssertion 等待深链会话缺失时仍选中默认会话。 */ () => expect(hook.result.current.activeChatID).toBe('chat-1'));
+		getSessionPageMock.mockResolvedValueOnce({ sessions: [sessionFixture, lateSession], has_more: false });
+		await act(/* lateSessionsAction 返回包含深链会话的新会话列表。 */ async () => { await hook.result.current.reloadSessions('account-1'); });
+		await waitFor(/* deepLinkChatAssertion 等待迟到的深链会话被自动选中。 */ () => expect(hook.result.current.activeChatID).toBe('chat-9'));
+		await act(/* manualChatAction 模拟用户手动选择另一条会话。 */ () => hook.result.current.setActiveChatID('chat-1'));
+		getSessionPageMock.mockResolvedValueOnce({ sessions: [sessionFixture, lateSession], has_more: false });
+		await act(/* afterManualReloadAction 再次返回包含深链会话的列表。 */ async () => { await hook.result.current.reloadSessions('account-1'); });
+		expect(hook.result.current.activeChatID).toBe('chat-1');
+		hook.unmount();
+	});
 });

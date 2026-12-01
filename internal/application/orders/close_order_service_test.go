@@ -9,13 +9,13 @@ import (
 type closeRuntimeFake struct {
 	manualShipRuntimeFake
 	// closing 是平台关闭结果。
-	closing PriceAdjustment
+	closing OrderCloseCallResult
 	// calls 记录平台关闭请求的订单。
 	calls []string
 }
 
 // CloseOrderBySeller 返回测试平台关闭结果。
-func (f *closeRuntimeFake) CloseOrderBySeller(_ context.Context, _, orderID string, _ int64) PriceAdjustment {
+func (f *closeRuntimeFake) CloseOrderBySeller(_ context.Context, _, orderID string, _ int64) OrderCloseCallResult {
 	f.calls = append(f.calls, orderID)
 	return f.closing
 }
@@ -28,7 +28,7 @@ func TestCloseOrderOnlyForUnpaidOrWaitingOrders(t *testing.T) {
 		"shipped": {OrderID: "shipped", CookieID: "cookie-1", OrderStatus: "3"},
 		"other":   {OrderID: "other", CookieID: "cookie-9", OrderStatus: "1"},
 	}}
-	runtime := &closeRuntimeFake{manualShipRuntimeFake: manualShipRuntimeFake{mtopAvailable: true}, closing: PriceAdjustment{Success: true}}
+	runtime := &closeRuntimeFake{manualShipRuntimeFake: manualShipRuntimeFake{mtopAvailable: true}, closing: OrderCloseCallResult{Success: true}}
 	service := NewManualShipService(repository, runtime)
 	for orderID, status := range map[string]string{"unpaid": "succeeded", "paid": "succeeded", "shipped": "not_closable", "other": "forbidden", "missing": "not_found"} {
 		result, err := service.CloseOrder(context.Background(), CloseOrderRequest{UserID: 7, OrderID: orderID})
@@ -39,7 +39,7 @@ func TestCloseOrderOnlyForUnpaidOrWaitingOrders(t *testing.T) {
 	if len(runtime.calls) != 2 || repository.upsertOptions.OrderStatus != "cancelled" {
 		t.Fatalf("只有待付款、待发货订单请求平台，成功后记 cancelled: calls=%v upsert=%+v", runtime.calls, repository.upsertOptions)
 	}
-	runtime.closing = PriceAdjustment{Uncertain: true}
+	runtime.closing = OrderCloseCallResult{Uncertain: true}
 	if result, _ := service.CloseOrder(context.Background(), CloseOrderRequest{UserID: 7, OrderID: "unpaid"}); result.Status != "uncertain" {
 		t.Fatalf("结果未知应为 uncertain: %+v", result)
 	}

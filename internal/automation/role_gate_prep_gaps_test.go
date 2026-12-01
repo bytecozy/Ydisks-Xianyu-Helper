@@ -35,7 +35,7 @@ func TestAuthorizeSellerTaskEarlyRejections(t *testing.T) {
 		task.ItemID = ""
 		// _, ok、reason、err 保存核验结论。
 		_, ok, reason, err := bare.authorizeWebSocketSellerTask(ctx, task)
-		if ok || reason != "missing_local_item" || err != nil {
+		if ok || reason != reasonOrderCreatedNotLocalItem || err != nil {
 			t.Fatalf("ok=%v reason=%s err=%v", ok, reason, err)
 		}
 	})
@@ -180,7 +180,7 @@ func TestResolvePaidTaskOrderFailures(t *testing.T) {
 		t.Fatalf("缺订单应原样返回: %+v %v", got, err)
 	}
 	// byChat 是只有会话号的付款任务。
-	byChat := Task{TriggerType: TriggerOrderPaid, AccountID: "cid", ChatID: "chat-none"}
+	byChat := Task{TriggerType: TriggerOrderPaid, AccountID: "cid", ChatID: "chat-none", BuyerID: "b", ItemID: "i"}
 	got, err = center.resolvePaidTaskOrder(ctx, byChat)
 	if err != nil || got.OrderID != "" {
 		t.Fatalf("无待发货订单应原样返回: %+v %v", got, err)
@@ -189,7 +189,7 @@ func TestResolvePaidTaskOrderFailures(t *testing.T) {
 	if _, err = center.resolvePaidTaskOrder(ctx, byOrder); err == nil || !strings.Contains(err.Error(), "按订单回填") {
 		t.Fatalf("应返回订单读取错误: %v", err)
 	}
-	if _, err = center.resolvePaidTaskOrder(ctx, byChat); err == nil || !strings.Contains(err.Error(), "按会话回填") {
-		t.Fatalf("应返回会话读取错误: %v", err)
+	if got, err = center.resolvePaidTaskOrder(ctx, byChat); err != nil || got.OrderID != "" {
+		t.Fatalf("缺订单号的付款事件不应读取会话订单: %+v %v", got, err)
 	}
 }

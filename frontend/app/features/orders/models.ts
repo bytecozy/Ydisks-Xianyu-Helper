@@ -241,6 +241,18 @@ export interface OrderSingleRefreshResponse {
   order: OrderRefreshDetailResponse;
 }
 
+/** 未付款订单改价后的 UI 模型；由 feature adapter 从 transport DTO 归一，不直接暴露 HTTP DTO。 */
+export interface OrderPriceAdjustResult {
+  /** 已改价的订单标识。 */
+  orderId: string;
+  /** 改价后的订单金额，单位为元，固定两位小数。 */
+  amount: string;
+  /** 本地同步状态：succeeded 表示本地金额已更新，local_sync_pending 表示闲鱼已改价但本地待同步。 */
+  status: 'succeeded' | 'local_sync_pending';
+  /** 面向用户的结果说明。 */
+  message: string;
+}
+
 /** 订单批量变更接口的具名响应。 */
 /** 由当前 feature adapter 归一后的 OrderBatchResponse UI 模型；不直接暴露 HTTP DTO。 */
 export interface OrderBatchResponse {
@@ -427,4 +439,18 @@ export interface OrderRefreshJobCancelResponse {
   job_id: string;
   /** 取消后的任务状态。 */
   status: 'cancelled';
+}
+
+/** 订单自动发货时发出的一条卡密，由 adapter 归一的 UI 模型；content 为卡密明文，只在拥有者打开订单详情时持有。 */
+export interface OrderDeliveredCard {
+  /** 售出记录主键。 */
+  id: number;
+  /** 发出的卡密正文或 API 返回内容。 */
+  content: string;
+  /** sold 为已确认发给买家，reserved 为发送结果待人工核对。 */
+  status: 'sold' | 'reserved';
+  /** 发货时的卡密组名称快照。 */
+  cardName: string;
+  /** 确认发出的 Unix 毫秒时间；待核对记录回退为扣库存时间。 */
+  deliveredAtMs: number;
 }

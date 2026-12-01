@@ -52,6 +52,22 @@ func TestClassifyChatPlatformError(t *testing.T) {
 	if got := classifyChatPlatformError(rejected); errors.Is(got, chatapp.ErrSendUncertain) {
 		t.Fatalf("rejected got %v", got)
 	}
+	// rejectedWithReason 模拟 engine 层包装后的平台安全拦截拒绝，必须保留 reason/moreInfo 且仍归类为未发送。
+	rejectedWithReason := fmt.Errorf("%w: %w", automation.ErrMessageNotSent, &ws.SendError{
+		Kind:       ws.SendRejected,
+		Code:       400,
+		Reason:     "reason=亲爱的会员，您的内容存在不当信息",
+		UserReason: "亲爱的会员，您的内容存在不当信息",
+		MoreInfo:   "CSI_FORBID||安全拦截",
+	})
+	classified := classifyChatPlatformError(rejectedWithReason)
+	if !errors.Is(classified, automation.ErrMessageNotSent) || errors.Is(classified, chatapp.ErrSendUncertain) {
+		t.Fatalf("classified=%v", classified)
+	}
+	reason, moreInfo := chatapp.SendFailureDetails(fmt.Errorf("%w: %w", chatapp.ErrSend, classified))
+	if reason != "亲爱的会员，您的内容存在不当信息" || moreInfo != "CSI_FORBID||安全拦截" {
+		t.Fatalf("details=(%q,%q)", reason, moreInfo)
+	}
 }
 
 // TestChatReplyDeliveryWithoutService 覆盖聊天应用不可用时的自动回复发送保护。

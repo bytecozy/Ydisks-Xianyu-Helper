@@ -1,11 +1,12 @@
 import { Activity,AlertCircle,DollarSign,ExternalLink,Package,PackageCheck,ShoppingCart,TrendingUp,Users } from 'lucide-react';
 import React,{ useState } from 'react';
 import { Cell,Legend,Pie,PieChart,ResponsiveContainer,Tooltip } from 'recharts';
-import { getDateRange,TimeRange } from '../../../../dateRange';
+import { getDateRange,TimeRange,validateCustomDateRange } from '../../../../dateRange';
 import { formatLocalDateTime } from '../../../../dateTime';
 import { OrderStatus } from '../api';
 import { DashboardTrendChart } from '../DashboardTrendChart';
 import { useDashboard } from '../hooks';
+import { PageHeader } from '../../../../shared/ui/PageHeader';
 
 // cssColor 状态颜色样式。
 const cssColor = (token: string, alpha?: number) => (
@@ -66,20 +67,40 @@ const StatCard: React.FC<{ /** title 表示标题。 */ title: string; /** value
 
 // Dashboard 渲染仪表盘页面组件。
 const Dashboard: React.FC = () => {
-  // [timeRange, 解构得到当前 Hook 返回的状态和操作函数。
+  // [timeRange, setTimeRange] 保存用户当前选中的范围标签，自定义标签在点击“应用”前不改变已生效范围。
   const [timeRange, setTimeRange] = useState<TimeRange>('7days');
-  // [customStartDate, 解构得到当前 Hook 返回的状态和操作函数。
-  const [customStartDate, setCustomStartDate] = useState('');
-  // [customEndDate, 解构得到当前 Hook 返回的状态和操作函数。
-  const [customEndDate, setCustomEndDate] = useState('');
+  // [appliedRange, setAppliedRange] 保存真正用于请求的已生效范围，预设立即生效，自定义经校验后才生效。
+  const [appliedRange, setAppliedRange] = useState<{ /** range 是已生效的范围类型。 */ range: TimeRange; /** startDate 是已生效的自定义起始日期。 */ startDate: string; /** endDate 是已生效的自定义结束日期。 */ endDate: string }>({ range: '7days', startDate: '', endDate: '' });
+  // [draftStartDate, setDraftStartDate] 保存自定义起始日期草稿，编辑时不触发请求。
+  const [draftStartDate, setDraftStartDate] = useState('');
+  // [draftEndDate, setDraftEndDate] 保存自定义结束日期草稿，编辑时不触发请求。
+  const [draftEndDate, setDraftEndDate] = useState('');
+  // [draftError, setDraftError] 保存自定义日期草稿的行内校验错误，不影响已加载的数据。
+  const [draftError, setDraftError] = useState('');
   // [searchTerm, 解构得到当前 Hook 返回的状态和操作函数。
   const [searchTerm, setSearchTerm] = useState('');
-  // [customRangeVersion, 解构得到当前 Hook 返回的状态和操作函数。
-  const [customRangeVersion, setCustomRangeVersion] = useState(0);
   // dashboard 仪表盘数据。
-  const dashboard = useDashboard({ range: timeRange, customStartDate, customEndDate, customRangeVersion });
+  const dashboard = useDashboard({ range: appliedRange.range, customStartDate: appliedRange.startDate, customEndDate: appliedRange.endDate });
   // { 解构得到当前 Hook 返回的状态和操作函数。
-  const { data, status, chartData, productSalesData, sourceData: sourceDataData, categoryData: categoryDataData, maxProductSales, trendPercent, selectedRangeLabel, refresh } = dashboard;
+  const { data, status, chartData, productSalesData, sourceData: sourceDataData, categoryData: categoryDataData, maxProductSales, trendPercent, selectedRangeLabel, dataRangeLabel, rangeStale, refresh } = dashboard;
+  // selectRange 处理范围标签点击：预设范围立即生效，自定义标签只切换输入区。
+  const selectRange = (/* key 是被点击的范围标签。 */ key: TimeRange) => {
+    setTimeRange(key);
+    setDraftError('');
+    if (key !== 'custom') setAppliedRange({ range: key, startDate: '', endDate: '' });
+  };
+  // applyCustomRange 校验并应用自定义日期；校验失败只提示，不清空已加载数据；范围未变时重新加载。
+  const applyCustomRange = () => {
+    // message 是自定义日期校验结果，空字符串表示合法。
+    const message = validateCustomDateRange(draftStartDate, draftEndDate);
+    setDraftError(message);
+    if (message) return;
+    if (appliedRange.range === 'custom' && appliedRange.startDate === draftStartDate && appliedRange.endDate === draftEndDate) {
+      refresh();
+      return;
+    }
+    setAppliedRange({ range: 'custom', startDate: draftStartDate, endDate: draftEndDate });
+  };
   // stats 统计概览数据。
   const stats = data?.stats || null;
   // analytics 统计分析数据。
@@ -108,7 +129,7 @@ const Dashboard: React.FC = () => {
 
   if (loadError && (!stats || !analytics)) {
     return (
-      <div className="p-8 flex flex-col items-center gap-3 text-red-600">
+      <div className="min-w-0 space-y-8 animate-fade-in">
         <AlertCircle className="w-8 h-8" />
         <span>{loadError}</span>
         <button type="button" className="ios-btn-primary px-4 py-2 rounded-xl" onClick={refresh}>重新加载</button>
@@ -133,9 +154,9 @@ const Dashboard: React.FC = () => {
   // currentRangeDates 当前统计日期范围。
   let currentRangeDates;
   try {
-    currentRangeDates = getDateRange(timeRange, new Date(), customStartDate, customEndDate);
+    currentRangeDates = getDateRange(appliedRange.range, new Date(), appliedRange.startDate, appliedRange.endDate);
   } catch {
-    currentRangeDates = { startDate: customStartDate, endDate: customEndDate };
+    currentRangeDates = { startDate: appliedRange.startDate, endDate: appliedRange.endDate };
   }
   // normalizedSearchTerm 归一化当前数据（d搜索条件Term）。
   const normalizedSearchTerm = searchTerm.trim().toLowerCase();
@@ -149,35 +170,36 @@ const Dashboard: React.FC = () => {
 
   return (
     <div className="space-y-8 animate-fade-in">
+      {rangeStale && (
+        <div className="rounded-xl border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-700">
+          当前页面展示的是「{dataRangeLabel}」的数据，「{selectedRangeLabel}」{ordersLoading ? '正在加载' : '尚未加载成功'}。
+        </div>
+      )}
       {loadError && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-red-100 bg-red-50 px-4 py-3 text-sm text-red-700">
           <span>{loadError}</span>
           <button type="button" className="font-bold underline" onClick={refresh}>重试</button>
         </div>
       )}
-      <div className="flex flex-col md:flex-row justify-between md:items-end gap-4">
-        <div>
-          <h2 className="text-4xl font-extrabold text-gray-900 tracking-tight">运营概览</h2>
-          <p className="text-gray-500 mt-2 text-base">欢迎回来，以下是闲鱼店铺的实时经营数据。</p>
-        </div>
+      <PageHeader title="运营概览" description="欢迎回来，以下是闲鱼店铺的实时经营数据。">
         <div className="flex items-center gap-3">
           <div className="text-sm font-bold text-gray-700 bg-white px-5 py-2.5 rounded-full shadow-sm border border-gray-100 flex items-center gap-2">
             <span className="w-2.5 h-2.5 bg-green-500 rounded-full animate-pulse"></span>
             系统正常运行
           </div>
         </div>
-      </div>
+      </PageHeader>
 
       {/* Time Range Selector */}
       <div className="flex flex-wrap gap-2 p-2 bg-gray-100/50 rounded-2xl">
         {timeRangeOptions.map(/* 当前回调处理集合中的单个元素。 */ (option) => (
           <button
             key={option.key}
-            onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setTimeRange(option.key)}
+            onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => selectRange(option.key)}
             className={`px-5 py-2.5 rounded-xl text-sm font-bold transition-all ${
               timeRange === option.key
                 ? 'bg-brand text-white shadow-md'
-                : 'bg-white text-gray-600 hover:text-black hover:bg-gray-50'
+                : 'bg-white text-gray-600 hover:text-ink hover:bg-gray-50'
             }`}
           >
             {option.label}
@@ -187,23 +209,24 @@ const Dashboard: React.FC = () => {
           <>
             <input
               type="date"
-              value={customStartDate}
-              onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setCustomStartDate(e.target.value)}
+              value={draftStartDate}
+              onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setDraftStartDate(e.target.value)}
               className="px-3 py-2 rounded-xl text-sm border border-gray-200 focus:outline-none focus:ring-2 focus:ring-brand"
             />
             <span className="self-center text-gray-400">-</span>
             <input
               type="date"
-              value={customEndDate}
-              onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setCustomEndDate(e.target.value)}
+              value={draftEndDate}
+              onChange={/* 当前回调处理用户交互或异步状态变化。 */ (e) => setDraftEndDate(e.target.value)}
               className="px-3 py-2 rounded-xl text-sm border border-gray-200 focus:outline-none focus:ring-2 focus:ring-brand"
             />
             <button
-              onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setCustomRangeVersion(/* 当前回调处理用户交互或异步状态变化。 */ value => value + 1)}
-              className="px-4 py-2 rounded-xl text-sm font-bold bg-black text-white hover:bg-gray-800 transition-colors"
+              onClick={applyCustomRange}
+              className="px-4 py-2 rounded-xl text-sm font-bold bg-contrast text-on-contrast hover:bg-contrast/90 transition-colors"
             >
               应用
             </button>
+            {draftError && <span role="alert" className="self-center text-sm text-red-600">{draftError}</span>}
           </>
         )}
       </div>
@@ -237,7 +260,7 @@ const Dashboard: React.FC = () => {
         />
       </div>
 
-      <DashboardTrendChart chartData={chartData} selectedRangeLabel={selectedRangeLabel} totalAmount={totalAmount} />
+      <DashboardTrendChart chartData={chartData} selectedRangeLabel={dataRangeLabel} totalAmount={totalAmount} />
 
       {/* 商品销量排行和订单来源分布 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">

@@ -30,6 +30,18 @@ type Summary struct {
 	AutoConsign bool
 	// AutoBargain 表示砍价“待刀成”阶段是否自动调用免拼接口。
 	AutoBargain bool
+	// AutoRelist 表示商品售出后是否自动重新上架。
+	AutoRelist bool
+	// ConsignProofMode 是确认发货携带凭证的模式（delivery/fixed/none）。
+	ConsignProofMode string
+	// ConsignProofText 是固定文字模式下提交给平台的用户自填文字，不含卡密或平台凭证。
+	ConsignProofText string
+	// ManualTakeoverMinutes 是人工回复后会话暂停自动回复的分钟数；0 表示关闭。
+	ManualTakeoverMinutes int
+	// ManualTakeoverScope 是人工介入暂停范围（ai/all）。
+	ManualTakeoverScope string
+	// ReplyMergeSeconds 是买家分段消息的合并等待秒数（1–10）。
+	ReplyMergeSeconds int
 	// PauseDuration 是账号暂停时长，单位为分钟。
 	PauseDuration int
 	// PausedUntil 是暂停结束时间的 Unix 秒；零值表示当前未暂停。

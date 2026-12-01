@@ -1,5 +1,5 @@
 import { Loader2,QrCode,User } from 'lucide-react';
-import React,{ useState } from 'react';
+import React,{ Suspense,useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AccountDetail } from '../api';
 import {
@@ -11,15 +11,22 @@ import { AccountAISettingsModal } from '../components/AccountAISettingsModal';
 import AccountAutomationModal from '../components/AccountAutomationModal';
 import { AccountCard } from '../components/AccountCard';
 import { AccountDeleteDialog } from '../components/AccountDeleteDialog';
-import { AccountEditModal } from '../components/AccountEditModal';
 import { AccountQRCodeModal } from '../components/AccountQRCodeModal';
 import { useAccountsData } from '../hooks';
 import { useAccountQRCodeLogin } from '../qrLogin';
 import { useAccountSubmodules,type AccountModalType } from '../submoduleHooks';
-import type { AccountEditForm } from '../types';
+import type { AccountEditForm,AccountListProps } from '../types';
+import { PageHeader } from '../../../../shared/ui/PageHeader';
 
-// AccountList 渲染账号列表组件。
-const AccountList: React.FC = () => {
+// EditModalLoading 是编辑弹窗分片下载期间的遮罩占位，避免点击“编辑”后界面无反馈。
+const EditModalLoading: React.FC = () => (
+  <div className="modal-overlay-centered" role="status" aria-label="正在加载编辑弹窗">
+    <Loader2 className="w-8 h-8 animate-spin text-white" />
+  </div>
+);
+
+// AccountList 渲染账号列表组件，并把应用壳注入的编辑弹窗和账号→聊天跳转回调转交给账号卡片。
+const AccountList: React.FC<AccountListProps> = ({ accountEditModal: AccountEditModal, onOpenChat }) => {
   // accountData 保存账号列表及其加载控制器。
   const { accounts, setAccounts, loading, loadAccounts } = useAccountsData();
   // accountSearch 保存列表过滤关键词。
@@ -47,6 +54,12 @@ const AccountList: React.FC = () => {
     auto_confirm: false,
     auto_consign: false,
     auto_bargain: false,
+    auto_relist: false,
+    consign_proof_mode: 'delivery',
+    consign_proof_text: '',
+    manual_takeover_minutes: 0,
+    manual_takeover_scope: 'ai',
+    reply_merge_seconds: 3,
     pause_duration: 0,
     username: '',
     login_password: '',
@@ -102,7 +115,9 @@ const AccountList: React.FC = () => {
     verificationScreenshot,
     faceQrUrl,
     qrReauthTarget,
+    qrFlow,
     startQRLogin,
+    startCredentialVerification,
     closeQRModal,
   } = qrLogin;
 
@@ -179,12 +194,8 @@ const AccountList: React.FC = () => {
   });
 
   return (
-    <div className="space-y-8 animate-fade-in relative">
-      <div className="flex flex-col xl:flex-row xl:justify-between xl:items-end gap-4">
-        <div>
-          <h2 className="text-4xl font-extrabold text-gray-900 tracking-tight">账号管理</h2>
-          <p className="text-gray-500 mt-2 font-medium">管理您的闲鱼授权账号及设置。建议给账号填写备注，便于多账号区分。</p>
-        </div>
+    <div className="min-w-0 space-y-8 animate-fade-in">
+      <PageHeader title="账号管理" description="管理您的闲鱼授权账号及设置。建议给账号填写备注，便于多账号区分。">
         <div className="flex flex-col sm:flex-row gap-3">
           <input
             value={accountSearch}
@@ -194,13 +205,13 @@ const AccountList: React.FC = () => {
           />
           <button
             onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => startQRLogin()}
-            className="ios-btn-primary flex items-center gap-2 px-6 py-3 rounded-2xl font-bold shadow-lg shadow-blue-200 transition-transform hover:scale-105 active:scale-95"
+            className="ios-btn-primary flex w-full items-center justify-center gap-2 px-6 py-3 rounded-2xl font-bold shadow-lg shadow-blue-200 transition-transform hover:scale-105 active:scale-95 sm:w-auto"
           >
             <QrCode className="w-5 h-5" />
             扫码添加新账号
           </button>
         </div>
-      </div>
+      </PageHeader>
 
       <div className="rounded-2xl border border-blue-100 bg-blue-50 px-5 py-4 text-sm text-blue-900 flex flex-col md:flex-row md:items-center md:justify-between gap-2">
         <div className="font-bold">当前显示 {filteredAccounts.length} / {accounts.length} 个账号</div>
@@ -217,11 +228,13 @@ const AccountList: React.FC = () => {
             deleting={deletingAccountId === account.id}
             onRefreshProfile={handleRefreshProfile}
             onReauthorize={startQRLogin}
+            onVerify={startCredentialVerification}
             onEdit={openEditModal}
             onAI={openAIModal}
             onTasks={setTaskAccount}
             onToggle={handleToggle}
             onDelete={openDeleteDialog}
+            onOpenChat={onOpenChat}
           />
         ))}
 
@@ -275,6 +288,7 @@ const AccountList: React.FC = () => {
       {showQRModal && (
         <AccountQRCodeModal
           target={qrReauthTarget}
+          flow={qrFlow}
           status={qrStatus}
           codeUrl={qrCodeUrl}
           errorMessage={qrErrorMessage}
@@ -286,6 +300,7 @@ const AccountList: React.FC = () => {
 
       {/* 编辑账号弹窗由 accounts feature 组件负责渲染和表单交互。 */}
       {activeModal === 'edit' && editingAccount && (
+        <Suspense fallback={<EditModalLoading />}>
         <AccountEditModal
           account={editingAccount}
           editForm={editForm}
@@ -308,6 +323,7 @@ const AccountList: React.FC = () => {
           onToggleChannel={toggleNotificationChannel}
           onSettingsDirty={/* 当前回调处理用户交互或异步状态变化。 */ () => setBindingsDirty(true)}
         />
+        </Suspense>
       )}
 
 

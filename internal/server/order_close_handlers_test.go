@@ -14,11 +14,11 @@ import (
 type orderClosePortFake struct {
 	orderAdapterPortFake
 	// result 是关闭订单用例结果。
-	result orderapp.AdjustPriceResult
+	result orderapp.CloseOrderResult
 }
 
 // CloseOrder 返回测试配置的关闭结果。
-func (f orderClosePortFake) CloseOrder(context.Context, orderapp.CloseOrderRequest) (orderapp.AdjustPriceResult, error) {
+func (f orderClosePortFake) CloseOrder(context.Context, orderapp.CloseOrderRequest) (orderapp.CloseOrderResult, error) {
 	return f.result, nil
 }
 
@@ -28,7 +28,7 @@ func TestCloseOrderRoute(t *testing.T) {
 	defer cleanup()
 	handler := server.Router()
 	session := loginHelper(t, handler)
-	server.applications.orders = orderClosePortFake{result: orderapp.AdjustPriceResult{OrderID: "o1", Status: "succeeded", Message: "闲鱼已关闭订单"}}
+	server.applications.orders = orderClosePortFake{result: orderapp.CloseOrderResult{OrderID: "o1", Status: "succeeded", Message: "闲鱼已关闭订单"}}
 	serveOpenAPISuccess(t, handler, session, http.MethodPost, "/api/v1/orders/o1/close", "")
 
 	cases := []struct {
@@ -42,7 +42,7 @@ func TestCloseOrderRoute(t *testing.T) {
 		{"not_found", 404, ""},
 	}
 	for _, tc := range cases {
-		server.applications.orders = orderClosePortFake{result: orderapp.AdjustPriceResult{OrderID: "o1", Status: tc.status, Message: "原因"}}
+		server.applications.orders = orderClosePortFake{result: orderapp.CloseOrderResult{OrderID: "o1", Status: tc.status, Message: "原因"}}
 		request := httptest.NewRequest(http.MethodPost, "/api/v1/orders/o1/close", nil)
 		request.AddCookie(session)
 		recorder := httptest.NewRecorder()

@@ -3,11 +3,15 @@
 GO ?= go
 GOLANGCI_LINT ?= golangci-lint
 
-.PHONY: smoke build build-int build-browser-install build-tray test test-server test-server-race test-multidb test-int vet lint architecture api-generate api-check cover cover-browser cover-frontend tidy frontend fmt comments check
+.PHONY: smoke build build-cli build-int build-browser-install build-tray test test-server test-server-race test-multidb test-mysql-cascade test-int vet lint architecture api-generate api-check docs-check cover cover-browser cover-frontend tidy frontend fmt comments check
 
 ## build: 编译 server（默认，跳过 integration build tag）
 build:
 	$(GO) build ./cmd/server
+
+## build-cli: 编译面向 AI Agent 与运维脚本的命令行客户端
+build-cli:
+	$(GO) build ./cmd/ydxianyu-cli
 
 ## build-browser-install: 编译独立的 Chromium 安装辅助程序
 build-browser-install:
@@ -38,6 +42,15 @@ test-multidb:
 	@test -n "$${TEST_MYSQL_URL:-}" || (echo '缺少 TEST_MYSQL_URL，无法执行 MySQL 实测' >&2; exit 2)
 	@test -n "$${TEST_POSTGRES_URL:-}" || (echo '缺少 TEST_POSTGRES_URL，无法执行 PostgreSQL 实测' >&2; exit 2)
 	REQUIRE_MULTIDB=1 $(GO) test ./internal/db -run '^TestMultiDB_' -v -count=1
+	REQUIRE_MULTIDB=1 $(GO) test ./internal/adapter -run '^TestAnalyticsRepositoryExternalDialects$$' -v -count=1
+	REQUIRE_MULTIDB=1 $(GO) test ./internal/server -run '^TestMultiDB_' -count=1
+
+## test-mysql-cascade: 只跑外键级联相关用例，用于在另一个 MySQL 版本上复核
+test-mysql-cascade:
+	@test -n "$${TEST_MYSQL_URL:-}" || (echo '缺少 TEST_MYSQL_URL，无法执行 MySQL 实测' >&2; exit 2)
+	@test -n "$${TEST_POSTGRES_URL:-}" || (echo '缺少 TEST_POSTGRES_URL，无法执行 PostgreSQL 实测' >&2; exit 2)
+	REQUIRE_MULTIDB=1 $(GO) test ./internal/db -run '^TestMultiDB_(ForeignKey|SessionForeignKey)' -count=1 -v
+	REQUIRE_MULTIDB=1 $(GO) test ./internal/server -run '^TestMultiDB_ForeignKeyLifecycle' -count=1
 
 ## test-int: 带 integration tag 跑测试（含 browser，需 Chromium）
 test-int:
@@ -64,6 +77,10 @@ architecture:
 ## api-generate: 从 OpenAPI 唯一契约源生成只读 TypeScript transport 类型
 api-generate:
 	npm run api:generate --prefix frontend
+
+## docs-check: 校验 docs/wiki 与代码事实（参数、环境变量、数值上限、中英文对齐）一致
+docs-check:
+	$(GO) run ./tools/docscheck
 
 ## api-check: 校验 OpenAPI 规范、版本化路由登记和生成 TypeScript 产物漂移
 api-check:
@@ -104,4 +121,4 @@ comments:
 	node frontend/scripts/check-comments.mjs --mode check --root frontend
 
 ## check: 本地提交前全套检查（fmt + vet + lint + test）
-check: fmt architecture api-check vet lint test comments
+check: fmt architecture api-check docs-check vet lint test comments

@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	accountapp "xianyu-go/internal/application/account"
 	"xianyu-go/internal/db"
@@ -49,7 +50,9 @@ func (r *AccountSettingsRepository) UpdateSettings(ctx context.Context, input ac
 	// databaseInput 只在适配器边界携带数据库模型，避免上层依赖 internal/db。
 	databaseInput := db.AccountSettingsUpdate{
 		UserID: input.UserID, Value: input.Cookie, Remark: input.Remark,
-		AutoConfirm: input.AutoConfirm, AutoConsign: input.AutoConsign, AutoBargain: input.AutoBargain, PauseDuration: input.PauseDuration,
+		AutoConfirm: input.AutoConfirm, AutoConsign: input.AutoConsign, AutoBargain: input.AutoBargain, AutoRelist: input.AutoRelist, PauseDuration: input.PauseDuration,
+		ConsignProofMode: input.ConsignProofMode, ConsignProofText: input.ConsignProofText,
+		ManualTakeoverMinutes: input.ManualTakeoverMinutes, ManualTakeoverScope: input.ManualTakeoverScope, ReplyMergeSeconds: input.ReplyMergeSeconds,
 		Username: input.Username, Password: input.Password,
 		ShowBrowser: input.ShowBrowser, ChannelIDs: input.ChannelIDs,
 	}
@@ -172,6 +175,9 @@ func normalizeAccountSettingsError(err error) error {
 	}
 	if errors.Is(err, db.ErrForbidden) {
 		return accountapp.ErrForbidden
+	}
+	if errors.Is(err, db.ErrConsignProofTextRequired) {
+		return fmt.Errorf("%w: %s", accountapp.ErrInvalidConsignProof, db.ErrConsignProofTextRequired.Error())
 	}
 	return err
 }

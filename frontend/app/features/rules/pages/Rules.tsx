@@ -7,32 +7,43 @@ ChevronRight,
 CircleDollarSign,
 Clock3,
 Edit,
+Gift,
 Layers3,
 MessageCircle,
+Network,
 Plus,
 RefreshCw,
 Save,
+ScrollText,
 Search,
 SlidersHorizontal,
 Trash2,
 X,
 Zap,
 } from 'lucide-react';
-import React,{ useEffect,useMemo,useState } from 'react';
+import React,{ Suspense,useEffect,useMemo,useState } from 'react';
 import { createPortal } from 'react-dom';
 import Toast from '../components/Toast';
 import AllItemsConfirmation from '../components/AllItemsConfirmation';
 import { AutomationIssuePanel } from '../components/AutomationIssuePanel';
 import TemplateVariantEditor from '../components/TemplateVariantEditor';
 import ReplyRuleEditor from '../components/ReplyRuleEditor';
+import AgentReplyPanel from '../components/AgentReplyPanel';
+import ItemGreetingPanel from '../components/ItemGreetingPanel';
+import ReviewPlanEditor from '../components/ReviewPlanEditor';
+import { buildReviewActions,parseReviewPlan } from '../reviewPlan';
+import SearchableSelect from '../../../../shared/ui/SearchableSelect';
 import { useRulesData } from '../hooks';
 import { filterAutomationIssues } from '../issueState';
 import { useRuleActions } from '../ruleActions';
 import type { AutomationTriggerType,ReplyRule,RulesProps,RulesTab } from '../types';
-import { accentClasses,accountLabel,actionSummary,adjustPriceTarget,buildReviewConfig,cardActionsForTrigger,isDeliveryCardReady,needsAllItemsConfirmation,statusPill,triggerMeta,triggerOrder,withAllItemsConfirmation } from '../utils';
+import type { CreatedCard } from '../../../../shared/ui/cardCreate';
+import { accentClasses,accountLabel,actionSummary,adjustPriceTarget,buildReviewConfig,canUseCreatedCard,reviewLookbackHours,cardActionsForTrigger,isDeliveryCardReady,needsAllItemsConfirmation,statusPill,triggerMeta,triggerOrder,variantPatchForCreatedCard,withAllItemsConfirmation } from '../utils';
+import { ImageSourceField } from '../../../../shared/ui/ImageSourceField';
+import { PageHeader } from '../../../../shared/ui/PageHeader';
 
 // Rules 是规则 feature 在旧页面目录下保留的兼容入口组件。
-const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHandled }) => {
+const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHandled, auditPanel: AuditPanel, libraryImageChooser, cardCreateDialog: CardCreateDialog }) => {
   // [activeTab, 解构得到当前 Hook 返回的状态和操作函数。
   const [activeTab, setActiveTab] = useState<RulesTab>('automation');
   // [selectedAccountId, 解构得到当前 Hook 返回的状态和操作函数。
@@ -79,6 +90,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
     automationTriggerCounts,
     setAutomationRules,
     setCards,
+    reloadCards,
     setItems,
     loadReferenceData,
     loadAutomationRules,
@@ -113,7 +125,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
     currentMeta, reviewConfig, displayVariants, openAutomationRule, openNewAutomationRule, handleTriggerChange,
     handleAutomationItemChange, updateVariant, updateAdjustPriceTarget, updateAdjustPriceNotifyText, appendDeliveryContent, handleSaveAutomationRule, handleDeleteAutomation,
     handleToggleAutomation, handleResolveRunIssue, handleResolveDeferredIssue, handleAddReplyRule, handleSaveReplyRule,
-    handleDeleteReply, toast, openDefaultReplyModal, handleSaveDefaultReply, handleDeleteDefaultReply,
+    handleDeleteReply, toast, showReplyToast, openDefaultReplyModal, handleSaveDefaultReply, handleDeleteDefaultReply,
     handleClearDefaultReplyRecords,
   } = ruleActions;
 
@@ -205,6 +217,13 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
     return itemIDs.map(/* 当前回调把商品标识还原为可读标题。 */ (itemID: string) => itemTitleIndex.get(itemID) || itemID);
   };
 
+  // auditAccountLabel 把规则日志中的账号标识转换为账号展示名，未知账号回退为原标识。
+  const auditAccountLabel = (cookieId: string): string => {
+    // account 是与日志账号标识匹配的账号摘要。
+    const account = accounts.find(/* candidate 是当前比较的账号摘要。 */ candidate => candidate.id === cookieId);
+    return account ? accountLabel(account) : cookieId;
+  };
+
   // primaryActionLabel 主操作按钮文案。
   const primaryActionLabel = activeTab === 'automation'
     ? '新建自动化'
@@ -213,13 +232,39 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
       : '编辑默认回复';
 
 
+  // cardTarget 是正在新建卡密的发货规格位置；variableKey 非空表示回填模板变量绑定。为空表示新建弹窗关闭。
+  const [cardTarget, setCardTarget] = useState<{ /** index 是发货规格行号。 */ index: number; /** variableKey 是要回填的模板变量键。 */ variableKey?: string } | null>(null);
+
+  // handleCardCreated 在卡密创建成功后刷新卡密列表，并仅在新卡密可用于自动发货时回填到发起位置。
+  const handleCardCreated = async (card: CreatedCard): Promise<void> => {
+    // target 是触发新建时记录的回填位置。
+    const target = cardTarget;
+    setCardTarget(null);
+    if (!target) return;
+    try {
+      // cardList 是刷新后的卡密列表；被更新的刷新取代时为空。
+      const cardList = await reloadCards();
+      if (!cardList) return;
+      // created 是刷新后列表中的新卡密。
+      const created = cardList.find(/* candidate 是待匹配的卡密。 */ candidate => candidate.id === card.id);
+      // variant 是发起新建的发货规格行。
+      const variant = displayVariants[target.index];
+      // usable 表示发起行仍存在且新卡密能被该位置使用。
+      const usable = !!variant && canUseCreatedCard(created, target.variableKey);
+      if (usable) {
+        updateVariant(target.index, variantPatchForCreatedCard(variant, card.id, target.variableKey));
+        showReplyToast('success', `已创建并选中「${card.name}」`);
+      } else {
+        showReplyToast('success', `已创建「${card.name}」，但暂不能用于自动发货（API 配置未就绪、已停用或类型不支持），请在下拉中确认`);
+      }
+    } catch {
+      showReplyToast('error', '卡密已创建，但刷新卡密列表失败，请稍后重试');
+    }
+  };
+
   return (
     <div className="min-w-0 space-y-8 animate-fade-in">
-      <div className="flex flex-col xl:flex-row justify-between xl:items-end gap-4">
-        <div>
-          <h2 className="text-4xl font-extrabold text-gray-900 tracking-tight">自动化规则</h2>
-          <p className="text-gray-500 mt-2 font-medium">系统通知卡片只进入自动化判断；买家消息进入关键词、默认或 AI 回复。</p>
-        </div>
+      <PageHeader title="自动化规则" description="系统通知卡片只进入自动化判断；买家消息进入关键词、默认或 AI 回复。">
         <div className="flex flex-col sm:flex-row sm:flex-wrap gap-3">
           <select
             value={selectedAccountId}
@@ -241,6 +286,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </button>
+          {activeTab !== 'greeting' && activeTab !== 'agent' && activeTab !== 'logs' && (
           <button
             onClick={activeTab === 'automation' ? /* 当前回调处理用户交互或异步状态变化。 */ () => openNewAutomationRule('order_paid') : activeTab === 'reply' ? handleAddReplyRule : /* 当前回调处理用户交互或异步状态变化。 */ () => void openDefaultReplyModal()}
             disabled={!selectedAccountId}
@@ -249,14 +295,18 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
             <Plus className="w-4 h-4" />
             {primaryActionLabel}
           </button>
+          )}
         </div>
-      </div>
+      </PageHeader>
 
       <div className="flex flex-wrap gap-2 p-2 bg-gray-100/50 rounded-2xl">
         {[
           { id: 'automation' as const, label: '交易自动化', icon: Zap },
           { id: 'reply' as const, label: '关键词回复', icon: MessageCircle },
           { id: 'default' as const, label: '账号默认回复', icon: Bot },
+          { id: 'greeting' as const, label: '商品首次回复', icon: Gift },
+          { id: 'agent' as const, label: 'Agent 回复', icon: Network },
+          { id: 'logs' as const, label: '规则日志', icon: ScrollText },
         ].map(/* 当前回调处理用户交互或异步状态变化。 */ tab => {
           // Icon 渲染Icon React 组件。
           const Icon = tab.icon;
@@ -267,7 +317,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
               className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold transition-all ${
                 activeTab === tab.id
                   ? 'bg-brand text-white shadow-md'
-                  : 'bg-white text-gray-600 hover:text-black hover:bg-gray-50'
+                  : 'bg-white text-gray-600 hover:text-ink hover:bg-gray-50'
               }`}
             >
               <Icon className="w-4 h-4" />
@@ -558,10 +608,13 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
               <div key={rule.id} className="flex flex-col md:flex-row md:items-center justify-between p-5 rounded-2xl border border-gray-100 bg-surface-subtle hover:bg-white hover:shadow-lg transition-all gap-4">
                 <div className="flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-3 mb-2">
-                    <span className={`px-3 py-1 rounded-lg text-xs font-bold ${rule.match_type === 'regexp' ? 'bg-purple-100 text-purple-700' : 'bg-black text-white'}`}>{matchLabel}</span>
+                    <span className={`px-3 py-1 rounded-lg text-xs font-bold ${rule.match_type === 'regexp' ? 'bg-purple-100 text-purple-700' : 'bg-contrast text-on-contrast'}`}>{matchLabel}</span>
                     <h3 className="font-bold text-gray-900">“{firstExpression}”</h3>
                     {additionalExpressionCount > 0 && (
                       <span className="px-3 py-1 bg-amber-50 text-amber-700 rounded-lg text-xs font-bold">+{additionalExpressionCount} 个表达式</span>
+                    )}
+                    {rule.notify_manual && (
+                      <span className="px-3 py-1 bg-orange-50 text-orange-700 rounded-lg text-xs font-bold">通知人工</span>
                     )}
                     {itemLabels.length === 0 ? (
                       <span className="px-3 py-1 bg-gray-100 text-gray-600 rounded-lg text-xs font-bold">账号级</span>
@@ -572,7 +625,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                     )}
                   </div>
                   <div className="bg-white p-3 rounded-xl border border-gray-100 text-sm text-gray-600 leading-relaxed">
-                    {rule.type === 'image' && rule.image_url ? rule.image_url : rule.reply_content}
+                    {rule.type === 'image' ? (rule.image_url || (rule.library_image_id ? `图片库图片 #${rule.library_image_id}` : '')) : rule.reply_content}
                   </div>
                 </div>
                 <div className="flex items-center gap-3 border-t md:border-t-0 md:border-l border-gray-200 pt-4 md:pt-0 md:pl-6">
@@ -585,7 +638,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                       setEditingReplyRule({ ...rule, expressions: editExpressions, keyword: editExpressions[0] || '', match_type: editMatchType });
                       setShowReplyModal(true);
                     }}
-                    className="p-2 text-gray-400 hover:text-black hover:bg-gray-100 rounded-xl transition-colors"
+                    className="p-2 text-gray-400 hover:text-ink hover:bg-gray-100 rounded-xl transition-colors"
                     title="编辑"
                   >
                     <Edit className="w-4 h-4" />
@@ -631,14 +684,14 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                         )}
                       </div>
                       <div className="text-sm text-gray-600 line-clamp-2">
-                        {enabled ? (defaultReply.reply_content || defaultReply.reply_image_url || '已配置默认回复') : '未配置默认回复'}
+                        {enabled ? (defaultReply.reply_content || defaultReply.reply_image_url || (defaultReply.reply_library_image_id ? `图片库图片 #${defaultReply.reply_library_image_id}` : '已配置默认回复')) : '未配置默认回复'}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-3 border-t md:border-t-0 md:border-l border-gray-200 pt-4 md:pt-0 md:pl-6">
                     <button
                       onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => void openDefaultReplyModal(account.id)}
-                      className="p-2 text-gray-400 hover:text-black hover:bg-gray-100 rounded-xl transition-colors"
+                      className="p-2 text-gray-400 hover:text-ink hover:bg-gray-100 rounded-xl transition-colors"
                       title="编辑"
                     >
                       <Edit className="w-4 h-4" />
@@ -665,6 +718,20 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
         </section>
       )}
 
+      {activeTab === 'greeting' && <ItemGreetingPanel accountID={selectedAccountId} libraryImageChooser={libraryImageChooser} />}
+
+      {activeTab === 'agent' && <AgentReplyPanel accountID={selectedAccountId} />}
+
+      {activeTab === 'logs' && (
+        AuditPanel ? (
+          <Suspense fallback={<div className="text-center py-20 text-gray-400">加载中…</div>}>
+            <AuditPanel key={selectedAccountId} accountId={selectedAccountId} accountLabel={auditAccountLabel} />
+          </Suspense>
+        ) : (
+          <div className="text-center py-20 text-gray-400">规则日志暂不可用</div>
+        )
+      )}
+
       {showAutomationModal && editingAutomationRule && createPortal(
         <div className="modal-overlay">
           <div className="modal-container" style={{ maxWidth: '72rem', maxHeight: '92vh' }}>
@@ -683,7 +750,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
             </div>
 
             <div className="grid min-w-0 grid-cols-1 lg:grid-cols-[minmax(0,320px)_minmax(0,1fr)] min-h-0">
-              <aside className="bg-slate-900 text-white p-5 overflow-y-auto">
+              <aside className="bg-dark-panel text-white p-5 overflow-y-auto">
                 <div className="text-xs font-bold text-slate-400 mb-3">选择自动化类型</div>
                 <div className="space-y-3">
                   {triggerOrder.map(/* 当前回调处理集合中的单个元素。 */ trigger => {
@@ -699,7 +766,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                         type="button"
                         onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => handleTriggerChange(trigger)}
                         className={`w-full rounded-2xl p-4 text-left border transition-all ${
-                          selected ? 'bg-white text-slate-950 border-white' : 'bg-white/5 text-white border-white/10 hover:bg-white/10'
+                          selected ? 'bg-on-accent text-dark-panel border-on-accent' : 'bg-on-accent/5 text-white border-on-accent/10 hover:bg-on-accent/10'
                         }`}
                       >
                         <div className="flex items-start gap-3">
@@ -714,7 +781,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                   })}
                 </div>
 
-                <div className="mt-6 rounded-2xl bg-white/5 border border-white/10 p-4">
+                <div className="mt-6 rounded-2xl bg-on-accent/5 border border-on-accent/10 p-4">
                   <div className="text-xs font-bold text-slate-400 mb-3">执行流程</div>
                   <div className="space-y-3">
                     {currentMeta.flow.map(/* 当前回调处理集合中的单个元素。 */ (step, index) => (
@@ -859,7 +926,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                         <button
                           type="button"
                           onClick={appendDeliveryContent}
-                          className="px-3 py-2 rounded-xl bg-gray-900 text-white text-xs font-bold hover:bg-black flex items-center gap-1.5"
+                          className="px-3 py-2 rounded-xl bg-contrast text-on-contrast text-xs font-bold hover:bg-contrast/90 flex items-center gap-1.5"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           添加发货内容
@@ -906,20 +973,20 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                               </select>
                             </div>
                             {variant.delivery_mode === 'template' ? (
-                              <TemplateVariantEditor index={index} variant={variant} cards={cards} deliveryTemplates={deliveryTemplates} updateVariant={updateVariant} />
+                              <TemplateVariantEditor index={index} variant={variant} cards={cards} deliveryTemplates={deliveryTemplates} updateVariant={updateVariant}
+                                onCreateCard={CardCreateDialog ? (/* variableKey 是要回填的模板变量键。 */ variableKey => setCardTarget({ index, variableKey })) : undefined} />
                             ) : (
                               <div>
                                 <label className="block text-xs font-bold text-gray-600 mb-2">卡密库存</label>
-                                <select
-                                  value={variant.card_id || ''}
-                                  onChange={/* 当前回调选择卡密库存。 */ event => updateVariant(index, { card_id: Number(event.target.value) })}
-                                  className="w-full ios-input px-3 py-2.5 rounded-lg"
-                                >
-                                  <option value="">请选择卡密库存</option>
-                                  {cards.filter(isDeliveryCardReady).map(/* 当前回调处理集合中的单个元素。 */ card => (
-                                    <option key={card.id} value={card.id}>{card.name}</option>
-                                  ))}
-                                </select>
+                                <SearchableSelect
+                                  options={cards.filter(isDeliveryCardReady).map(/* card 转换为可搜索选项，仅保留主键与名称。 */ card => ({ value: card.id, label: card.name }))}
+                                  value={variant.card_id}
+                                  onChange={/* cardID 是用户选中的卡密库存主键，0 表示清空。 */ cardID => updateVariant(index, { card_id: cardID })}
+                                  placeholder="请选择卡密库存"
+                                  ariaLabel="卡密库存"
+                                />
+                                {CardCreateDialog && <button type="button" aria-label="新建卡密库存" className="mt-2 text-xs font-bold text-brand hover:underline" onClick={/* 新建并回填到本行卡密库存。 */ () => setCardTarget({ index })}>+ 新建卡密</button>}
+
                               </div>
                             )}
                             <div>
@@ -979,8 +1046,23 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                         <h4 className="font-black text-gray-900">求评价计划</h4>
                       </div>
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div className="md:col-span-3">
+                          <label className="block text-sm font-bold text-gray-700 mb-2">计时起点</label>
+                          <select
+                            aria-label="计时起点"
+                            value={reviewConfig.basis === 'completed' ? 'completed' : 'shipped'}
+                            onChange={/* 当前回调切换求评价计时起点。 */ event => setEditingAutomationRule({
+                              ...editingAutomationRule,
+                              config_json: buildReviewConfig(editingAutomationRule.config_json, { basis: event.target.value === 'completed' ? 'completed' : 'shipped' }),
+                            })}
+                            className="w-full ios-input px-4 py-3 rounded-xl"
+                          >
+                            <option value="shipped">发货后开始计时</option>
+                            <option value="completed">买家确认收货后开始计时</option>
+                          </select>
+                        </div>
                         <div>
-                          <label className="block text-sm font-bold text-gray-700 mb-2">发货后等待小时</label>
+                          <label className="block text-sm font-bold text-gray-700 mb-2">{reviewConfig.basis === 'completed' ? '确认收货后等待小时' : '发货后等待小时'}</label>
                           <input
                             type="number"
                             min="1"
@@ -1025,18 +1107,28 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                           />
                         </div>
                         <div className="md:col-span-3">
-                          <label className="block text-sm font-bold text-gray-700 mb-2">求评价文案</label>
-                          <textarea
-                            value={editingAutomationRule.actions?.find(/* 当前回调处理集合中的单个元素。 */ action => action.action_type === 'send_text')?.message_template || ''}
+                          <label className="block text-sm font-bold text-gray-700 mb-2">仅处理最近 N 小时内{reviewConfig.basis === 'completed' ? '确认收货' : '发货'}的订单</label>
+                          <input
+                            type="number"
+                            min="1"
+                            value={reviewLookbackHours(editingAutomationRule.config_json)}
                             onChange={/* 当前回调处理用户交互或异步状态变化。 */ event => setEditingAutomationRule({
                               ...editingAutomationRule,
-                              actions: (editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger('review_missing_timeout')).map(/* 当前回调处理用户交互或异步状态变化。 */ action =>
-                                action.action_type === 'send_text' ? { ...action, message_template: event.target.value } : action
-                              ),
+                              config_json: buildReviewConfig(editingAutomationRule.config_json, {
+                                max_lookback_hours: Math.max(1, Number(event.target.value) || 1),
+                              }),
                             })}
-                            className="w-full ios-input px-4 py-3 rounded-xl h-28 resize-none"
+                            className="w-full ios-input px-4 py-3 rounded-xl"
                           />
+                          <p className="text-xs text-gray-500 mt-2">计时起点早于该窗口的订单不会求评价，避免规则停用后重新启用时给历史订单补发消息。默认值为走完全部求评流程所需时长再加 24 小时；填写值不会小于「发货后等待小时」。</p>
                         </div>
+                        <ReviewPlanEditor
+                          plan={parseReviewPlan(editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger('review_missing_timeout'))}
+                          onChange={/* 当前回调把三段消息编辑结果写回规则动作。 */ plan => setEditingAutomationRule({
+                            ...editingAutomationRule,
+                            actions: buildReviewActions(plan, editingAutomationRule.actions),
+                          })}
+                        />
                       </div>
                     </section>
                   )}
@@ -1091,6 +1183,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
           items={replyModalItems}
           onClose={/* 当前回调关闭关键词回复编辑器。 */ () => setShowReplyModal(false)}
           onSave={/* 当前回调提交关键词回复规则。 */ handleSaveReplyRule}
+          libraryImageChooser={libraryImageChooser}
         />
       )}
 
@@ -1138,7 +1231,7 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                   onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => setDefaultForm({ ...defaultForm, enabled: !defaultForm.enabled })}
                   className={`w-14 h-8 rounded-full transition-colors duration-300 relative ${defaultForm.enabled ? 'bg-brand' : 'bg-gray-300'}`}
                 >
-                  <span className={`absolute top-1 w-6 h-6 bg-white rounded-full shadow-md transition-transform duration-300 block ${defaultForm.enabled ? 'translate-x-7' : 'translate-x-1'}`} />
+                  <span className={`absolute top-1 w-6 h-6 bg-on-accent rounded-full shadow-md transition-transform duration-300 block ${defaultForm.enabled ? 'translate-x-7' : 'translate-x-1'}`} />
                 </button>
               </div>
 
@@ -1153,13 +1246,11 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
               </div>
 
               <div>
-                <label className="block text-sm font-bold text-gray-700 mb-2">回复图片 URL（可选）</label>
-                <input
-                  type="text"
-                  value={defaultForm.reply_image_url}
-                  onChange={/* 当前回调处理用户交互或异步状态变化。 */ event => setDefaultForm({ ...defaultForm, reply_image_url: event.target.value })}
-                  placeholder="https://example.com/image.jpg"
-                  className="w-full ios-input px-4 py-3 rounded-xl"
+                <label className="block text-sm font-bold text-gray-700 mb-2">回复图片（可选）</label>
+                <ImageSourceField
+                  value={{ url: defaultForm.reply_image_url, libraryImageId: defaultForm.reply_library_image_id }}
+                  onChange={/* source 是用户选择的新图片来源；外链与图片库图片互斥。 */ source => setDefaultForm({ ...defaultForm, reply_image_url: source.url, reply_library_image_id: source.libraryImageId })}
+                  chooser={libraryImageChooser}
                 />
               </div>
 
@@ -1195,6 +1286,12 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
           </div>
         </div>,
         document.body
+      )}
+
+      {CardCreateDialog && cardTarget && (
+        <Suspense fallback={null}>
+          <CardCreateDialog libraryImageChooser={libraryImageChooser} onClose={/* 放弃新建，规则草稿保持不变。 */ () => setCardTarget(null)} onCreated={/* 创建成功后刷新并回填。 */ card => void handleCardCreated(card)} />
+        </Suspense>
       )}
 
       <Toast toast={toast} />

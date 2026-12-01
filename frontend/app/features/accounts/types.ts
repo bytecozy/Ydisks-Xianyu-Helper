@@ -1,5 +1,13 @@
-import type { Dispatch,SetStateAction } from 'react';
-import type { AccountDetail,AIReplySettings,NotificationChannel } from './api';
+import type { ComponentType,Dispatch,SetStateAction } from 'react';
+import type { AccountDetail,AIReplySettings,ConsignProofMode,ManualTakeoverScope,NotificationChannel } from './api';
+
+// AccountListProps 描述账号页面从应用壳接收的按需加载组件和账号→聊天跳转回调。
+export interface AccountListProps {
+  // accountEditModal 是应用壳按需注入的账号编辑弹窗；只在首次打开编辑时下载，保持账号页分片在预算内。
+  accountEditModal: ComponentType<AccountEditModalProps>;
+  // onOpenChat 请求应用壳切换到在线聊天并优先选中指定账号；未注入时聊天入口仍展示但不会产生跳转。
+  onOpenChat?: (accountID: string) => void;
+}
 
 // AccountEditForm 描述账号编辑弹窗中的可编辑字段。
 export interface AccountEditForm {
@@ -13,6 +21,18 @@ export interface AccountEditForm {
   auto_consign: boolean;
   // auto_bargain 表示砍价“待刀成”阶段是否自动免拼。
   auto_bargain: boolean;
+  // auto_relist 表示商品售出后是否自动重新上架，独立于自动发货与自动免拼。
+  auto_relist: boolean;
+  // consign_proof_mode 是确认发货携带凭证的模式草稿。
+  consign_proof_mode: ConsignProofMode;
+  // consign_proof_text 是固定文字模式的凭证文本草稿；切换到其他模式时保留，便于切回。
+  consign_proof_text: string;
+  // manual_takeover_minutes 是人工介入暂停分钟数草稿，0 表示关闭。
+  manual_takeover_minutes: number;
+  // manual_takeover_scope 是人工介入暂停范围草稿。
+  manual_takeover_scope: ManualTakeoverScope;
+  // reply_merge_seconds 是买家分段消息合并等待秒数草稿（1–10）。
+  reply_merge_seconds: number;
   // pause_duration 是账号订单处理暂停时长，单位为分钟。
   pause_duration: number;
   // username 是用于密码登录的闲鱼账号。

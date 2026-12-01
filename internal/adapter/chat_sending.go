@@ -45,6 +45,10 @@ func NewChatSendingApplication(domainService *domainchat.Service, store *db.Stor
 		downloadAutomationImage,
 		NewChatIdentityResolver(store, clientProvider, manager),
 	)
+	// libraryImages 是图片库读取来源；构造失败（上传根目录为空）时保持图片库回复不可用，不影响其他发送能力。
+	if libraryImages, libraryErr := NewLibraryImageSource(store); libraryErr == nil {
+		service = chatapp.WithLibraryImages(service, libraryImages.ReadLibraryImage)
+	}
 	return chatapp.WithPlatformReadReporter(chatapp.WithChatItemCatalog(service, NewChatItemCatalog(store, clientProvider, manager)), readReporter)
 }
 
@@ -215,9 +219,10 @@ func (d chatReplyDelivery) SendReply(ctx context.Context, message engine.ReplyMe
 		return engine.ReplySendResult{}, chatapp.ErrUnavailable
 	}
 	// sent、sendErr 保存聊天应用统一发送结果及错误。
-	sent, sendErr := d.service.SendReply(ctx, chatapp.ReplyInput{
+	// 自动回复链发出的消息带自动标记，账号运行时据此区分网页聊天的人工发送，避免自动回复把自己判为人工介入。
+	sent, sendErr := d.service.SendReply(engine.WithAutomaticReply(ctx), chatapp.ReplyInput{
 		Session: chatapp.Session{AccountID: message.AccountID, ChatID: message.ChatID, PeerUserID: message.ToUserID},
-		Text:    message.Text, ImageURL: message.ImageURL,
+		Text:    message.Text, ImageURL: message.ImageURL, LibraryImageID: message.LibraryImageID,
 	})
 	// result 保存引擎只关心的分段确认和未知结果标记，不泄露应用层消息模型。
 	result := engine.ReplySendResult{}
@@ -234,14 +239,20 @@ func classifyChatPlatformError(err error) error {
 	if err == nil {
 		return nil
 	}
+	classified := err
 	// 确定未发送的错误发生在平台动作不可回收之前，必须保留可安全重试语义。
-	if errors.Is(err, automation.ErrMessageNotSent) {
-		return err
+	if !errors.Is(err, automation.ErrMessageNotSent) && ws.SendResultKind(err) == ws.SendUncertain {
+		classified = fmt.Errorf("%w: %w", chatapp.ErrSendUncertain, err)
 	}
-	if ws.SendResultKind(err) == ws.SendUncertain {
-		return fmt.Errorf("%w: %v", chatapp.ErrSendUncertain, err)
+	var sendErr *ws.SendError
+	if errors.As(err, &sendErr) && (strings.TrimSpace(sendErr.UserReason) != "" || strings.TrimSpace(sendErr.MoreInfo) != "") {
+		return &chatapp.PlatformSendError{
+			Reason:   strings.TrimSpace(sendErr.UserReason),
+			MoreInfo: strings.TrimSpace(sendErr.MoreInfo),
+			Err:      classified,
+		}
 	}
-	return err
+	return classified
 }
 
 // chatCredentialRepository 将 Cookie 读取与写回限制在平台适配器内。

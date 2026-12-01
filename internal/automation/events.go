@@ -8,8 +8,10 @@ package automation
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/url"
-	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -32,6 +34,8 @@ const (
 	// ActionSendTemplate 表示按发货模板渲染并发送多条消息。
 	ActionSendTemplate = "send_template"
 	ActionSendText     = "send_text"
+	// ActionSendReviewCopy 表示发送求评价规则预先确定的好评文案，仅用于超时未评价求评价规则。
+	ActionSendReviewCopy = "send_review_copy"
 	// ActionAdjustPrice 表示把待付款订单价格修改为动作配置中的目标价格。
 	ActionAdjustPrice = "adjust_price"
 )
@@ -366,8 +370,18 @@ func supplementEventFacts(fields *rawFields, value any, depth int) {
 	switch // typedValue 保存当前原始节点按运行时类型断言后的值。
 	typedValue := value.(type) {
 	case map[string]any:
-		// key、nestedValue 分别是当前对象字段名和待继续解析的字段值。
-		for key, nestedValue := range typedValue {
+		// keys 是按字典序排列的字段名。Go 的 map 遍历顺序随机，而各事实都是“先取到者生效”，
+		// 同一报文含多个候选订单号时结果必须可复现，因此固定遍历顺序。
+		keys := make([]string, 0, len(typedValue))
+		// key 是当前对象的字段名。
+		for key := range typedValue {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		// key 是排序后的字段名。
+		for _, key := range keys {
+			// nestedValue 是该字段对应的待继续解析的字段值。
+			nestedValue := typedValue[key]
 			supplementEventFactByKey(fields, key, nestedValue)
 			supplementEventFacts(fields, nestedValue, depth+1)
 		}
@@ -385,12 +399,40 @@ func supplementEventFacts(fields *rawFields, value any, depth int) {
 		if !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "[") {
 			return
 		}
-		// nestedValue 是内嵌 JSON 反序列化后的节点；解析失败时该字符串不携带可安全识别的结构化事实。
-		var nestedValue any
-		if json.Unmarshal([]byte(text), &nestedValue) == nil {
+		// nestedValue、decoded 是内嵌 JSON 反序列化后的节点及是否解析成功；解析失败时该字符串不携带可安全识别的结构化事实。
+		if nestedValue, decoded := decodeEventJSONPreservingNumbers(text); decoded {
 			supplementEventFacts(fields, nestedValue, depth+1)
 		}
 	}
+}
+
+// maxExactEventFloat 是 float64 能精确表示的最大连续整数（2^53）；超过它的数值已丢失低位，不能再当作标识使用。
+const maxExactEventFloat = float64(1 << 53)
+
+// decodeEventJSONPreservingNumbers 解析报文中的内嵌 JSON，并把数字保留为 json.Number 十进制原文。
+// 闲鱼订单号是 19 位数字，按默认 float64 解码会被舍入成另一个合法订单号；text 之后若还有多余内容则视为解析失败。
+// 返回值 decoded 为 false 表示 text 不是单个完整的 JSON 值。
+func decodeEventJSONPreservingNumbers(text string) (value any, decoded bool) {
+	// decoder 是只读取 text 的一次性解码器，UseNumber 禁止数字经过浮点中转。
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return nil, false
+	}
+	// trailing 用于探测首个 JSON 值之后是否还有内容；只有读到 EOF 才与 json.Unmarshal 的严格语义一致。
+	var trailing any
+	if !errors.Is(decoder.Decode(&trailing), io.EOF) {
+		return nil, false
+	}
+	return value, true
+}
+
+// impreciseEventNumber 判断 value 是否是已经丢失精度的浮点数：上游解码器把大整数转成 float64 后，
+// 末几位已被舍入，按它生成的订单号会指向另一笔订单，必须放弃采用并等待其他可靠字段。
+func impreciseEventNumber(value any) bool {
+	// number、isFloat 是 value 按浮点数断言的结果；字符串和 json.Number 保留原文，不受影响。
+	number, isFloat := value.(float64)
+	return isFloat && (number >= maxExactEventFloat || number <= -maxExactEventFloat)
 }
 
 // supplementEventFactByKey 按平台字段名补齐一项交易事实，并保留固定路径优先的已有值。
@@ -400,11 +442,11 @@ func supplementEventFactByKey(fields *rawFields, key string, value any) {
 	}
 	// normalizedKey 是移除大小写、下划线和短横线差异后的平台字段名。
 	normalizedKey := normalizeEventFactKey(key)
-	// text 是当前字段的字符串形式；数字订单号会由 JSON 解码后的数值统一转换。
+	// text 是当前字段的字符串形式；内嵌 JSON 中的数字订单号由 json.Number 原样保留十进制文本。
 	text := strings.TrimSpace(strAny(value))
 	switch normalizedKey {
 	case "orderid", "bizorderid", "tradeid", "orderno", "tradeno":
-		if fields.orderID == "" {
+		if fields.orderID == "" && !impreciseEventNumber(value) {
 			fields.orderID = directOrderID(text)
 		}
 	case "updatekey":
@@ -658,6 +700,8 @@ func strAny(v any) string {
 		return x
 	case nil:
 		return ""
+	case json.Number:
+		return x.String()
 	default:
 		// b 用于本次流程后续判断的b
 		b, _ := json.Marshal(x)
@@ -683,117 +727,4 @@ func trimGoofishSID(s string) string {
 		return s[:i]
 	}
 	return s
-}
-
-// orderIDPatterns 用于本次流程后续判断的订单IDPatterns
-var orderIDPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`orderId[=:](\d{10,})`),
-	regexp.MustCompile(`order_detail\?id=(\d{10,})`),
-	regexp.MustCompile(`bizOrderId[=:](\d{10,})`),
-	// 独立 id 参数必须位于查询参数边界，不能把 sid= 中的后缀误判为订单号。
-	regexp.MustCompile(`(?:^|[?&])id=(\d{10,})(?:[&#]|$)`),
-}
-
-// extractOrderRoleFromContent 封装extract订单RoleFrom内容业务协调。
-func extractOrderRoleFromContent(contentJSON string) string {
-	// c 用于本次流程后续判断的c
-	var c map[string]any
-	if json.Unmarshal([]byte(contentJSON), &c) != nil {
-		return ""
-	}
-	// path 表示当前遍历过程中的路径
-	for _, path := range [][]string{
-		{"dxCard", "item", "main", "exContent", "button", "targetUrl"},
-		{"dxCard", "item", "main", "targetUrl"},
-		{"dynamicOperation", "changeContent", "dxCard", "item", "main", "exContent", "button", "targetUrl"},
-	} {
-		if // role 用于本次流程后续判断的role
-		role := orderRoleFromURL(nestedString(c, path...)); role != "" {
-			return role
-		}
-	}
-	return ""
-}
-
-// orderRoleFromURL 封装订单RoleFromURL业务协调。
-func orderRoleFromURL(rawURL string) string {
-	if strings.TrimSpace(rawURL) == "" {
-		return ""
-	}
-	if strings.HasPrefix(rawURL, "fleamarket://") {
-		rawURL = "https://local.invalid/" + strings.TrimPrefix(rawURL, "fleamarket://")
-	}
-	// u、err 用于本次流程后续判断的u、err
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return normalizedOrderRole(u.Query().Get("role"))
-}
-
-// normalizedOrderRole 只接受平台协议中可识别的买卖双方角色，未知值不得影响事件归属判断。
-func normalizedOrderRole(value string) string {
-	// role 是去除大小写和空白差异后的平台角色字段。
-	role := strings.ToLower(strings.TrimSpace(value))
-	switch role {
-	case "seller", "buyer":
-		return role
-	default:
-		return ""
-	}
-}
-
-// bizTaskName 封装biz任务名称业务协调。
-func bizTaskName(raw string) string {
-	// tag 用于本次流程后续判断的tag
-	var tag map[string]any
-	if json.Unmarshal([]byte(raw), &tag) != nil {
-		return ""
-	}
-	return strAny(tag["taskName"])
-}
-
-// orderRoleFromTaskName 封装订单RoleFrom任务名称业务协调。
-func orderRoleFromTaskName(taskName string) string {
-	switch {
-	case strings.Contains(taskName, "买家"):
-		return "buyer"
-	case strings.Contains(taskName, "卖家"):
-		return "seller"
-	default:
-		return ""
-	}
-}
-
-// matchOrderID 封装match订单ID业务协调。
-func matchOrderID(s string) string {
-	// re 表示当前遍历过程中的re
-	for _, re := range orderIDPatterns {
-		if // m 用于本次流程后续判断的m
-		m := re.FindStringSubmatch(s); len(m) == 2 {
-			return m[1]
-		}
-	}
-	return ""
-}
-
-// extractOrderIDFromContent 封装extract订单IDFrom内容业务协调。
-func extractOrderIDFromContent(contentJSON string) string {
-	// c 用于本次流程后续判断的c
-	var c map[string]any
-	if json.Unmarshal([]byte(contentJSON), &c) != nil {
-		return ""
-	}
-	// path 表示当前遍历过程中的路径
-	for _, path := range [][]string{
-		{"dxCard", "item", "main", "exContent", "button", "targetUrl"},
-		{"dxCard", "item", "main", "targetUrl"},
-		{"dynamicOperation", "changeContent", "dxCard", "item", "main", "exContent", "button", "targetUrl"},
-	} {
-		if // id 用于本次流程后续判断的标识
-		id := matchOrderID(nestedString(c, path...)); id != "" {
-			return id
-		}
-	}
-	return ""
 }

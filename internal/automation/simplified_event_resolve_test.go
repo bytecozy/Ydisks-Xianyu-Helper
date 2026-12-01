@@ -41,38 +41,55 @@ func countPendingAndRuns(t *testing.T, store *db.Store) (pending, runs int) {
 	return pending, runs
 }
 
-// simplifiedPaidTask 构造只含账号和会话标识的简化付款系统事件，不含订单号、商品和角色。
+// simplifiedPaidTask 构造带会话、买家和商品证据但不含订单号与角色的简化付款系统事件。
 func simplifiedPaidTask() Task {
+	return Task{Source: "ws", AccountID: "cid", TriggerType: TriggerOrderPaid, ChatID: "simple-chat", BuyerID: "simple-buyer", ItemID: "simple-item"}
+}
+
+// chatOnlyPaidTask 构造只含账号和会话标识的付款事件，无法证明订单身份。
+func chatOnlyPaidTask() Task {
 	return Task{Source: "ws", AccountID: "cid", TriggerType: TriggerOrderPaid, ChatID: "simple-chat"}
 }
 
-// TestSimplifiedPaidEventAfterShippedOrderIsResolvedWithoutDeferral 验证完整事件已让订单发货后，
-// 同会话的简化付款事件被安全收口：不延期、不创建运行、不重复发货、也就不会进入死信产生人工处理误报。
-func TestSimplifiedPaidEventAfterShippedOrderIsResolvedWithoutDeferral(t *testing.T) {
-	// store、cleanup 提供隔离数据库及关闭责任。
-	store, cleanup := newAutomationTestStore(t)
-	defer cleanup()
-	seedSimplifiedEventFixture(t, store, "shipped")
-	// sender 记录任何不应发生的买家消息副作用。
-	sender := &testSender{}
-	// center 使用真实事实记录和运行协调器。
-	center := New(store, testSenderProvider{sender: sender}, nil)
-	// handleErr 保存简化事件处理结果，期望为 nil。
-	if handleErr := center.HandleTask(context.Background(), simplifiedPaidTask()); handleErr != nil {
-		t.Fatalf("已发货订单的简化事件不应返回错误: %v", handleErr)
-	}
-	// pending、runs 是简化事件处理后的延期任务数与运行数。
-	pending, runs := countPendingAndRuns(t, store)
-	if pending != 0 || runs != 0 || len(sender.texts) != 0 {
-		t.Fatalf("简化事件应安全收口: pending=%d runs=%d messages=%v", pending, runs, sender.texts)
+// TestPaidEventWithoutOrderIDNeverGuessesOrder 验证缺订单号的付款事件不按会话猜测订单：
+// 即使带买家和商品，同会话存在待发货或已发货订单时也不发卡、不创建运行，而是延期等待订单同步。
+func TestPaidEventWithoutOrderIDNeverGuessesOrder(t *testing.T) {
+	// tasks 覆盖只有会话标识，以及带买家和商品但仍无订单号的两种付款事件。
+	tasks := map[string]Task{"仅会话": chatOnlyPaidTask(), "会话买家商品": simplifiedPaidTask()}
+	// status 依次覆盖同会话旧订单仍待发货与已发货两种情形。
+	for _, status := range []string{"pending_ship", "shipped"} {
+		// name、task 是当前事件形态及其任务。
+		for name, task := range tasks {
+			t.Run(status+"/"+name, func(t *testing.T) {
+				// store、cleanup 提供隔离数据库及关闭责任。
+				store, cleanup := newAutomationTestStore(t)
+				defer cleanup()
+				seedSimplifiedEventFixture(t, store, status)
+				// sender 记录任何不应发生的买家消息副作用。
+				sender := &testSender{}
+				// center 使用真实事实记录和运行协调器。
+				center := New(store, testSenderProvider{sender: sender}, nil)
+				// handleErr 保存事件处理结果，期望延期而非报错。
+				if handleErr := center.HandleTask(context.Background(), task); handleErr != nil {
+					t.Fatalf("缺订单号事件丢弃不应返回错误: %v", handleErr)
+				}
+				// pending、runs 是处理后的延期任务数与运行数。
+				pending, runs := countPendingAndRuns(t, store)
+				if pending != 0 || runs != 0 || len(sender.texts) != 0 {
+					t.Fatalf("缺订单号事件应被丢弃且不关联订单: pending=%d runs=%d messages=%v", pending, runs, sender.texts)
+				}
+			})
+		}
 	}
 }
 
-// TestSimplifiedPaidEventStillDeliversPendingShipOrder 验证订单仍待发货时，简化付款事件照常按会话回填并发卡（原有行为回归）。
+// TestSimplifiedPaidEventStillDeliversPendingShipOrder 验证待发货订单只在付款事件携带订单号时发卡，缺订单号的事件不会抢先发货。
 func TestSimplifiedPaidEventStillDeliversPendingShipOrder(t *testing.T) {
 	// store、cleanup 提供隔离数据库及关闭责任。
 	store, cleanup := newAutomationTestStore(t)
 	defer cleanup()
+	// 本用例只验证发货与恢复行为，关闭账号自动确认发货，避免规则缺少确认动作时的隐式确认步骤访问平台；隐式确认由专门用例覆盖。
+	disableAutoConsign(t, store)
 	// ctx 限制本测试的规则创建与事件处理生命周期。
 	ctx := context.Background()
 	seedSimplifiedEventFixture(t, store, "pending_ship")
@@ -95,17 +112,27 @@ func TestSimplifiedPaidEventStillDeliversPendingShipOrder(t *testing.T) {
 	sender := &testSender{}
 	// center 使用真实事实记录和运行协调器。
 	center := New(store, testSenderProvider{sender: sender}, nil)
-	// handleErr 保存简化事件处理结果，期望为 nil。
-	if handleErr := center.HandleTask(ctx, simplifiedPaidTask()); handleErr != nil {
-		t.Fatalf("待发货订单的简化事件应正常处理: %v", handleErr)
+	// guessErr 保存缺订单号事件的处理结果，期望延期且不发卡。
+	if guessErr := center.HandleTask(ctx, simplifiedPaidTask()); guessErr != nil {
+		t.Fatalf("缺订单号事件应延期: %v", guessErr)
+	}
+	if len(sender.texts) != 0 {
+		t.Fatalf("缺订单号事件不应发卡: %v", sender.texts)
+	}
+	// withOrder 是携带订单号的同一笔付款事件。
+	withOrder := simplifiedPaidTask()
+	withOrder.OrderID = "simple-order"
+	// handleErr 保存带订单号事件的处理结果，期望为 nil。
+	if handleErr := center.HandleTask(ctx, withOrder); handleErr != nil {
+		t.Fatalf("带订单号的待发货事件应正常处理: %v", handleErr)
 	}
 	if len(sender.texts) != 1 || sender.texts[0] != "SIMPLE-CARD" {
-		t.Fatalf("简化事件未按待发货订单发卡: %v", sender.texts)
+		t.Fatalf("带订单号事件未按待发货订单发卡: %v", sender.texts)
 	}
 }
 
-// TestSimplifiedPaidEventWithoutRecentOrderStillDefers 验证没有任何近期订单时，简化事件仍写入延期队列等待订单同步（原有行为回归）。
-func TestSimplifiedPaidEventWithoutRecentOrderStillDefers(t *testing.T) {
+// TestSimplifiedPaidEventWithoutRecentOrderIsDropped 验证没有任何近期订单时，缺订单号的简化事件被丢弃而不进入延期队列（重放无法补全订单号，订单同步后的兜底由待发货扫描负责）。
+func TestSimplifiedPaidEventWithoutRecentOrderIsDropped(t *testing.T) {
 	// store、cleanup 提供隔离数据库及关闭责任。
 	store, cleanup := newAutomationTestStore(t)
 	defer cleanup()
@@ -113,17 +140,17 @@ func TestSimplifiedPaidEventWithoutRecentOrderStillDefers(t *testing.T) {
 	center := New(store, testSenderProvider{sender: &testSender{}}, nil)
 	// handleErr 保存简化事件处理结果，期望为 nil。
 	if handleErr := center.HandleTask(context.Background(), simplifiedPaidTask()); handleErr != nil {
-		t.Fatalf("无订单的简化事件延期不应返回错误: %v", handleErr)
+		t.Fatalf("无订单的简化事件丢弃不应返回错误: %v", handleErr)
 	}
 	// pending、runs 是延期任务数与运行数。
 	pending, runs := countPendingAndRuns(t, store)
-	if pending != 1 || runs != 0 {
-		t.Fatalf("无订单时应延期等待同步: pending=%d runs=%d", pending, runs)
+	if pending != 0 || runs != 0 {
+		t.Fatalf("无订单时缺订单号事件应被丢弃: pending=%d runs=%d", pending, runs)
 	}
 }
 
-// TestSimplifiedPaidEventOutsideWindowStillDefers 验证订单更新时间超出回溯窗口时不会被误关联，保持延期行为。
-func TestSimplifiedPaidEventOutsideWindowStillDefers(t *testing.T) {
+// TestSimplifiedPaidEventOutsideWindowIsDropped 验证订单更新时间超出回溯窗口时不会被误关联，缺订单号事件同样被丢弃。
+func TestSimplifiedPaidEventOutsideWindowIsDropped(t *testing.T) {
 	// store、cleanup 提供隔离数据库及关闭责任。
 	store, cleanup := newAutomationTestStore(t)
 	defer cleanup()
@@ -138,11 +165,11 @@ func TestSimplifiedPaidEventOutsideWindowStillDefers(t *testing.T) {
 	center := New(store, testSenderProvider{sender: &testSender{}}, nil)
 	// handleErr 保存简化事件处理结果，期望为 nil。
 	if handleErr := center.HandleTask(ctx, simplifiedPaidTask()); handleErr != nil {
-		t.Fatalf("窗口外简化事件延期不应返回错误: %v", handleErr)
+		t.Fatalf("窗口外简化事件丢弃不应返回错误: %v", handleErr)
 	}
 	// pending、runs 是延期任务数与运行数。
 	pending, runs := countPendingAndRuns(t, store)
-	if pending != 1 || runs != 0 {
+	if pending != 0 || runs != 0 {
 		t.Fatalf("窗口外订单不应被关联: pending=%d runs=%d", pending, runs)
 	}
 }
@@ -185,5 +212,23 @@ func TestSimplifiedOrderCreatedResolvesToExistingOrderKey(t *testing.T) {
 	pending, _ := countPendingAndRuns(t, store)
 	if pending != 0 {
 		t.Fatalf("简化拍下事件不应进入延期队列: pending=%d", pending)
+	}
+}
+
+// TestDeferredReplayWithoutOrderIDDoesNotRetry 验证历史遗留的缺订单号延期任务重放时直接收口，不再要求重试，也就不会耗尽次数后误发人工处理通知。
+func TestDeferredReplayWithoutOrderIDDoesNotRetry(t *testing.T) {
+	// store、cleanup 提供隔离数据库及关闭责任。
+	store, cleanup := newAutomationTestStore(t)
+	defer cleanup()
+	// center 使用真实事实记录和运行协调器。
+	center := New(store, testSenderProvider{sender: &testSender{}}, nil)
+	// task 是历史延期队列中缺订单号的卖家付款事件，带延期重放标记。
+	task := chatOnlyPaidTask()
+	task.OrderRole = OrderRoleSeller
+	task.Raw = map[string]any{"automation_deferred_replay": true}
+	// deferredAgain、replayErr 分别表示是否再次延期以及重放错误，期望均为否。
+	deferredAgain, replayErr := center.handleTask(context.Background(), task)
+	if deferredAgain || replayErr != nil {
+		t.Fatalf("缺订单号的延期重放应直接收口: deferredAgain=%v err=%v", deferredAgain, replayErr)
 	}
 }

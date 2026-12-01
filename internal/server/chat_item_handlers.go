@@ -142,6 +142,7 @@ func (s *Server) sendChatItemCard(w http.ResponseWriter, r *http.Request) {
 
 // writeChatItemError 将商品查询与发送应用错误映射为稳定的 HTTP 错误契约。
 func (s *Server) writeChatItemError(w http.ResponseWriter, r *http.Request, accountID, operation string, err error, outgoing *chatapp.Message) {
+	logChatFailure(r.Context(), "item_card_"+operation, accountID, "", err)
 	switch {
 	case errors.Is(err, chatapp.ErrChatItemInvalid), errors.Is(err, chatapp.ErrSendInvalidInput):
 		writeErrCode(w, http.StatusBadRequest, "chat_item_invalid", "商品卡片参数无效", "")
@@ -160,7 +161,7 @@ func (s *Server) writeChatItemError(w http.ResponseWriter, r *http.Request, acco
 	case errors.Is(err, chatapp.ErrChatItemCreate):
 		writeErrCode(w, http.StatusInternalServerError, "chat_item_message_save_failed", "保存待发送商品卡片失败", "")
 	case errors.Is(err, chatapp.ErrSend):
-		writeErrDetails(w, http.StatusBadGateway, "chat_item_card_send_failed", "发送商品卡片失败，请重试", "", map[string]any{"outgoing_message": newChatMessageDTOFromApplication(outgoing)})
+		writeChatSendFailed(w, "chat_item_card_send_failed", "发送商品卡片失败，请重试", err, outgoing)
 	default:
 		if operation == "send" {
 			writeErrCode(w, http.StatusBadGateway, "chat_item_card_send_failed", "发送商品卡片失败，请重试", "")

@@ -17,6 +17,7 @@ updateShippingRule,
 import { precheckRegexpExpression } from './regexpPrecheck';
 import { finishRuleSubmission,idleRuleSubmitState,startRuleSubmission,type RuleSubmitState } from './interactionState';
 import type { AutomationTriggerType,Card,DefaultReplyForm,DeliveryTemplate,Item,ReplyRule,RulesProps,RulesTab,ShippingRule,ShippingVariant } from './types';
+import { buildReviewActions,parseReviewPlan,validateReviewPlan } from './reviewPlan';
 import { adjustPriceTarget,boolFlag,buildAdjustPriceConfig,buildReviewConfig,cardActionsForTrigger,defaultRuleName,emptyVariant,hasCompleteTemplateBindings,isValidAdjustPrice,parseJSONObject,shouldReplaceGeneratedName,triggerMeta,withAllItemsConfirmation } from './utils';
 import type { ToastValue } from './components/Toast';
 
@@ -184,7 +185,7 @@ export const useRuleActions = ({
   // editingReplyRule 保存当前关键词回复草稿。
   const [editingReplyRule, setEditingReplyRule] = useState<Partial<ReplyRule> | null>(null);
   // defaultForm 保存当前默认回复草稿。
-  const [defaultForm, setDefaultForm] = useState<DefaultReplyForm>({ cookie_id: '', enabled: false, reply_content: '', reply_once: false, reply_image_url: '' });
+  const [defaultForm, setDefaultForm] = useState<DefaultReplyForm>({ cookie_id: '', enabled: false, reply_content: '', reply_once: false, reply_image_url: '', reply_library_image_id: 0 });
   // toast 保存关键词回复操作的轻提示内容。
   const [toast, setToast] = useState<ToastValue | null>(null);
   // toastTimer 保存轻提示自动消失的定时器句柄。
@@ -414,9 +415,9 @@ export const useRuleActions = ({
       if (isMultiSpecRule && variants.some(/* 当前回调校验多规格字段。 */ variant => !variant.spec_name.trim() || !variant.spec_value.trim())) return alert('多规格商品必须填写每一行的规格名称和规格值');
     }
     if (trigger === 'review_missing_timeout') {
-      // text 保存求评价动作的文案。
-      const text = editingAutomationRule.actions?.find(/* 当前回调查找求评价文案动作。 */ action => action.action_type === 'send_text')?.message_template || '';
-      if (!text.trim()) return alert('请填写求评价文案');
+      // reviewError 保存三段消息的校验错误，空串表示通过。
+      const reviewError = validateReviewPlan(parseReviewPlan(editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger)));
+      if (reviewError) return alert(reviewError);
     }
     // saveActions 保存实际提交的动作列表；拍下改价规则会剔除未填写文案的可选提醒动作。
     let saveActions = editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger, editingAutomationRule.card_group_id || 0);
@@ -430,7 +431,7 @@ export const useRuleActions = ({
     // succeeded 记录保存是否成功。
     let succeeded = false;
     try {
-      await updateShippingRule({ ...editingAutomationRule, trigger_type: trigger, name: (editingAutomationRule.name || '').trim() || defaultRuleName(trigger, selectedRuleItem?.item_title || editingAutomationRule.item_id || ''), config_json: trigger === 'review_missing_timeout' ? buildReviewConfig(editingAutomationRule.config_json) : (editingAutomationRule.config_json || '{}'), actions: trigger === 'order_created' ? saveActions : (editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger, saveVariants[0]?.card_id || editingAutomationRule.card_group_id || 0)), variants: saveVariants });
+      await updateShippingRule({ ...editingAutomationRule, trigger_type: trigger, name: (editingAutomationRule.name || '').trim() || defaultRuleName(trigger, selectedRuleItem?.item_title || editingAutomationRule.item_id || ''), config_json: trigger === 'review_missing_timeout' ? buildReviewConfig(editingAutomationRule.config_json) : (editingAutomationRule.config_json || '{}'), actions: trigger === 'review_missing_timeout' ? buildReviewActions(parseReviewPlan(editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger)), editingAutomationRule.actions, true) : trigger === 'order_created' ? saveActions : (editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger, saveVariants[0]?.card_id || editingAutomationRule.card_group_id || 0)), variants: saveVariants });
       setShowAutomationModal(false);
       await Promise.all([loadAutomationRules(), loadReferenceData()]);
       alert('保存成功');
@@ -473,7 +474,7 @@ export const useRuleActions = ({
     if (!selectedAccountId) return showReplyToast('error', '请先选择账号');
     // expressions 保存至少一行可编辑表达式，避免新建表单丢失 OR 语义入口。
     const expressions = [''];
-    setEditingReplyRule({ keyword: '', expressions, reply_content: '', image_url: '', item_id: '', item_ids: [], type: 'text', match_type: 'contains', enabled: true });
+    setEditingReplyRule({ keyword: '', expressions, reply_content: '', image_url: '', library_image_id: 0, item_id: '', item_ids: [], type: 'text', match_type: 'contains', enabled: true, notify_manual: false });
     setShowReplyModal(true);
   }, [selectedAccountId, showReplyToast]);
 
@@ -493,7 +494,7 @@ export const useRuleActions = ({
     // matchType 将历史 fuzzy/exact/空值归一为当前 UI 支持的模式。
     const matchType = editingReplyRule.match_type === 'regexp' ? 'regexp' : 'contains';
     // hasReplyContent 表示当前回复是否填写了文字或图片。
-    const hasReplyContent = editingReplyRule.type === 'image' ? Boolean(editingReplyRule.image_url?.trim()) : Boolean(editingReplyRule.reply_content?.trim());
+    const hasReplyContent = editingReplyRule.type === 'image' ? Boolean(editingReplyRule.image_url?.trim()) || Boolean(editingReplyRule.library_image_id) : Boolean(editingReplyRule.reply_content?.trim());
     if (!expressions.length || !hasReplyContent) return showReplyToast('error', '请填写关键词和回复内容');
     // 正则模式先做尽力而为的语法预检；预检已兼容 Go/RE2 的内联标志和命名组，后端仍是最终权威。
     if (matchType === 'regexp' && !expressions.every(/* expression 是当前待预检的正则表达式。 */ expression => precheckRegexpExpression(expression))) {
@@ -527,9 +528,9 @@ export const useRuleActions = ({
     try {
       // data 保存服务端返回的默认回复配置。
       const data = await getDefaultReply(cookieID);
-      setDefaultForm({ cookie_id: cookieID, enabled: data.enabled, reply_content: data.reply_content, reply_once: data.reply_once, reply_image_url: data.reply_image_url || '' });
+      setDefaultForm({ cookie_id: cookieID, enabled: data.enabled, reply_content: data.reply_content, reply_once: data.reply_once, reply_image_url: data.reply_image_url || '', reply_library_image_id: data.reply_library_image_id || 0 });
     } catch {
-      setDefaultForm({ cookie_id: cookieID, enabled: false, reply_content: '', reply_once: false, reply_image_url: '' });
+      setDefaultForm({ cookie_id: cookieID, enabled: false, reply_content: '', reply_once: false, reply_image_url: '', reply_library_image_id: 0 });
     }
     setShowDefaultModal(true);
   }, [selectedAccountId]);
@@ -538,11 +539,11 @@ export const useRuleActions = ({
   const handleSaveDefaultReply = useCallback(/* saveDefaultAction 保存默认回复。 */ async () => {
     if (defaultReplySubmitState.submitting) return;
     if (!defaultForm.cookie_id) return alert('请先选择账号');
-    if (defaultForm.enabled && !defaultForm.reply_content.trim() && !defaultForm.reply_image_url.trim()) return alert('启用默认回复时，请填写回复内容或图片 URL');
+    if (defaultForm.enabled && !defaultForm.reply_content.trim() && !defaultForm.reply_image_url.trim() && !defaultForm.reply_library_image_id) return alert('启用默认回复时，请填写回复内容或选择/填写图片');
     setDefaultReplySubmitState(startRuleSubmission(defaultReplySubmitState));
     // succeeded 记录保存是否成功。
     let succeeded = false;
-    try { await updateDefaultReply(defaultForm.cookie_id, { enabled: defaultForm.enabled, reply_content: defaultForm.reply_content, reply_once: defaultForm.reply_once, reply_image_url: defaultForm.reply_image_url }); setShowDefaultModal(false); await loadDefaultReplies(); alert('保存成功'); succeeded = true; } catch (/* error 表示默认回复保存异常。 */ error) { alert('保存失败：' + (error as Error).message); } finally { setDefaultReplySubmitState(/* current 保存默认回复提交状态。 */ current => finishRuleSubmission(current, succeeded)); }
+    try { await updateDefaultReply(defaultForm.cookie_id, { enabled: defaultForm.enabled, reply_content: defaultForm.reply_content, reply_once: defaultForm.reply_once, reply_image_url: defaultForm.reply_image_url, reply_library_image_id: defaultForm.reply_library_image_id }); setShowDefaultModal(false); await loadDefaultReplies(); alert('保存成功'); succeeded = true; } catch (/* error 表示默认回复保存异常。 */ error) { alert('保存失败：' + (error as Error).message); } finally { setDefaultReplySubmitState(/* current 保存默认回复提交状态。 */ current => finishRuleSubmission(current, succeeded)); }
   }, [defaultForm, defaultReplySubmitState, loadDefaultReplies]);
 
   // handleDeleteDefaultReply 删除账号默认回复配置。

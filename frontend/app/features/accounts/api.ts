@@ -6,17 +6,23 @@ AccountDetail,AccountSummaryResponse,
 AccountTaskRunResponseEnvelope,
 AccountTaskSettings,
 AccountTaskSettingsResponse,
+ConsignProofMode,
+ManualTakeoverScope,
 CookieProfileResponse,
 CookieSettingsResponse,
 NotificationChannel,
 NotificationChannelResponse,
 NotificationEventType,
 OperationResponse,
+CredentialVerificationResponse,
 QRLoginGenerateResponse,QRLoginStatusResponse,QRLoginVerificationResponse
 } from './models';
 import { contractClient, runContractRequest } from '../../../shared/api-contract/client';
-import { type RequestControlOptions } from '../../../shared/http/client';
+import { ApiError,type RequestControlOptions } from '../../../shared/http/client';
 import { collectionFrom,objectFrom } from '../../../shared/http/contract';
+import { normalizeConsignProofMode } from './consignProof';
+import { normalizeManualTakeoverMinutes,normalizeManualTakeoverScope } from './manualTakeover';
+import { normalizeReplyMergeSeconds } from './replyMerge';
 export type * from './models';
 
 // QRLoginStatusResult 描述账号 feature 消费的非敏感二维码状态字段。
@@ -67,6 +73,12 @@ export const getAccountDetails = async (options?: RequestControlOptions): Promis
     auto_confirm: item.auto_confirm,
     auto_consign: item.auto_consign === true,
     auto_bargain: item.auto_bargain === true,
+    auto_relist: item.auto_relist === true,
+    consign_proof_mode: normalizeConsignProofMode(item.consign_proof_mode),
+    consign_proof_text: item.consign_proof_text || '',
+    manual_takeover_minutes: normalizeManualTakeoverMinutes(item.manual_takeover_minutes),
+    manual_takeover_scope: normalizeManualTakeoverScope(item.manual_takeover_scope),
+    reply_merge_seconds: normalizeReplyMergeSeconds(item.reply_merge_seconds),
     remark: item.remark,
     pause_duration: item.pause_duration,
     paused_until: Number(item.paused_until || 0),
@@ -107,6 +119,7 @@ export interface AccountRuntimeStatus {
   /** connected 表示连接状态。 */ connected: boolean;
   /** failures 表示失败次数。 */ failures: number;
   /** updated_at 表示最后更新时间。 */ updated_at: string;
+  /** verification_pending 表示定时续期被平台要求安全验证且尚未完成。 */ verification_pending?: boolean;
 }
 
 // getAccountRuntimeStatuses 读取账号运行状态。
@@ -118,6 +131,18 @@ export const getAccountRuntimeStatuses = async (options?: RequestControlOptions)
   );
   return response;
 };
+
+// startCredentialVerification 为续期被要求安全验证的账号创建人工验证会话。
+// 没有待验证登记时服务端返回 409（verification_expired），调用方应回退到重新扫码授权。
+export const startCredentialVerification = async (accountId: string, options?: RequestControlOptions): Promise<CredentialVerificationResponse> => {
+  return runContractRequest(
+    /* signal 是本次创建验证会话请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/accounts/{cid}/credential-verification', { params: { path: { cid: accountId } }, signal }),
+    options,
+  );
+};
+
+// isVerificationExpiredError 判断错误是否表示“没有待完成的安全验证”（HTTP 409），调用方据此回退到扫码重新授权。
+export const isVerificationExpiredError = (error: unknown): boolean => error instanceof ApiError && error.status === 409;
 
 // generateQRLogin 生成二维码登录会话。
 export const generateQRLogin = async (options?: RequestControlOptions): Promise<QRLoginGenerateResponse> => {
@@ -213,6 +238,12 @@ export interface AccountSettingsUpdate {
   /** auto_confirm 表示自动发货状态。 */ auto_confirm?: boolean;
   /** auto_consign 表示自动发货后是否自动转已发货。 */ auto_consign?: boolean;
   /** auto_bargain 表示砍价“待刀成”阶段是否自动免拼。 */ auto_bargain?: boolean;
+  /** auto_relist 表示商品售出后是否自动重新上架。 */ auto_relist?: boolean;
+  /** consign_proof_mode 表示确认发货凭证模式。 */ consign_proof_mode?: ConsignProofMode;
+  /** consign_proof_text 表示固定文字模式的凭证文本。 */ consign_proof_text?: string;
+  /** manual_takeover_minutes 表示人工介入暂停分钟数，0 关闭。 */ manual_takeover_minutes?: number;
+  /** manual_takeover_scope 表示人工介入暂停范围。 */ manual_takeover_scope?: ManualTakeoverScope;
+  /** reply_merge_seconds 表示买家分段消息的合并等待秒数。 */ reply_merge_seconds?: number;
   /** pause_duration 表示暂停时长。 */ pause_duration?: number;
   /** username 表示用户名。 */ username?: string;
   /** login_password 表示登录密码。 */ login_password?: string;
@@ -348,7 +379,9 @@ export const updateAccountAISettings = async (cookieId: string, settings: Partia
     max_discount_amount: settings.max_discount_amount ?? 100,
     max_bargain_rounds: settings.max_bargain_rounds ?? 3,
     custom_prompts: settings.custom_prompts ?? '',
-    ai_mode: settings.ai_mode ?? 'bargain_only'
+    ai_mode: settings.ai_mode ?? 'bargain_only',
+    // 调用方未提供订单阶段开关时省略该字段，由服务端保留已保存的值，避免局部更新把开关意外重置。
+    ...(settings.order_context_enabled === undefined ? {} : { order_context_enabled: settings.order_context_enabled }),
   };
   return runContractRequest(/* signal 控制账号 AI 设置更新的取消和超时。 */ signal => contractClient.PUT('/api/v1/settings/ai-reply/{cookie_id}', { params: { path: { cookie_id: cookieId } }, body: payload, signal }), options);
 }

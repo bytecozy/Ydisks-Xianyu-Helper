@@ -28,12 +28,13 @@ import (
 // 账号运行时参数。
 // PasswordLoginMinGap 用于本次流程后续判断的密码登录MinGap
 const (
-	MaxConnectionFailures       = 5               // 仅保留给显式人工恢复入口和兼容测试
-	TokenFetchDisableThreshold  = 100             // 兼容常量；官网运行时不会按次数自动禁用账号
-	MessageSemaphoreSize        = 100             // 并发消息处理上限
-	MessageDebounceDelay        = 1 * time.Second // 防抖延迟：用户停止发送 1s 后回复
-	MessageExpireTime           = time.Hour       // 去重有效期
-	ProcessedIDsMaxSize         = 10000           // 去重表上限，超限清理
+	MaxConnectionFailures       = 5                // 仅保留给显式人工恢复入口和兼容测试
+	TokenFetchDisableThreshold  = 100              // 兼容常量；官网运行时不会按次数自动禁用账号
+	MessageSemaphoreSize        = 100              // 并发消息处理上限
+	MessageDebounceDelay        = 1 * time.Second  // 未能读取账号“合并等待秒数”（无存储或账号行缺失）时的回退等待：买家停止发送 1s 后回复
+	MessageDebounceMaxWait      = 15 * time.Second // 合并等待硬上限：从一批消息的第一条算起，买家再怎么连发也最迟 15s 后开始回复
+	MessageExpireTime           = time.Hour        // 去重有效期
+	ProcessedIDsMaxSize         = 10000            // 去重表上限，超限清理
 	HeartbeatInterval           = 15 * time.Second
 	PasswordLoginMinGap         = 60 * time.Second
 	MaxNetworkFailures          = 20
@@ -66,6 +67,8 @@ const (
 	EventSecurityVerification = "security_verification"
 	EventTokenRenewal         = "token_renewal"
 	EventSystemError          = "system_error"
+	// EventChatManualRequested 表示买家消息命中“通知人工”关键词，需要人工客服接手会话。
+	EventChatManualRequested = "chat_manual_requested"
 )
 
 // Handler 是账号将聊天、系统事件和状态交给上层业务的端口。
@@ -156,6 +159,13 @@ type ChatMessage struct {
 	// ObservedAt 是 WebSocket 分发器首次接纳消息的 Unix 毫秒时间，防抖期间保持不变，用于和本地会话删除排序。
 	ObservedAt int64
 	Raw        map[string]any // 解密后的完整消息
+	// Parts 是同一次回复所合并的全部买家原始消息，按到达顺序排列；只在合并批次中设置，单条消息为空。
+	// 设置后 Text 是这些消息合并后的文字，其余身份字段取自最新一条。
+	Parts []ChatMessage
+	// Images 是合并批次中最近的买家图片公网地址（最多 3 张，按时间顺序）；只在合并批次中设置。
+	Images []string
+	// Turn 是本次回复所属的回复轮次，由 ReplyService 在合并批次中设置；nil 表示不经协调器的直接调用。
+	Turn *ReplyTurn
 }
 
 // OutgoingChatMessage 是账号 WebSocket 接受或回显的一条非敏感出站消息摘要。
@@ -249,9 +259,14 @@ type Account struct {
 
 // debounceEntry 用于本次流程后续判断的debounceEntry
 type debounceEntry struct {
-	timer    *time.Timer
-	lastMsg  ChatMessage
+	// timer 是“合并等待”安静计时器；新消息到达时停止并重建。
+	timer *time.Timer
+	// lastMsg 是这一批中最新的买家消息，计时器到期时用于核验是否允许自动回复。
+	lastMsg ChatMessage
+	// deadline 是本次计时的创建时刻，兼作代际标识：计时器回调只处理与当前条目一致的代际。
 	deadline time.Time
+	// firstAt 是这一批消息第一条的到达时刻，用于计算 MessageDebounceMaxWait 硬上限。
+	firstAt time.Time
 }
 
 // WSConn 是 Account 对 ws 连接的最小契约。*ws.Conn 实现该接口；
@@ -367,15 +382,23 @@ func New(cfg Config) *Account {
 			},
 			pendingRenewal: pendingRenewalCoordinator{},
 		},
-		accountDependencies: newAccountDependencies(cfg.Store, mtopClient, renewer, wsDialer, cfg.Handler, logger.With("account", cfg.CookieID), nil, newWSRecorder(cfg.Store, cfg.CookieID, logger)),
+		accountDependencies: newAccountDependencies(cfg.Store, mtopClient, renewer, wsDialer, cfg.Handler, logger.With("account", cfg.CookieID, "subsys", "engine"), nil, newWSRecorder(cfg.Store, cfg.CookieID, logger.With("account", cfg.CookieID, "subsys", "ws"))),
 	}
 	// echoTracker 保存当前账号自动化出站消息的回显等待项；其生命周期与账号 facade 一致。
 	echoTracker := newOutgoingEchoTracker()
+	// 诊断日志器在账号对外可见之前一次性设置，之后只读；用于记录迟到推送回显，便于核对“结果不确定”的发送是否实际送达。
+	echoTracker.logger = logger.With("account", cfg.CookieID, "subsys", "echo")
+	// manualTakeover 保存当前账号各会话的人工介入状态；生命周期与账号 facade 一致，只存内存。
+	manualTakeover := newManualTakeoverTracker()
 	if cfg.Store != nil {
 		// aiReplier 保存当前账号的 AI 回复生成能力。
 		aiReplier := NewAIReplier(cfg.CookieID, cfg.Store, logger)
 		if cfg.ReplyDelivery != nil {
-			a.reply = NewReplyService(cfg.CookieID, cfg.Store, cfg.ReplyDelivery, nil, aiReplier, logger)
+			// agentReplier 保存当前账号的外部 Agent 回复连接器，与回复服务共用同一消息投递端口。
+			agentReplier := NewAgentReplier(cfg.CookieID, cfg.Store, cfg.ReplyDelivery, logger)
+			a.reply = NewReplyService(cfg.CookieID, cfg.Store, cfg.ReplyDelivery, agentReplier, aiReplier, logger)
+			a.reply.manualTakeover = manualTakeover
+			a.reply.manualRequests = func() Handler { return a.handler }
 		}
 	}
 	a.messageDispatcher = newMessageDispatcher(messageDispatcherConfig{
@@ -384,6 +407,7 @@ func New(cfg Config) *Account {
 		CurrentHandler:  func() Handler { return a.handler },
 		ObserveOutgoing: echoTracker.observeMessage,
 		Reply:           a.reply,
+		ManualTakeover:  manualTakeover,
 		Logger:          logger,
 		BeginTask:       a.lifecycle.beginTask,
 		RecordMessage:   a.recordMessageReceived,
@@ -391,7 +415,7 @@ func New(cfg Config) *Account {
 	// connection 保存绑定当前账号 facade 的连接编排组件；它只在构造完成后才可被 Run 调用。
 	a.connection = connectionCoordinator{account: a}
 	// outgoing 保存绑定当前账号 facade 的出站消息协调器；它只读取连接快照后执行外部 I/O。
-	a.outgoing = outgoingMessageCoordinator{account: a, echoTracker: echoTracker}
+	a.outgoing = outgoingMessageCoordinator{account: a, echoTracker: echoTracker, manualTakeover: manualTakeover}
 	// credentials 保存绑定当前账号 facade 的凭证协调器；外部凭证 I/O 均由它控制锁边界。
 	a.credentials = credentialCoordinator{account: a}
 	return a
@@ -561,14 +585,14 @@ func (a *Account) notifyOffline(ctx context.Context, reason string) {
 		fmt.Sprintf("账号 %s 的闲鱼消息连接已进入不可自动重连状态。原因：%s。请更新登录信息或重新登录后再启动账号。", a.CookieID, reason))
 }
 
-// notifyDialRetrying 在连续拨号失败达到阈值时发送一次离线通知；reason 是最近一次网络错误文本。
+// notifyDialRetrying 为拨号失败或消息 Token 获取失败发送一次可自动重试的离线通知；reason 保存本次失败原因。
 // 与 notifyOffline 不同，账号仍会自动重试，文案不要求用户重新登录；连接恢复后沿用既有恢复通知。
 func (a *Account) notifyDialRetrying(ctx context.Context, reason string) {
 	if !a.markOfflineNotified(reason) {
 		return
 	}
 	a.alertEvent(ctx, EventAccountOffline, AlertLevelWarn, "账号消息连接中断，正在自动重试",
-		fmt.Sprintf("账号 %s 连续多次无法连接闲鱼消息服务，疑似网络故障。原因：%s。系统会持续退避重试，网络恢复后自动重新上线。", a.CookieID, reason))
+		fmt.Sprintf("账号 %s 暂时无法连接闲鱼消息服务。原因：%s。系统会持续退避重试，连接恢复后自动重新上线。", a.CookieID, reason))
 }
 
 // notifyRecoveringOffline 封装notifyRecoveringOffline业务协调。

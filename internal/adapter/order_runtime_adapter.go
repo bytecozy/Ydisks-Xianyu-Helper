@@ -95,18 +95,18 @@ func (adapter OrderRuntimeAdapter) ConfirmShipment(ctx context.Context, cookieID
 	return adapter.runtime.ConfirmShipment(ctx, cookieID, orderID, userID)
 }
 
-// AdjustOrderPrice 执行平台待付款订单改价并返回应用层结果。
-func (adapter OrderRuntimeAdapter) AdjustOrderPrice(ctx context.Context, cookieID, orderID string, priceCents int64, userID int64) orderapp.PriceAdjustment {
+// AdjustPrice 执行平台订单改价并返回应用层结果。
+func (adapter OrderRuntimeAdapter) AdjustPrice(ctx context.Context, cookieID, orderID string, userID int64, priceCents int64) orderapp.AdjustPriceCallResult {
 	if adapter.runtime == nil {
-		return orderapp.PriceAdjustment{Err: errors.New("订单运行时未初始化")}
+		return orderapp.AdjustPriceCallResult{Err: errors.New("订单运行时未初始化")}
 	}
-	return adapter.runtime.AdjustOrderPrice(ctx, cookieID, orderID, priceCents, userID)
+	return adapter.runtime.AdjustPrice(ctx, cookieID, orderID, userID, priceCents)
 }
 
 // CloseOrderBySeller 执行平台卖家关闭订单并返回应用层结果。
-func (adapter OrderRuntimeAdapter) CloseOrderBySeller(ctx context.Context, cookieID, orderID string, userID int64) orderapp.PriceAdjustment {
+func (adapter OrderRuntimeAdapter) CloseOrderBySeller(ctx context.Context, cookieID, orderID string, userID int64) orderapp.OrderCloseCallResult {
 	if adapter.runtime == nil {
-		return orderapp.PriceAdjustment{Err: errors.New("订单运行时未初始化")}
+		return orderapp.OrderCloseCallResult{Err: errors.New("订单运行时未初始化")}
 	}
 	return adapter.runtime.CloseOrderBySeller(ctx, cookieID, orderID, userID)
 }
@@ -179,6 +179,14 @@ func (adapter OrderRuntimeAdapter) FetchSoldOrders(ctx context.Context, detail *
 		return orderapp.RefreshSoldFetchResult{}, errors.New("订单运行时未初始化")
 	}
 	return adapter.runtime.FetchSoldOrders(ctx, detail)
+}
+
+// FetchSoldOrdersPaged 调用平台已售订单接口并逐页交给 onPage 提交，使取消或超时不丢失已完成页。
+func (adapter OrderRuntimeAdapter) FetchSoldOrdersPaged(ctx context.Context, detail *orderapp.PlatformRuntimeData, onPage orderapp.RefreshSoldPageHandler) (orderapp.RefreshSoldFetchResult, error) {
+	if adapter.runtime == nil {
+		return orderapp.RefreshSoldFetchResult{}, errors.New("订单运行时未初始化")
+	}
+	return adapter.runtime.FetchSoldOrdersPaged(ctx, detail, onPage)
 }
 
 // RefreshChatConversations 委托订单运行时刷新聊天联系人缓存。

@@ -44,15 +44,21 @@ type categoryRecommender interface {
 	RecommendPublishCategory(context.Context, string, string) (mtop.PublishCategory, string, error)
 }
 
+// categoryCandidateRecommender 是可选的 MTOP 候选类目能力；未实现时退回只返回主推荐的单项接口。
+type categoryCandidateRecommender interface {
+	// RecommendPublishCategoryCandidates 根据关键词一次性返回主推荐在首位的候选类目及可能刷新的 Cookie。
+	RecommendPublishCategoryCandidates(context.Context, string, string) ([]mtop.PublishCategory, string, error)
+}
+
 // RecommendCategory 读取账号平台凭证、调用类目推荐并提交响应会话变化。
-func (p *ItemPublishPort) RecommendCategory(ctx context.Context, userID int64, cookieID, keyword string) (itemapp.BatchPreviewCategory, error) {
+func (p *ItemPublishPort) RecommendCategory(ctx context.Context, userID int64, cookieID, keyword string) (itemapp.CategoryRecommendation, error) {
 	if p == nil || p.store == nil || p.store.Cookies == nil {
-		return itemapp.BatchPreviewCategory{}, errors.New("商品发布存储未初始化")
+		return itemapp.CategoryRecommendation{}, errors.New("商品发布存储未初始化")
 	}
 	// recommender 和 ok 表示当前 MTOP 客户端是否支持类目推荐。
 	recommender, ok := p.mtopClient().(categoryRecommender)
 	if !ok {
-		return itemapp.BatchPreviewCategory{}, itemapp.ErrCategoryUnsupported
+		return itemapp.CategoryRecommendation{}, itemapp.ErrCategoryUnsupported
 	}
 	// unlock 保护凭证快照读取，远端调用前会释放该锁。
 	unlock := p.store.LockAccountCredentials(cookieID)
@@ -60,7 +66,7 @@ func (p *ItemPublishPort) RecommendCategory(ctx context.Context, userID int64, c
 	latest, loadErr := p.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
 	if loadErr != nil || latest.UserID != userID || !hasStoredCredential(latest) {
 		unlock()
-		return itemapp.BatchPreviewCategory{}, itemapp.ErrCategoryCredentialChanged
+		return itemapp.CategoryRecommendation{}, itemapp.ErrCategoryCredentialChanged
 	}
 	// requestCtx 和 cancel 控制类目推荐远端调用的最长时间。
 	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -71,34 +77,63 @@ func (p *ItemPublishPort) RecommendCategory(ctx context.Context, userID int64, c
 	initialValue, initialMetadata := latest.Value, latest.MetadataJSON
 	unlock()
 
-	// category、updatedCookies 和 callErr 保存平台推荐结果、刷新 Cookie 与调用错误。
-	category, updatedCookies, callErr := recommender.RecommendPublishCategory(mtopCtx, latest.Value, strings.TrimSpace(keyword))
+	// candidates、updatedCookies 和 callErr 保存平台候选类目、刷新 Cookie 与调用错误。
+	candidates, updatedCookies, callErr := recommendCategoryCandidates(mtopCtx, recommender, latest.Value, strings.TrimSpace(keyword))
 	// runtimeCookie 和 persistErr 保存会话写回后的运行时 Cookie 与错误。
 	runtimeCookie, persistErr := p.persistCategorySession(ctx, userID, cookieID, initialValue, initialMetadata, cookieSession, updatedCookies)
 	if runtimeCookie != "" && p.updateRunningCookie != nil {
 		p.updateRunningCookie(ctx, cookieID, runtimeCookie)
 	}
 	if persistErr != nil {
-		return itemapp.BatchPreviewCategory{}, errors.Join(itemapp.ErrCategoryPersistence, persistErr)
+		return itemapp.CategoryRecommendation{}, errors.Join(itemapp.ErrCategoryPersistence, persistErr)
 	}
 	if callErr != nil {
 		if errors.Is(callErr, mtop.ErrPublishCategoryUnrecognized) {
-			return itemapp.BatchPreviewCategory{}, errors.Join(itemapp.ErrCategoryUnrecognized, callErr)
+			return itemapp.CategoryRecommendation{}, errors.Join(itemapp.ErrCategoryUnrecognized, callErr)
 		}
-		return itemapp.BatchPreviewCategory{}, callErr
+		return itemapp.CategoryRecommendation{}, callErr
 	}
-	return itemapp.BatchPreviewCategory{CatID: category.CatID, CatName: category.CatName, ChannelCatID: category.ChannelCatID, TBCatID: category.TBCatID}, nil
+	// applicationCandidates 保存转换为应用层模型的候选类目，首项即主推荐。
+	applicationCandidates := make([]itemapp.BatchPreviewCategory, 0, len(candidates))
+	// candidate 表示当前待转换的平台候选类目。
+	for _, candidate := range candidates {
+		applicationCandidates = append(applicationCandidates, itemapp.BatchPreviewCategory{CatID: candidate.CatID, CatName: candidate.CatName, ChannelCatID: candidate.ChannelCatID, TBCatID: candidate.TBCatID})
+	}
+	if len(applicationCandidates) == 0 {
+		return itemapp.CategoryRecommendation{}, errors.Join(itemapp.ErrCategoryUnrecognized, mtop.ErrPublishCategoryUnrecognized)
+	}
+	return itemapp.CategoryRecommendation{Category: applicationCandidates[0], Candidates: applicationCandidates}, nil
+}
+
+// recommendCategoryCandidates 优先使用候选类目能力；客户端只支持单项推荐时返回仅含主推荐的列表。
+func recommendCategoryCandidates(ctx context.Context, recommender categoryRecommender, cookies, keyword string) ([]mtop.PublishCategory, string, error) {
+	// candidateRecommender、ok 表示客户端是否实现候选类目能力。
+	if candidateRecommender, ok := recommender.(categoryCandidateRecommender); ok {
+		return candidateRecommender.RecommendPublishCategoryCandidates(ctx, cookies, keyword)
+	}
+	// category、updated、err 保存单项推荐结果、刷新 Cookie 和错误。
+	category, updated, err := recommender.RecommendPublishCategory(ctx, cookies, keyword)
+	if err != nil {
+		return nil, updated, err
+	}
+	return []mtop.PublishCategory{category}, updated, nil
 }
 
 // persistCategorySession 在远端调用后复核凭证并保存完整会话或平面 Cookie。
 func (p *ItemPublishPort) persistCategorySession(ctx context.Context, userID int64, cookieID, initialValue, initialMetadata string, session *mtop.CookieSession, updatedCookies string) (string, error) {
+	return p.persistPlatformSession(ctx, userID, cookieID, initialValue, initialMetadata, session, updatedCookies, itemapp.ErrCategoryCredentialChanged)
+}
+
+// persistPlatformSession 在平台调用后复核账号归属和凭证版本，再保存 Cookie Jar 或平面 Cookie。
+// credentialChanged 是凭证在调用期间变化时返回给调用方的领域错误；updatedCookies 为空表示没有平面 Cookie 需要写回。
+func (p *ItemPublishPort) persistPlatformSession(ctx context.Context, userID int64, cookieID, initialValue, initialMetadata string, session *mtop.CookieSession, updatedCookies string, credentialChanged error) (string, error) {
 	// unlock 保护远端调用完成后的凭证复核与会话写回。
 	unlock := p.store.LockAccountCredentials(cookieID)
 	defer unlock()
 	// latest 和 loadErr 保存远端调用后的凭证视图及读取错误。
 	latest, loadErr := p.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
 	if loadErr != nil || latest.UserID != userID || latest.Value != initialValue || latest.MetadataJSON != initialMetadata {
-		return "", itemapp.ErrCategoryCredentialChanged
+		return "", credentialChanged
 	}
 	// value、valueChanged、handled 和 persistErr 保存会话转换结果及写回错误。
 	value, valueChanged, handled, persistErr := p.persistSession(ctx, latest, session)
@@ -116,6 +151,69 @@ func (p *ItemPublishPort) persistCategorySession(ctx context.Context, userID int
 		return updatedCookies, nil
 	}
 	return "", nil
+}
+
+// DownShelf 在闲鱼平台下架商品，并按账号凭证锁和会话快照规则提交响应 Cookie。
+func (p *ItemPublishPort) DownShelf(ctx context.Context, userID int64, cookieID, itemID string) (itemapp.DownShelfOutcome, error) {
+	if p == nil || p.store == nil || p.store.Cookies == nil {
+		return itemapp.DownShelfOutcome{}, errors.New("商品下架存储未初始化")
+	}
+	// lifecycleClient、ok 保存当前 MTOP 客户端的可选商品生命周期能力。
+	lifecycleClient, ok := p.mtopClient().(mtop.ItemLifecycleClient)
+	if !ok {
+		return itemapp.DownShelfOutcome{}, itemapp.ErrDownShelfUnsupported
+	}
+	// unlock 保护账号凭证快照读取与远端调用后的提交复核。
+	unlock := p.store.LockAccountCredentials(cookieID)
+	// latest、loadErr 保存加锁后读取的平台凭证视图。
+	latest, loadErr := p.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
+	if loadErr != nil || latest.UserID != userID || !hasStoredCredential(latest) {
+		unlock()
+		return itemapp.DownShelfOutcome{}, itemapp.ErrDownShelfCredentialChanged
+	}
+	// requestCtx、cancel 控制单次下架请求及其 Token 续期流程的最长执行时间。
+	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	// mtopCtx、cookieSession 保存带当前凭证快照的平台调用上下文。
+	mtopCtx, cookieSession := withCookieSnapshot(requestCtx, latest)
+	// initialValue、initialMetadata 保存远端调用前的凭证版本，用于提交阶段防止覆盖并发更新。
+	initialValue, initialMetadata := latest.Value, latest.MetadataJSON
+	unlock()
+	// result、callErr 保存平台下架结果和 MTOP 错误。
+	result, callErr := lifecycleClient.DownShelfItem(mtopCtx, latest.Value, itemID)
+	// runtimeCookie、persistErr 保存响应 Cookie 写回后的运行时同步值和持久化错误。
+	runtimeCookie, persistErr := p.persistDownShelfSession(ctx, userID, cookieID, initialValue, initialMetadata, cookieSession, result, callErr)
+	if runtimeCookie != "" && p.updateRunningCookie != nil {
+		p.updateRunningCookie(ctx, cookieID, runtimeCookie)
+	}
+	if callErr != nil {
+		if persistErr != nil {
+			callErr = errors.Join(callErr, fmt.Errorf("保存下架响应 Cookie: %w", persistErr))
+		}
+		if mtop.IsSessionExpiredErr(callErr) {
+			p.recoverExpired(ctx, cookieID, callErr)
+		}
+		return itemapp.DownShelfOutcome{}, callErr
+	}
+	if result == nil || !result.Success {
+		return itemapp.DownShelfOutcome{}, errors.New("闲鱼下架接口未确认成功")
+	}
+	// outcome 明确区分平台下架结果与本地会话写回结果，避免将写回故障伪装成完全成功。
+	outcome := itemapp.DownShelfOutcome{ItemID: itemID, Status: "off_sale", Message: result.Message, PlatformSuccess: true, CookiePersisted: persistErr == nil}
+	if persistErr != nil {
+		return outcome, errors.Join(itemapp.ErrDownShelfSessionPersistence, persistErr)
+	}
+	return outcome, nil
+}
+
+// persistDownShelfSession 在远端调用后复核账号归属和凭证版本，再保存 Cookie Jar 或平面 Cookie。
+func (p *ItemPublishPort) persistDownShelfSession(ctx context.Context, userID int64, cookieID, initialValue, initialMetadata string, session *mtop.CookieSession, result *mtop.AccountTaskResult, callErr error) (string, error) {
+	// updatedCookies 只在调用成功时采用平台响应中的平面 Cookie。
+	updatedCookies := ""
+	if callErr == nil && result != nil {
+		updatedCookies = result.UpdatedCookies
+	}
+	return p.persistPlatformSession(ctx, userID, cookieID, initialValue, initialMetadata, session, updatedCookies, itemapp.ErrDownShelfCredentialChanged)
 }
 
 // Publish 执行单商品平台发布及响应 Cookie 持久化，不向应用层泄露 MTOP 类型。
@@ -162,30 +260,8 @@ func (p *ItemPublishPort) publish(ctx context.Context, input itemapp.PublishInpu
 			ChannelCatID: input.Category.ChannelCatID, TBCatID: input.Category.TBCatID,
 		}
 	}
-	// specs 保存应用层规格转换后的平台规格维度；skuRows 保存规格组合的价格库存。
-	specs := make([]mtop.PublishSpec, 0, len(input.Specs))
-	// spec 表示当前待转换的规格维度。
-	for _, spec := range input.Specs {
-		// values 保存当前规格维度的规格值及其图片索引。
-		values := make([]mtop.PublishSpecValue, 0, len(spec.Values))
-		// value 表示当前规格维度中的一个可选值。
-		for _, value := range spec.Values {
-			values = append(values, mtop.PublishSpecValue{Value: value.Value, ImageIndex: value.ImageIndex})
-		}
-		specs = append(specs, mtop.PublishSpec{PropertyName: spec.PropertyName, SupportImage: spec.SupportImage, Values: values})
-	}
-	// skuRows 保存应用层 SKU 组合转换后的平台 SKU 结构。
-	skuRows := make([]mtop.PublishSKU, 0, len(input.SKUs))
-	// sku 表示当前待转换的 SKU 组合。
-	for _, sku := range input.SKUs {
-		// properties 保存当前 SKU 的规格名称和值对。
-		properties := make([]mtop.PublishSKUProperty, 0, len(sku.PropertyList))
-		// property 表示当前 SKU 中的一组规格名称和值。
-		for _, property := range sku.PropertyList {
-			properties = append(properties, mtop.PublishSKUProperty{PropertyText: property.PropertyText, ValueText: property.ValueText})
-		}
-		skuRows = append(skuRows, mtop.PublishSKU{PriceCents: sku.PriceCents, Quantity: sku.Quantity, PropertyList: properties})
-	}
+	// specs、skuRows 保存应用层规格转换后的平台规格维度与规格组合的价格库存。
+	specs, skuRows := mtopSpecsFromApplication(input.Specs, input.SKUs)
 	// specImages 保存规格值图片转换后的平台图片请求。
 	specImages := make([]mtop.PublishImage, 0, len(input.SpecImages))
 	// image 表示当前待转换的规格值图片。
@@ -344,4 +420,5 @@ func (p *ItemPublishPort) recoverExpired(ctx context.Context, cookieID string, e
 
 // 确保发布端口和仓储实现覆盖应用层定义的最小接口。
 var _ itemapp.PublishPort = (*ItemPublishPort)(nil)
+var _ itemapp.PlatformLifecyclePort = (*ItemPublishPort)(nil)
 var _ itemapp.ItemRepository = (*ItemPublishRepository)(nil)

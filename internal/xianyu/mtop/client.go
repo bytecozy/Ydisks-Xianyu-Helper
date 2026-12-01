@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -41,6 +42,9 @@ const UserPageNavAPI = "https://h5api.m.goofish.com/h5/mtop.idle.web.user.page.n
 // ItemListAPI 是卖家商品列表端点。
 const ItemListAPI = "https://h5api.m.goofish.com/h5/mtop.idle.web.xyh.item.list/1.0/"
 
+// DownShelfItemAPI 是闲鱼 PC 卖家态商品下架端点；只执行下架，不删除平台商品。
+const DownShelfItemAPI = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.item.downshelf/2.0/"
+
 // ChatItemSearchAPI 是个人会话中查询对方或当前账号在售商品的端点。
 const ChatItemSearchAPI = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.tool.item.search/1.0/"
 
@@ -67,6 +71,20 @@ type Client interface {
 	RefreshTokenWithDeviceIDContext(ctx context.Context, cookiesStr, deviceID string) (*RefreshResult, error)
 }
 
+// ItemLifecycleClient 是商品上/下架等生命周期写操作的可选扩展接口，避免扩大所有 MTOP 客户端替身的基础契约。
+type ItemLifecycleClient interface {
+	// DownShelfItem 将当前账号名下的指定商品下架，不执行平台删除。
+	DownShelfItem(context.Context, string, string) (*AccountTaskResult, error)
+}
+
+// ItemStockClient 是商品库存读取与修改的可选扩展接口，避免扩大所有 MTOP 客户端替身的基础契约。
+type ItemStockClient interface {
+	// FetchItemEditDetail 读取商品的 PC 编辑详情（库存视图），一次调用一次业务请求。
+	FetchItemEditDetail(ctx context.Context, cookiesStr, itemID string) (*ItemEditDetail, error)
+	// EditItemStock 以最新详情为底只修改库存并全量提交，固定最多两次平台请求。
+	EditItemStock(ctx context.Context, cookiesStr string, req ItemStockEditRequest) (*ItemStockEditResult, error)
+}
+
 // ClientImpl 是 Client 接口的 HTTP 实现。零值可用；HTTP 超时默认 30s。
 // 仍导出 HTTPClient/TokenURL 等字段以便调用方覆盖（如测试注入 RoundTripper）。
 // ClientImpl 用于本次流程后续判断的ClientImpl
@@ -82,17 +100,25 @@ type ClientImpl struct {
 	// AdjustPriceURL 覆盖订单改价端点，仅供测试注入本地 HTTP 服务。
 	AdjustPriceURL string
 	// CloseOrderURL 覆盖卖家关闭订单端点，仅供测试注入本地 HTTP 服务。
-	CloseOrderURL       string
-	OrderDetailURL      string
-	SoldOrdersURL       string
-	LoginUserURL        string
-	RateCreateURL       string
-	RateListURL         string
-	PolishItemURL       string
+	CloseOrderURL  string
+	OrderDetailURL string
+	SoldOrdersURL  string
+	LoginUserURL   string
+	RateCreateURL  string
+	RateListURL    string
+	PolishItemURL  string
+	// DownShelfItemURL 允许测试将商品下架请求指向本地 HTTP 服务；生产空值使用闲鱼 PC 下架端点。
+	DownShelfItemURL string
+	// ItemEditDetailURL 允许测试将商品编辑详情读取指向本地 HTTP 服务；生产空值使用闲鱼 PC editDetail 端点。
+	ItemEditDetailURL string
+	// ItemEditURL 允许测试将商品编辑提交指向本地 HTTP 服务；生产空值使用闲鱼 PC edit 端点。
+	ItemEditURL         string
 	PolishItemBackupURL string
 	ChatUserQueryURL    string
 	// ChatItemSearchURL 允许测试将聊天商品查询指向本地 HTTP 服务；生产空值使用官方端点。
 	ChatItemSearchURL string
+	// Pacer 是账号级请求节拍器；为空时使用进程共享的默认节拍器，测试可注入确定性实现。
+	Pacer *Pacer
 }
 
 // httpClient 返回带统一请求/响应日志的 HTTP 客户端副本。统一放在传输层，
@@ -106,8 +132,12 @@ func (c *ClientImpl) httpClient() *http.Client {
 func (c *ClientImpl) httpClientWithTimeout(defaultTimeout time.Duration) *http.Client {
 	// hc 用于本次流程后续判断的hc
 	hc := c.HTTPClient
+	// roundTripTimeout 是交给节流传输层的单次往返超时；内置客户端不再设置整体 Timeout，
+	// 否则账号级节流排队时间会被计入超时，排队中的请求会在尚未发出时失败。
+	roundTripTimeout := time.Duration(0)
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultTimeout}
+		hc = &http.Client{}
+		roundTripTimeout = defaultTimeout
 	}
 	// clone 用于本次流程后续判断的clone
 	clone := *hc
@@ -116,56 +146,8 @@ func (c *ClientImpl) httpClientWithTimeout(defaultTimeout time.Duration) *http.C
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	clone.Transport = loggingTransport{base: transport, logger: c.Logger}
+	clone.Transport = c.pacedTransport(loggingTransport{base: transport, logger: c.Logger}, roundTripTimeout)
 	return &clone
-}
-
-// logInfo 记录不包含 Cookie、签名和响应正文的 MTOP 诊断信息；未注入日志器时沿用进程默认日志器。
-func (c *ClientImpl) logInfo(message string, args ...any) {
-	// logger 保存当前客户端实际使用的安全日志器。
-	logger := c.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Info(message, args...)
-}
-
-// loggingTransport 用于本次流程后续判断的loggingTransport
-type loggingTransport struct {
-	base   http.RoundTripper
-	logger *slog.Logger
-}
-
-// RoundTrip 封装RoundTrip业务协调。
-func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// logger 用于本次流程后续判断的logger
-	logger := t.logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	// started 用于本次流程后续判断的started
-	started := time.Now()
-	logger.Debug("MTOP 请求开始", "method", req.Method, "path", req.URL.Path)
-	// resp、err 用于本次流程后续判断的resp、err
-	resp, err := t.base.RoundTrip(req)
-	// attrs 用于本次流程后续判断的attrs
-	attrs := []any{"method", req.Method, "path", req.URL.Path, "duration", time.Since(started).Round(time.Millisecond)}
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			logger.Debug("MTOP 请求取消", append(attrs, "err", err)...)
-		} else {
-			logger.Warn("MTOP 请求失败", append(attrs, "err", err)...)
-		}
-		return nil, err
-	}
-	// responseAttrs 用于本次流程后续判断的响应Attrs
-	responseAttrs := append(attrs, "status", resp.StatusCode, "content_length", resp.ContentLength)
-	if resp.StatusCode >= http.StatusBadRequest {
-		logger.Warn("MTOP HTTP 响应异常", responseAttrs...)
-	} else {
-		logger.Debug("MTOP 响应收到", responseAttrs...)
-	}
-	return resp, nil
 }
 
 // NewClient 构造纯 Go HTTP 的 MTOP 客户端。Chromium 只用于读取本机指纹
@@ -431,17 +413,32 @@ func (c *ClientImpl) mtopResponseFailureWithCause(api string, status int, ret []
 	if logger == nil {
 		logger = slog.Default()
 	}
-	logger.Error("MTOP 响应失败", "api", api, "category", string(kind), "http_status", status, "ret", formatMTopRet(ret), "detail", sanitizeMTopText(detail))
+	logger.Error("MTOP 响应失败", "log_source", "mtop", "api", api, "category", string(kind), "http_status", status, "ret", formatMTopRet(ret), "detail", sanitizeMTopText(detail))
 	return failure
 }
 
-// isMTopBusinessRet 判断 ret 是否用 FAIL_BIZ 前缀明确声明平台普通业务结果。
+// mtopDefiniteRejectionCodes 是不带 FAIL_BIZ 前缀、但同样表示平台已明确拒绝且未执行请求的返回码（大写形式）。
+// HIT_SENSITIVE_WORD 是请求内容（如确认发货的 tradeText、商品文案）命中平台敏感词审核，请求被原样拒绝，订单或商品状态不变（#113）。
+// ORDER_ALREADY_DELIVERY 是确认发货时平台回答“订单已发货”，本次请求没有再次执行发货；调用方据此按幂等成功收口，
+// 若归为系统错误会被当作“结果未知”转人工核对，使幂等分支永远不可达。
+// 只能加入经平台确认不会产生副作用的拒绝码；网关、限流、风控和未知系统错误不得加入。
+var mtopDefiniteRejectionCodes = []string{"HIT_SENSITIVE_WORD", "ORDER_ALREADY_DELIVERY"}
+
+// isMTopBusinessRet 判断 ret 是否明确声明平台普通业务结果：FAIL_BIZ 前缀，或 mtopDefiniteRejectionCodes 中的确定拒绝码。
 // 只有明确业务码可以进入终态业务语义；网关和未知 FAIL_SYS 错误仍保持 HTTP 或系统错误分类。
 func isMTopBusinessRet(ret []string) bool {
 	// value 表示当前待判断的 MTOP 返回标记。
 	for _, value := range ret {
-		if strings.Contains(strings.ToUpper(value), "FAIL_BIZ_") {
+		// upper 是大小写归一后的返回标记，平台大小写不稳定时仍能识别。
+		upper := strings.ToUpper(value)
+		if strings.Contains(upper, "FAIL_BIZ_") {
 			return true
+		}
+		// code 表示当前比较的确定拒绝码；返回标记形如 "CODE::说明"，按前缀匹配避免误伤说明文字中的子串。
+		for _, code := range mtopDefiniteRejectionCodes {
+			if strings.HasPrefix(upper, code+"::") || upper == code {
+				return true
+			}
 		}
 	}
 	return false
@@ -658,7 +655,7 @@ func mtopString(v any) string {
 	case string:
 		return x
 	case float64:
-		return strconv.FormatInt(int64(x), 10)
+		return mtopFloatString(x)
 	case int:
 		return strconv.Itoa(x)
 	case json.Number:
@@ -666,6 +663,18 @@ func mtopString(v any) string {
 	default:
 		return ""
 	}
+}
+
+// mtopFloatString 把 JSON 数字（float64）转成十进制文本：整数保持原有的整数文本，带小数的值（如金额 92.5）保留小数，
+// 不再截断为整数；NaN 与无穷大不是合法平台数值，返回空串。
+func mtopFloatString(value float64) string {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return ""
+	}
+	if value == math.Trunc(value) && math.Abs(value) < 9e18 {
+		return strconv.FormatInt(int64(value), 10)
+	}
+	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
 // mtopInt 封装mtopInt业务协调。

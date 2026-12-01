@@ -55,6 +55,9 @@ describe('Rules feature interaction state',
     () => {
     expect(selectRulesTab('reply')).toBe('reply');
     expect(selectRulesTab('default')).toBe('default');
+    expect(selectRulesTab('greeting')).toBe('greeting');
+    expect(selectRulesTab('agent')).toBe('agent');
+    expect(selectRulesTab('logs')).toBe('logs');
     expect(selectRulesTab('unknown')).toBe('automation');
     });
   });

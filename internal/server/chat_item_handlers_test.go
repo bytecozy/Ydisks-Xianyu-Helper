@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,6 +80,7 @@ func TestChatItemHandlersMapUnifiedErrors(t *testing.T) {
 		{name: "sender unavailable", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendingUnavailable: true}, wantStatus: http.StatusServiceUnavailable, wantCode: "chat_item_sending_unavailable"},
 		{name: "uncertain send", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendErr: chatapp.ErrSendUncertain, outgoing: failedMessage}, wantStatus: http.StatusBadGateway, wantCode: "chat_item_card_send_uncertain"},
 		{name: "platform send failed", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendErr: chatapp.ErrSend, outgoing: failedMessage}, wantStatus: http.StatusBadGateway, wantCode: "chat_item_card_send_failed"},
+		{name: "platform send rejected with reason", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendErr: fmt.Errorf("%w: %w", chatapp.ErrSend, &chatapp.PlatformSendError{Reason: "闲鱼走神了，您稍后再试～", MoreInfo: "ILLEGAL_ITEM||商品不存在或者不在线"}), outgoing: failedMessage}, wantStatus: http.StatusBadGateway, wantCode: "chat_item_card_send_failed"},
 		{name: "unexpected send failed", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendErr: errors.New("unexpected send error")}, wantStatus: http.StatusBadGateway, wantCode: "chat_item_card_send_failed"},
 		{name: "pending save failed", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendErr: chatapp.ErrChatItemCreate}, wantStatus: http.StatusInternalServerError, wantCode: "chat_item_message_save_failed"},
 		{name: "status save failed", method: http.MethodPost, path: "/api/v1/chat/item-cards", body: validItemBody, port: &chatItemHandlerPort{sendErr: chatapp.ErrStatusSave, outgoing: failedMessage}, wantStatus: http.StatusInternalServerError, wantCode: "chat_send_status_save_failed"},
@@ -102,12 +104,19 @@ func TestChatItemHandlersMapUnifiedErrors(t *testing.T) {
 			var payload struct {
 				// Code 是稳定机器错误代码。
 				Code string `json:"code"`
-				// Details 保存平台发送失败时附带的本地消息。
+				// Message 是面向调用方的错误说明。
+				Message string `json:"message"`
+				// Details 保存平台发送失败时附带的本地消息及拒绝原因。
 				Details map[string]any `json:"details"`
 			}
 			// decodeErr 表示统一错误响应是否能按最小测试结构解析。
 			if decodeErr := json.Unmarshal(recorder.Body.Bytes(), &payload); decodeErr != nil || payload.Code != testCase.wantCode {
 				t.Fatalf("payload=%+v err=%v body=%s", payload, decodeErr, recorder.Body.String())
+			}
+			if wantReason, wantMoreInfo := chatapp.SendFailureDetails(testCase.port.sendErr); wantReason != "" || wantMoreInfo != "" {
+				if payload.Message != wantReason || payload.Details["reason"] != wantReason || payload.Details["more_info"] != wantMoreInfo {
+					t.Fatalf("rejection details mismatch: payload=%+v", payload)
+				}
 			}
 			if testCase.port.outgoing != nil && payload.Details["outgoing_message"] == nil {
 				t.Fatalf("平台发送失败缺少 outgoing_message: %s", recorder.Body.String())

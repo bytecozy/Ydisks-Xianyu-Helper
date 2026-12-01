@@ -17,29 +17,55 @@ type CloseOrderRequest struct {
 	OrderID string
 }
 
+// OrderCloseCallResult 描述平台关闭订单调用结果和账号凭证变化。
+type OrderCloseCallResult struct {
+	// Success 表示平台是否确认关闭订单。
+	Success bool
+	// Uncertain 表示平台调用结果不确定，调用方不得自动重试。
+	Uncertain bool
+	// Messages 是平台返回的业务提示列表。
+	Messages []string
+	// RuntimeCookie 是需要同步到运行时的最新 Cookie。
+	RuntimeCookie string
+	// RuntimeCookieChanged 表示 RuntimeCookie 是否有变化。
+	RuntimeCookieChanged bool
+	// Err 是平台调用或会话处理错误。
+	Err error
+}
+
+// CloseOrderResult 描述卖家关闭订单用例的结果。
+type CloseOrderResult struct {
+	// OrderID 是订单标识。
+	OrderID string
+	// Status 是结果状态：succeeded、failed、uncertain、not_closable、not_found、forbidden。
+	Status string
+	// Message 是面向调用方的结果说明。
+	Message string
+}
+
 // OrderCloser 是订单运行时可选实现的卖家关闭订单能力。
 type OrderCloser interface {
-	// CloseOrderBySeller 调用平台由卖家关闭订单；结果沿用改价的成功/不确定/失败约定。
-	CloseOrderBySeller(ctx context.Context, cookieID, orderID string, userID int64) PriceAdjustment
+	// CloseOrderBySeller 调用平台由卖家关闭订单。
+	CloseOrderBySeller(ctx context.Context, cookieID, orderID string, userID int64) OrderCloseCallResult
 }
 
 // CloseOrder 关闭当前用户账号下一笔待付款（processing）或已付款待发货（pending_ship）的订单；已付款的由平台原路退款。
 // 只请求平台一次，结果不确定时不重试。Status 为 succeeded、failed、uncertain、not_closable（本地状态不可关闭，未请求平台）、
 // not_found、forbidden。
-func (s *ManualShipService) CloseOrder(ctx context.Context, request CloseOrderRequest) (AdjustPriceResult, error) {
+func (s *ManualShipService) CloseOrder(ctx context.Context, request CloseOrderRequest) (CloseOrderResult, error) {
 	if s == nil || s.repository == nil || s.runtime == nil {
-		return AdjustPriceResult{}, errors.New("关闭订单依赖未初始化")
+		return CloseOrderResult{}, errors.New("关闭订单依赖未初始化")
 	}
 	// closer 是运行时的关闭订单能力；未装配时由 HTTP 层返回 503。
 	closer, ok := s.runtime.(OrderCloser)
 	if !ok || !s.runtime.MTopAvailable() {
-		return AdjustPriceResult{}, ErrOrderCloseUnavailable
+		return CloseOrderResult{}, ErrOrderCloseUnavailable
 	}
 	orderID := strings.TrimSpace(request.OrderID)
-	result := AdjustPriceResult{OrderID: orderID}
+	result := CloseOrderResult{OrderID: orderID}
 	ownedCookieIDs, err := s.repository.ListOwnedIDs(ctx, request.UserID)
 	if err != nil {
-		return AdjustPriceResult{}, err
+		return CloseOrderResult{}, err
 	}
 	order, getErr := s.repository.GetOrder(ctx, orderID)
 	if getErr != nil || order == nil {

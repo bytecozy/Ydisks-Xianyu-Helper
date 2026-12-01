@@ -138,9 +138,15 @@ func (e *automationActionExecutor) executeActionWithProof(ctx context.Context, t
 	case ActionSendTemplate:
 		// result 保存模板消息已发送数量和按实际发送顺序拼接的确认发货凭证。
 		return e.sendTemplate(ctx, task, action)
-	case ActionSendText:
-		// text 是渲染后的文字动作内容。
+	case ActionSendText, ActionSendReviewCopy:
+		// text 是渲染后的文字动作内容；好评文案动作使用运行开始前已确定的文案，不再次渲染。
 		text := renderTemplate(action.MessageTemplate, task)
+		if action.ActionType == ActionSendReviewCopy {
+			text = rawReviewCopy(task)
+			if strings.TrimSpace(text) == "" {
+				return actionExecutionResult{}, fmt.Errorf("%w: 好评文案尚未确定", ErrMessageNotSent)
+			}
+		}
 		if strings.TrimSpace(text) == "" {
 			return actionExecutionResult{}, nil
 		}
@@ -166,7 +172,8 @@ func (e *automationActionExecutor) confirmShipment(ctx context.Context, task Tas
 	return e.confirmShipmentWithProof(ctx, task, shipmentDeliveryProof{})
 }
 
-// confirmShipmentWithProof 使用已成功投递的凭证确认订单发货；会话恢复重试沿用同一份短暂凭证。
+// confirmShipmentWithProof 按账号确认发货凭证设置（卡密/模板全文、固定文字或不携带）从已投递凭证得出提交内容并确认订单发货；
+// 会话恢复重试沿用同一份提交内容，proof 本身不被修改。
 func (e *automationActionExecutor) confirmShipmentWithProof(ctx context.Context, task Task, proof shipmentDeliveryProof) error {
 	// executionErr 在平台副作用前拒绝已取消或失去数据库执行权的旧动作。
 	if executionErr := checkRunExecution(ctx); executionErr != nil {
@@ -184,7 +191,12 @@ func (e *automationActionExecutor) confirmShipmentWithProof(ctx context.Context,
 	if !enabled && !task.ForceConfirmShipment {
 		return nil
 	}
-	return e.confirmShipmentAttempt(ctx, task, proof, true)
+	// proofSetting 是账号确认发货凭证设置；settingErr 表示读取失败，此时尚未调用平台，按未执行返回。
+	proofSetting, settingErr := e.store.Cookies.GetConsignProofSetting(ctx, task.AccountID)
+	if settingErr != nil {
+		return fmt.Errorf("读取确认发货凭证设置: %w", settingErr)
+	}
+	return e.confirmShipmentAttempt(ctx, task, resolveConsignProof(proofSetting, proof), true)
 }
 
 // confirmShipmentAttempt 使用凭证快照调用 Consign，并以指纹条件写回 Cookie；远端成功但订单事实落库失败时创建可重试补偿记录。
@@ -400,7 +412,9 @@ func (e *automationActionExecutor) adjustOrderPriceAttempt(ctx context.Context, 
 		return failure
 	}
 	if len(persistenceErrs) > 0 {
-		return uncertainAction(fmt.Errorf("闲鱼已完成订单改价，但响应凭证保存失败: %w", errors.Join(persistenceErrs...)))
+		// 平台已明确返回改价成功，响应 Cookie 未写回只影响本地凭证，不改变已完成的改价；
+		// 判为结果未知会让运行进入人工核对，却无任何订单侧风险。
+		e.logger.Warn("订单改价已成功，但响应 Cookie 未写回，按成功处理", "account", task.AccountID, "order_id", task.OrderID, "err", errors.Join(persistenceErrs...))
 	}
 	return nil
 }
@@ -624,6 +638,31 @@ func (e *automationActionExecutor) sendImage(ctx context.Context, task Task, ima
 	return sender.SendImage(ctx, task.ChatID, task.BuyerID, imageURL, cardID, 0, 0)
 }
 
+// sendLibraryImage 向账号在线发送器发送图片库图片，并标记关联卡密组；cardID 为 0 表示不关联卡密组。
+func (e *automationActionExecutor) sendLibraryImage(ctx context.Context, task Task, imageID, cardID int64) error {
+	// executionErr 在平台副作用前拒绝已取消或失去数据库执行权的旧动作。
+	if executionErr := checkRunExecution(ctx); executionErr != nil {
+		return fmt.Errorf("%w: %w", ErrMessageNotSent, executionErr)
+	}
+	if task.ChatID == "" || task.BuyerID == "" {
+		return fmt.Errorf("%w: 发送图片缺少 chat_id 或 buyer_id", ErrMessageNotSent)
+	}
+	if e.senders == nil {
+		return fmt.Errorf("%w: 账号发送器未初始化", ErrMessageNotSent)
+	}
+	// sender、senderOK 分别是当前账号的在线发送器及其可用标记，账号离线时必须返回确定未发送错误。
+	sender, senderOK := e.senders.Sender(task.AccountID)
+	if !senderOK {
+		return fmt.Errorf("%w: 账号未在线，无法发送自动化图片", ErrMessageNotSent)
+	}
+	// librarySender、supported 保存发送器是否支持图片库图片。
+	librarySender, supported := sender.(LibraryImageSender)
+	if !supported {
+		return fmt.Errorf("%w: 当前发送器不支持图片库图片", ErrMessageNotSent)
+	}
+	return librarySender.SendLibraryImage(ctx, task.ChatID, task.BuyerID, imageID, cardID)
+}
+
 // cardContent 读取卡密组内容并拒绝不支持的卡密类型。
 func (e *automationActionExecutor) cardContent(_ context.Context, card *db.CardFull) (text, imageURL string, err error) {
 	switch card.Type {
@@ -636,7 +675,7 @@ func (e *automationActionExecutor) cardContent(_ context.Context, card *db.CardF
 		return "", "", fmt.Errorf("data 卡密必须通过 sendDataCard 发送")
 	case "image":
 		if strings.TrimSpace(card.ImageURL) == "" {
-			return "", "", fmt.Errorf("图片卡密组缺少图片 URL")
+			return "", "", fmt.Errorf("图片卡密组缺少图片 URL 或图片库图片")
 		}
 		return "", card.ImageURL, nil
 	case "api":

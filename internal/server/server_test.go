@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 
 	"xianyu-go/internal/account"
 	"xianyu-go/internal/adapter"
+	accountapp "xianyu-go/internal/application/account"
+	apikeyapp "xianyu-go/internal/application/apikey"
 	lifecycleapp "xianyu-go/internal/application/lifecycle"
 	orderapp "xianyu-go/internal/application/orders"
 	"xianyu-go/internal/auth"
@@ -21,26 +24,34 @@ import (
 	"xianyu-go/internal/composition"
 	"xianyu-go/internal/db"
 	"xianyu-go/internal/engine"
+	"xianyu-go/internal/logging"
 	"xianyu-go/internal/notify"
 	"xianyu-go/internal/xianyu/mtop"
 )
 
 func newTestServer(t *testing.T) (*Server, *db.Store, func()) { // newTestServer 构造已完成迁移且带固定管理员数据的 HTTP 测试服务器。
 	t.Helper()
+	return newTestServerWithCenter(t, nil)
+}
+
+// newTestServerWithCenter 与 newTestServer 相同，但可注入自动化中心；buildCenter 为 nil 时不启用账号任务执行器。
+func newTestServerWithCenter(t *testing.T, buildCenter func(*db.Store) *automation.Center) (*Server, *db.Store, func()) {
+	t.Helper()
 	dbPath := serverTestDatabasePath(t)      // dbPath 是已完成迁移且仅供当前测试使用的 SQLite 文件路径。
 	d, err := openServerTestDatabase(dbPath) // d 是当前测试连接；err 表示打开独立副本失败的原因。
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	// store 是当前测试数据库的 repository 聚合入口。
-	store := db.NewStore(d, db.DialectSQLite)
-	// 管理员和测试账号已经在共享 SQLite 模板中预置，避免每个测试重复执行 bcrypt。
-	// 一个账号的 cookie 夹具由模板初始化阶段写入当前测试副本。
-	// admin 账户的查询由各测试通过登录接口按需验证。
-	// 当前测试副本保持模板中的固定账号数据不变。
-	// 具体测试可以在自己的请求流程中修改这些副本数据。
+	return newTestServerOnStore(t, d, db.DialectSQLite, buildCenter)
+}
 
-	// mgr 是使用空处理器的测试账号管理器。
+// newTestServerOnStore 在已迁移并写入基础数据的连接上装配测试服务器；返回的清理函数关闭连接。
+func newTestServerOnStore(t *testing.T, d *sql.DB, dialect db.Dialect, buildCenter func(*db.Store) *automation.Center) (*Server, *db.Store, func()) {
+	t.Helper()
+	// store 是按连接方言构造的仓储聚合。
+	store := db.NewStore(d, dialect)
+
+	// mgr 是不启动任何账号运行时的账号管理器。
 	mgr := account.NewManager(store, noopHandler{}, nil)
 	// srv 是未启用聊天服务的基础测试 HTTP 服务。
 	// orderDependencies 保存订单应用服务专用的测试装配能力，确保 Server 不从通用容器回退读取订单依赖。
@@ -79,13 +90,22 @@ func newTestServer(t *testing.T) (*Server, *db.Store, func()) { // newTestServer
 	if chatDependencies == nil || systemDependencies == nil || databaseHealth == nil || adminSettingsDependencies == nil {
 		t.Fatal("显式 Server 依赖构造失败")
 	}
+	// autoCenter 是调用方注入的自动化中心；默认不启用。
+	var autoCenter *automation.Center
+	// taskRunner 是账号任务手动执行端口。
+	taskRunner := adapter.NewAccountTaskRunner(nil)
+	if buildCenter != nil {
+		autoCenter = buildCenter(store)
+		taskRunner = adapter.NewAccountTaskRunner(autoCenter)
+	}
 	// transportApplications 是测试组合根构造的 transport-facing 应用服务集合。
 	transportApplications, transportApplicationsErr := adapter.NewTransportApplicationServices(adapter.TransportApplicationServiceOptions{
 		AutomationDependencies:    automationDependencies,
 		MiscDependencies:          miscDependencies,
 		AdminSettingsDependencies: adminSettingsDependencies,
-		AccountTaskRunner:         adapter.NewAccountTaskRunner(nil),
+		AccountTaskRunner:         taskRunner,
 		ModelClient:               adapter.NewAIModelClient(),
+		RuntimeLogSource:          adapter.NewRuntimeLogSource(logging.CurrentRuntimeBuffer()),
 	})
 	if transportApplicationsErr != nil {
 		t.Fatalf("NewTransportApplicationServices: %v", transportApplicationsErr)
@@ -100,7 +120,7 @@ func newTestServer(t *testing.T) (*Server, *db.Store, func()) { // newTestServer
 	// authentication 保存测试 HTTP 会话中间件需要的认证服务。
 	authentication := &auth.Service{Store: store}
 	// srv、err 保存测试 HTTP 服务构造结果及失败原因。
-	srv, err := newTestServerFromComposition(authentication, mgr, nil, nil, nil, orderDependencies, accountDependencies, itemDependencies, chatDependencies, automationDependencies, transportApplications, platformDependencies, databaseHealth, orderReconciliationRecovery)
+	srv, err := newTestServerFromComposition(authentication, mgr, autoCenter, nil, nil, orderDependencies, accountDependencies, itemDependencies, chatDependencies, automationDependencies, transportApplications, platformDependencies, databaseHealth, orderReconciliationRecovery)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -193,6 +213,7 @@ func newUninitializedTestServer(t *testing.T) (*Server, *db.Store, func()) {
 		AdminSettingsDependencies: adminSettingsDependencies,
 		AccountTaskRunner:         adapter.NewAccountTaskRunner(nil),
 		ModelClient:               adapter.NewAIModelClient(),
+		RuntimeLogSource:          adapter.NewRuntimeLogSource(logging.CurrentRuntimeBuffer()),
 	})
 	if transportApplicationsErr != nil {
 		t.Fatalf("NewTransportApplicationServices: %v", transportApplicationsErr)
@@ -237,7 +258,10 @@ func newTestServerFromComposition(authentication *auth.Service, manager *account
 	})
 	// applicationsErr 表示测试组合根装配应用服务失败的原因。
 	var applicationsErr error
+	// pendingVerifications 与生产组合根一样由外部创建并注入，测试可通过它预置“续期被要求安全验证”的账号。
+	pendingVerifications := accountapp.NewPendingVerificationRegistry()
 	applications, applicationsErr = composition.New(composition.Dependencies{
+		PendingVerifications:        pendingVerifications,
 		OrderDependencies:           orderDependencies,
 		AccountDependencies:         accountDependencies,
 		ItemDependencies:            itemDependencies,
@@ -268,6 +292,7 @@ func newTestServerFromComposition(authentication *auth.Service, manager *account
 	}
 	registerTestAccountManager(server, manager)
 	registerTestPlatform(server, testPlatform)
+	registerTestVerificationRegistry(server, pendingVerifications)
 	registerTestBatchLifecycle(server, applications.LifecycleComponents())
 	registerTestOrderServices(server, applications.TransportPorts().Orders)
 	return server, nil
@@ -358,21 +383,23 @@ func (adapter testSessionRecoveryAdapter) Recover(ctx context.Context, accountID
 func testServerDependencies(authentication *auth.Service, databaseHealth DatabaseHealthPort, services *composition.Services, sessionRecovery adapter.SessionRecoveryHandler) Dependencies {
 	// ports 是测试组合根投影的完整 transport Port 集合。
 	ports := services.TransportPorts()
+	// apiAccessTokens 是测试服务器使用的 SQLite 访问令牌管理用例。
+	apiAccessTokens, _ := apikeyapp.NewService(adapter.NewAPIAccessTokenRepository(authentication.Store.APIAccessTokens))
 	return Dependencies{Auth: authentication, Addr: ":0", DatabaseHealth: databaseHealth, Applications: NewApplicationPorts(ApplicationPortsInput{
 		Orders: testOrdersTransport{services: ports.Orders}, OrderRefreshJobs: testOrderRefreshJobsTransport{service: ports.OrderRefreshJobs}, ItemSinglePublish: ports.ItemSinglePublish,
 		ItemBatchPreview: ports.ItemBatchPreview, ItemBatchManagement: ports.ItemBatchManagement, ItemCategoryRecommendation: ports.ItemCategoryRecommendation,
 		ItemBatchPreviewPersistence: ports.ItemBatchPreviewPersistence, ItemBatchLocalPublish: ports.ItemBatchLocalPublish,
-		ItemSync: ports.ItemSync, ItemCatalog: ports.ItemCatalog, ItemCatalogMutation: ports.ItemCatalogMutation, ItemAISettings: ports.ItemAISettings,
+		ItemSync: ports.ItemSync, ItemCatalog: ports.ItemCatalog, ItemCatalogMutation: ports.ItemCatalogMutation, ItemPlatformLifecycle: ports.ItemPlatformLifecycle, ItemStock: ports.ItemStock, ItemAISettings: ports.ItemAISettings,
 		AccountLogin: testAccountLoginAdapter{service: ports.AccountLogin}, QRLogin: testQRLoginAdapter{service: ports.QRLogin},
 		SessionRecovery: testSessionRecoveryAdapter{handler: sessionRecovery}, PlatformCredentials: ports.PlatformCredentials,
 		Authentication: ports.Authentication, LoginAudit: ports.LoginAudit, PasswordLogin: ports.PasswordLogin, AccountDelete: ports.AccountDelete,
-		AccountProfile: ports.AccountProfile, AccountLongLogin: ports.AccountLongLogin, AccountSettings: ports.AccountSettings,
+		AccountProfile: ports.AccountProfile, AccountLongLogin: ports.AccountLongLogin, CredentialVerification: ports.CredentialVerification, AccountSettings: ports.AccountSettings,
 		AccountRuntime: ports.AccountRuntime, AccountSummaries: ports.AccountSummaries, AccountTasks: ports.AccountTasks, Chat: ports.Chat,
 		UncertainNotifications: ports.UncertainNotifications, NotificationChannels: ports.NotificationChannels, Analytics: ports.Analytics,
-		AutomationIssues: ports.AutomationIssues, AutomationRules: ports.AutomationRules, Cards: ports.Cards,
+		AutomationIssues: ports.AutomationIssues, AutomationAudit: ports.AutomationAudit, AutomationRules: ports.AutomationRules, Cards: ports.Cards,
 		DeliveryTemplates:      ports.DeliveryTemplates,
-		PublishAutomationRules: ports.PublishAutomationRules, DefaultReplies: ports.DefaultReplies, Keywords: ports.Keywords,
-		Settings: ports.Settings, Admin: ports.Admin,
+		PublishAutomationRules: ports.PublishAutomationRules, DefaultReplies: ports.DefaultReplies, ItemGreetings: ports.ItemGreetings, AgentReplies: ports.AgentReplies, Library: ports.Library, Keywords: ports.Keywords,
+		Settings: ports.Settings, Admin: ports.Admin, RuntimeLogs: ports.RuntimeLogs, APIAccessTokens: apiAccessTokens,
 	})}
 }
 
