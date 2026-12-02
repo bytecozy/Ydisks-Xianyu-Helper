@@ -281,6 +281,128 @@ func (r *OrderRuntime) CloseOrderBySeller(ctx context.Context, cookieID, orderID
 	return result
 }
 
+// orderRefundMTop 是 MTOP 客户端可选实现的卖家退款列表与同意退款能力。
+type orderRefundMTop interface {
+	FetchRefundListPageContext(ctx context.Context, cookiesStr string, pageNumber, pageSize int) (*mtop.RefundListPage, string, error)
+	AgreeRefundContext(ctx context.Context, cookiesStr, refundID string) (bool, []string, string, error)
+}
+
+const agreeRefundListMaxPages = 5
+
+// AgreeRefundBySeller 先查卖家退款列表定位该订单的待处理退款单，校验未发货且有 agreeRefundApply 按钮后调用同意退款。
+func (r *OrderRuntime) AgreeRefundBySeller(ctx context.Context, cookieID, orderID string, userID int64) orderapp.RefundAgreeCallResult {
+	if r == nil || r.store == nil || r.store.Cookies == nil {
+		return orderapp.RefundAgreeCallResult{Err: errors.New("订单凭证存储未初始化")}
+	}
+	unlock := r.store.LockAccountCredentials(cookieID)
+	detail, loadErr := r.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
+	if loadErr != nil {
+		unlock()
+		return orderapp.RefundAgreeCallResult{Err: loadErr}
+	}
+	if detail.UserID != userID {
+		unlock()
+		return orderapp.RefundAgreeCallResult{Err: orderapp.ErrForbidden}
+	}
+	if !hasStoredOrderCredential(detail) {
+		unlock()
+		return orderapp.RefundAgreeCallResult{Err: errors.New("账号 Cookie 为空")}
+	}
+	requestCtx, session := withOrderCookieSnapshot(ctx, detail)
+	unlock()
+
+	refundClient, available := r.mtopClient().(orderRefundMTop)
+	if !available {
+		return orderapp.RefundAgreeCallResult{Err: orderapp.ErrRefundAgreeUnavailable}
+	}
+
+	currentCookies := detail.Value
+	var matched *mtop.RefundItem
+	var listErr error
+	for pageNum := 1; pageNum <= agreeRefundListMaxPages; pageNum++ {
+		page, updated, err := refundClient.FetchRefundListPageContext(requestCtx, currentCookies, pageNum, 20)
+		if updated != "" {
+			currentCookies = updated
+		}
+		if err != nil {
+			listErr = err
+			break
+		}
+		if page == nil {
+			break
+		}
+		for i := range page.Items {
+			if page.Items[i].OrderID == orderID {
+				itemCopy := page.Items[i]
+				matched = &itemCopy
+				break
+			}
+		}
+		if matched != nil || !page.NextPage || len(page.Items) == 0 {
+			break
+		}
+	}
+	if listErr != nil {
+		value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, currentCookies, userID)
+		result := orderapp.RefundAgreeCallResult{Err: fmt.Errorf("查询退款列表失败: %w", listErr)}
+		if persistErr != nil {
+			result.Err = errors.Join(result.Err, fmt.Errorf("保存退款列表响应 Cookie Jar: %w", persistErr))
+		} else if handled && valueChanged {
+			result.RuntimeCookie, result.RuntimeCookieChanged = value, true
+		}
+		return result
+	}
+	if matched == nil {
+		value, valueChanged, handled, _ := r.persistCurrentOrderCookieSession(ctx, detail, session, currentCookies, userID)
+		result := orderapp.RefundAgreeCallResult{
+			NotAgreeable: true,
+			Err:          errors.New("闲鱼退款列表中未找到该订单的待处理退款申请（请确认买家已发起退款申请）"),
+		}
+		if handled && valueChanged {
+			result.RuntimeCookie, result.RuntimeCookieChanged = value, true
+		}
+		return result
+	}
+	if strings.TrimSpace(matched.ConsignTime) != "" {
+		return orderapp.RefundAgreeCallResult{
+			NotAgreeable: true,
+			RefundID:     matched.RefundID,
+			Err:          errors.New("闲鱼显示该订单已发货，禁止自动同意退款，请人工处理"),
+		}
+	}
+	if !matched.CanAgree {
+		desc := strings.TrimSpace(matched.RefundStatusDesc)
+		if desc == "" {
+			desc = matched.RefundStatus
+		}
+		return orderapp.RefundAgreeCallResult{
+			NotAgreeable: true,
+			RefundID:     matched.RefundID,
+			Err:          fmt.Errorf("该退款当前不允许直接同意（状态：%s）", desc),
+		}
+	}
+
+	success, messages, updatedCookies, callErr := refundClient.AgreeRefundContext(requestCtx, currentCookies, matched.RefundID)
+	value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, updatedCookies, userID)
+	result := orderapp.RefundAgreeCallResult{Success: success, RefundID: matched.RefundID, Messages: messages, Err: callErr}
+	if persistErr != nil {
+		result.Err = errors.Join(callErr, fmt.Errorf("保存同意退款响应 Cookie Jar: %w", persistErr))
+	} else if handled && valueChanged {
+		result.RuntimeCookie, result.RuntimeCookieChanged = value, true
+	}
+	if success || callErr == nil {
+		return result
+	}
+	if mtop.IsSessionExpiredErr(callErr) {
+		return result
+	}
+	if kind, classified := mtop.MTopErrorKindOf(callErr); classified && (kind == mtop.MTopErrorBusiness || kind == mtop.MTopErrorSystem || kind == mtop.MTopErrorTokenExpired) {
+		return result
+	}
+	result.Uncertain = true
+	return result
+}
+
 // UpdateRunningCookie 同步运行时账号 Cookie。
 func (r *OrderRuntime) UpdateRunningCookie(ctx context.Context, cookieID, value string) {
 	if r != nil && r.hooks.UpdateRunningCookie != nil {

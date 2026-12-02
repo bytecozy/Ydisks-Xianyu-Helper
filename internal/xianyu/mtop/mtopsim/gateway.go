@@ -92,6 +92,10 @@ const (
 	APIAdjustPrice = "mtop.taobao.idle.trade.user.adjust.price"
 	// APICloseOrderBySeller 卖家关闭待付款或待发货订单（货源台专用）。
 	APICloseOrderBySeller = "mtop.taobao.idle.trade.merchant.close.by.seller"
+	// APIRefundList 读取卖家退款申请列表（货源台专用）。
+	APIRefundList = "mtop.taobao.idle.merchant.refund.list"
+	// APIAgreeRefund 卖家同意退款申请（货源台专用）。
+	APIAgreeRefund = "mtop.taobao.idle.merchant.refund.agree.refund"
 	// APIRateList 读取待评价订单。
 	APIRateList = "mtop.taobao.idle.merchant.rate.list"
 	// APIRateCreate 评价买家。

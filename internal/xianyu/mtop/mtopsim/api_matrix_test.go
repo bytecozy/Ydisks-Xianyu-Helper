@@ -138,6 +138,26 @@ func allOperations() []operation {
 				}
 			}
 		}},
+		{name: "卖家退款列表", api: mtopsim.APIRefundList, setup: func(_ *mtopsim.Gateway, client *mtop.ClientImpl, cookie string) func(context.Context) error {
+			return func(ctx context.Context) error {
+				_, _, err := client.FetchRefundListPageContext(ctx, cookie, 1, 20)
+				return err
+			}
+		}},
+		{name: "卖家同意退款", api: mtopsim.APIAgreeRefund, setup: func(gateway *mtopsim.Gateway, client *mtop.ClientImpl, cookie string) func(context.Context) error {
+			_, orderID := paidOrder(gateway, mtopsim.OrderInput{})
+			return func(ctx context.Context) error {
+				_, _, _, err := client.AgreeRefundContext(ctx, cookie, "ref-"+orderID)
+				return err
+			}
+		}, noSideEffect: func(t *testing.T, gateway *mtopsim.Gateway) {
+			t.Helper()
+			for _, order := range allOrders(gateway) {
+				if order.Status == mtopsim.OrderClosed {
+					t.Fatalf("不得产生同意退款副作用: %+v", order)
+				}
+			}
+		}},
 		{name: "待评价列表", api: mtopsim.APIRateList, setup: func(_ *mtopsim.Gateway, client *mtop.ClientImpl, cookie string) func(context.Context) error {
 			return func(ctx context.Context) error {
 				// err 是该操作调用的返回错误。

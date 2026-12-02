@@ -175,6 +175,11 @@ func (transport ordersTransport) CloseOrder(ctx context.Context, request orderap
 	return transport.services.ManualShip.CloseOrder(ctx, request)
 }
 
+// AgreeRefund 转发卖家同意退款用例（货源台专用）。
+func (transport ordersTransport) AgreeRefund(ctx context.Context, request orderapp.AgreeRefundRequest) (orderapp.AgreeRefundResult, error) {
+	return transport.services.ManualShip.AgreeRefund(ctx, request)
+}
+
 // AdjustPrice 转发未付款订单改价用例。
 func (transport ordersTransport) AdjustPrice(ctx context.Context, request orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error) {
 	return transport.services.AdjustPrice.AdjustPrice(ctx, request)

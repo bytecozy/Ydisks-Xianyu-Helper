@@ -49,6 +49,22 @@ func (a *Adapter) HandleChatMessage(ctx context.Context, message engine.ChatMess
 	return err
 }
 
+// HandleSystemChatNotice 将实时退款/交易关闭系统卡片直接写入聊天记录并向 chat/ws 广播（不计未读、不触发普通新消息通知）。
+func (a *Adapter) HandleSystemChatNotice(ctx context.Context, message engine.ChatMessage) error {
+	if a.chat == nil {
+		return nil
+	}
+	stored, inserted, err := a.chat.RecordIncoming(ctx, chat.Incoming{
+		AccountID: message.AccountID, AccountUserID: protocol.TransCookies(message.CookieStr)["unb"], ChatID: message.ChatID, BuyerID: message.SenderUserID,
+		BuyerName: message.SenderName, Text: message.Text, MessageID: message.MessageID, ItemID: message.ItemID, ObservedAt: message.ObservedAt, Raw: message.Raw,
+	})
+	if stored != nil {
+		a.logger.Debug("实时系统卡片已入库", "account", message.AccountID, "chat_id", message.ChatID,
+			"message_key", stored.MessageKey, "message_type", stored.MessageType, "inserted", inserted)
+	}
+	return err
+}
+
 // notifyIncomingChatMessage 把首次落库的买家消息交给可选新消息通知能力；系统消息、重复消息和缺失通知器均静默跳过。
 // ctx 只用于通知入队与展示名称读取；通知侧任何失败都不得改变消息已成功落库的结果。
 func (a *Adapter) notifyIncomingChatMessage(ctx context.Context, message engine.ChatMessage, stored *db.ChatMessage) {

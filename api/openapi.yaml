@@ -6987,6 +6987,72 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  "/api/v1/orders/{order_id}/agree-refund":
+    post:
+      operationId: postApiV1OrdersByorder_idAgreeRefund
+      summary: 卖家同意未发货订单的买家退款申请（货源台专用，逐单，只请求平台同意一次）
+      parameters:
+          - name: order_id
+            in: path
+            required: true
+            schema:
+              type: string
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: 闲鱼已同意退款
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderAgreeRefundResponse'
+        '400':
+          description: 缺少订单ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 无权操作此订单
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 订单不存在
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: refund_not_agreeable：当前不可同意退款（未申请/已发货/状态不符）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: refund_agree_failed：闲鱼明确未同意；refund_agree_uncertain：结果未知，不得自动重试
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 同意退款能力未装配
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   "/api/v1/orders/import":
     post:
       operationId: postApiV1OrdersImport
@@ -11791,6 +11857,19 @@ components:
       required: [order_id, status, message]
       properties:
         order_id:
+          type: string
+        status:
+          type: string
+          enum: [succeeded]
+        message:
+          type: string
+    OrderAgreeRefundResponse:
+      type: object
+      required: [order_id, status, message]
+      properties:
+        order_id:
+          type: string
+        refund_id:
           type: string
         status:
           type: string

@@ -26,6 +26,8 @@ func (g *Gateway) handlers() map[string]handlerFunc {
 		APIFreeShipping:       g.handleFreeShipping,
 		APIAdjustPrice:        g.handleAdjustPrice,
 		APICloseOrderBySeller: g.handleCloseOrderBySeller,
+		APIRefundList:         g.handleRefundList,
+		APIAgreeRefund:        g.handleAgreeRefund,
 		APIRateList:           g.handleRateList,
 		APIRateCreate:         g.handleRateCreate,
 		APIPolish:             g.handlePolish,
@@ -314,6 +316,38 @@ func (g *Gateway) handleCloseOrderBySeller(acct *account, data map[string]any) (
 		return failure(RetOrderNotFound)
 	}
 	if order.Status != OrderWaitPay && order.Status != OrderPendingShip {
+		return failure(RetOrderStatusInvalid)
+	}
+	order.Status = OrderClosed
+	return success(map[string]any{})
+}
+
+// handleRefundList 返回当前卖家待发货订单的模拟退款申请列表。
+func (g *Gateway) handleRefundList(acct *account, _ map[string]any) ([]string, any) {
+	items := make([]map[string]any, 0)
+	for _, order := range g.orders {
+		if order.SellerID != acct.UserID || order.Status != OrderPendingShip {
+			continue
+		}
+		items = append(items, map[string]any{
+			"commonData":   map[string]any{"orderId": order.ID, "consignTime": ""},
+			"refundInfoVO": map[string]any{"refundId": "ref-" + order.ID, "refundStatus": "1", "refundStatusDesc": "退款待处理"},
+			"priceVO":      map[string]any{"refundFee": order.Amount},
+			"rightVO":      map[string]any{"btnList": []map[string]any{{"code": "agreeRefundApply"}}},
+		})
+	}
+	return success(map[string]any{"data": map[string]any{"items": items, "nextPage": false, "totalCount": len(items)}})
+}
+
+// handleAgreeRefund 执行卖家同意退款：按 ref-<orderID> 定位订单并关闭。
+func (g *Gateway) handleAgreeRefund(acct *account, data map[string]any) ([]string, any) {
+	refundID := dataString(data, "refundId")
+	orderID := strings.TrimPrefix(refundID, "ref-")
+	order := g.sellerOrder(acct, orderID)
+	if order == nil || refundID == orderID {
+		return failure(RetOrderNotFound)
+	}
+	if order.Status != OrderPendingShip {
 		return failure(RetOrderStatusInvalid)
 	}
 	order.Status = OrderClosed

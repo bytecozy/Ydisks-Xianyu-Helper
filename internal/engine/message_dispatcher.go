@@ -237,7 +237,27 @@ func (d *messageDispatcher) handleMessageContext(ctx context.Context, decrypted 
 			return
 		}
 		d.receiveChat(ctx, *chat)
+		return
 	}
+	// 退款/交易关闭系统卡片（contentType=14/26）绕过自动回复防抖链，交由可选系统通知端口落库并广播到 chat/ws。
+	if notice := extractRefundSystemNotice(decrypted, d.cookieID, d.currentCookie()); notice != nil {
+		notice.ObservedAt = observedAt
+		if !d.markAndCheckDedup(decrypted, notice) {
+			return
+		}
+		if handler := d.currentHandler(); handler != nil {
+			if observer, supported := handler.(systemChatNoticeHandler); supported {
+				if err := observer.HandleSystemChatNotice(ctx, *notice); err != nil {
+					d.logger.ErrorContext(ctx, "处理退款系统卡片失败", "err", err, "chat_id", notice.ChatID)
+				}
+			}
+		}
+	}
+}
+
+// systemChatNoticeHandler 是可选的系统卡片持久化端口；旧集成不实现时保持静默跳过。
+type systemChatNoticeHandler interface {
+	HandleSystemChatNotice(context.Context, ChatMessage) error
 }
 
 // markAndCheckDedup 提取消息 ID，检查有效期内是否已经处理。

@@ -608,15 +608,66 @@ func isNonUserChatNotice(m1, m10 map[string]any, reminder string) bool {
 	sessionType := strings.TrimSpace(toString(m10["sessionType"])); sessionType != "" && sessionType != "1" {
 		return true
 	}
-	// contentType 用于本次流程后续判断的内容类型
-	contentType := messageContentType(m1, m10)
-	switch contentType {
-	case "14":
-		return true
-	case "25", "26":
+	if contentType := messageContentType(m1, m10); contentType == "14" || contentType == "25" || contentType == "26" {
 		return true
 	}
 	return false
+}
+
+// extractRefundSystemNotice 提取闲鱼实时流中的退款/交易关闭系统卡片（contentType=14/26），
+// 仅用于落库并向 chat/ws 广播 system 消息，不进入自动回复防抖链。
+func extractRefundSystemNotice(decrypted map[string]any, accountID, cookieStr string) *ChatMessage {
+	m1, ok := decrypted["1"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	m10, _ := m1["10"].(map[string]any)
+	if m10 == nil {
+		return nil
+	}
+	if strings.TrimSuffix(strings.TrimSpace(toString(m10["senderUserId"])), "@goofish") == "1400" {
+		return nil
+	}
+	if sessionType := strings.TrimSpace(toString(m10["sessionType"])); sessionType != "" && sessionType != "1" {
+		return nil
+	}
+	contentType := messageContentType(m1, m10)
+	if contentType != "14" && contentType != "26" {
+		return nil
+	}
+	reminder := strings.TrimSpace(toString(m10["reminderContent"]))
+	if reminder == "" || (!strings.Contains(reminder, "退款") && !strings.Contains(reminder, "交易关闭")) {
+		return nil
+	}
+	chatID := toString(m1["2"])
+	if i := strings.Index(chatID, "@"); i >= 0 {
+		chatID = chatID[:i]
+	}
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return nil
+	}
+	reminderURL, _ := m10["reminderUrl"].(string)
+	selfID := protocol.TransCookies(cookieStr)["unb"]
+	senderUserID := extractChatSenderUserIDFromMaps(m1, m10)
+	if senderUserID == "" || isSelfUserID(senderUserID, selfID) {
+		senderUserID = extractChatPeerUserID(reminderURL, selfID)
+	}
+	senderName, _ := m10["senderNick"].(string)
+	if strings.TrimSpace(senderName) == "" {
+		senderName, _ = m10["reminderTitle"].(string)
+	}
+	return &ChatMessage{
+		AccountID:    accountID,
+		CookieStr:    cookieStr,
+		ChatID:       chatID,
+		SenderUserID: senderUserID,
+		SenderName:   senderName,
+		Text:         reminder,
+		MessageID:    extractMessageID(decrypted),
+		ItemID:       extractItemID(reminderURL),
+		Raw:          decrypted,
+	}
 }
 
 // messageContentType 封装消息内容类型业务协调。

@@ -100,7 +100,11 @@ type ClientImpl struct {
 	// AdjustPriceURL 覆盖订单改价端点，仅供测试注入本地 HTTP 服务。
 	AdjustPriceURL string
 	// CloseOrderURL 覆盖卖家关闭订单端点，仅供测试注入本地 HTTP 服务。
-	CloseOrderURL  string
+	CloseOrderURL string
+	// RefundListURL 覆盖卖家退款列表端点，仅供测试注入本地 HTTP 服务。
+	RefundListURL string
+	// AgreeRefundURL 覆盖卖家同意退款端点，仅供测试注入本地 HTTP 服务。
+	AgreeRefundURL string
 	OrderDetailURL string
 	SoldOrdersURL  string
 	LoginUserURL   string

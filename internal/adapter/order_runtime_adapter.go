@@ -111,6 +111,14 @@ func (adapter OrderRuntimeAdapter) CloseOrderBySeller(ctx context.Context, cooki
 	return adapter.runtime.CloseOrderBySeller(ctx, cookieID, orderID, userID)
 }
 
+// AgreeRefundBySeller 执行平台卖家同意退款并返回应用层结果。
+func (adapter OrderRuntimeAdapter) AgreeRefundBySeller(ctx context.Context, cookieID, orderID string, userID int64) orderapp.RefundAgreeCallResult {
+	if adapter.runtime == nil {
+		return orderapp.RefundAgreeCallResult{Err: errors.New("订单运行时未初始化")}
+	}
+	return adapter.runtime.AgreeRefundBySeller(ctx, cookieID, orderID, userID)
+}
+
 // UpdateRunningCookie 同步运行时账号 Cookie。
 func (adapter OrderRuntimeAdapter) UpdateRunningCookie(ctx context.Context, cookieID, value string) {
 	if adapter.runtime != nil {

@@ -413,6 +413,20 @@ func (a *orderHTTPAdapter) CloseOrder(ctx context.Context, request orderapp.Clos
 	return closer.CloseOrder(ctx, request)
 }
 
+// orderRefundApprovePort 是订单用例可选实现的卖家同意退款能力；未实现时接口返回 503。
+type orderRefundApprovePort interface {
+	AgreeRefund(context.Context, orderapp.AgreeRefundRequest) (orderapp.AgreeRefundResult, error)
+}
+
+// AgreeRefund 由卖家同意一笔未发货订单的退款申请（货源台专用）。
+func (a *orderHTTPAdapter) AgreeRefund(ctx context.Context, request orderapp.AgreeRefundRequest) (orderapp.AgreeRefundResult, error) {
+	approver, ok := a.services.(orderRefundApprovePort)
+	if !ok {
+		return orderapp.AgreeRefundResult{}, orderapp.ErrRefundAgreeUnavailable
+	}
+	return approver.AgreeRefund(ctx, request)
+}
+
 // manualShipRequest 描述批量手动发货请求。
 type manualShipRequest struct {
 	// UserID 是当前登录用户标识。
