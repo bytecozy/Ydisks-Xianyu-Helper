@@ -144,10 +144,17 @@ func allOperations() []operation {
 				return err
 			}
 		}},
+		{name: "卖家退款核身查询", api: mtopsim.APIRefundVerifyQuery, setup: func(gateway *mtopsim.Gateway, client *mtop.ClientImpl, cookie string) func(context.Context) error {
+			_, orderID := paidOrder(gateway, mtopsim.OrderInput{})
+			return func(ctx context.Context) error {
+				_, _, err := client.QueryRefundVerifyContext(ctx, cookie, "ref-"+orderID)
+				return err
+			}
+		}},
 		{name: "卖家同意退款", api: mtopsim.APIAgreeRefund, setup: func(gateway *mtopsim.Gateway, client *mtop.ClientImpl, cookie string) func(context.Context) error {
 			_, orderID := paidOrder(gateway, mtopsim.OrderInput{})
 			return func(ctx context.Context) error {
-				_, _, _, err := client.AgreeRefundContext(ctx, cookie, "ref-"+orderID)
+				_, _, _, err := client.AgreeRefundContext(ctx, cookie, "ref-"+orderID, "sim-auth-token")
 				return err
 			}
 		}, noSideEffect: func(t *testing.T, gateway *mtopsim.Gateway) {

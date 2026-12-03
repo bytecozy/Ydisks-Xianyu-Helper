@@ -281,10 +281,11 @@ func (r *OrderRuntime) CloseOrderBySeller(ctx context.Context, cookieID, orderID
 	return result
 }
 
-// orderRefundMTop 是 MTOP 客户端可选实现的卖家退款列表与同意退款能力。
+// orderRefundMTop 是 MTOP 客户端可选实现的卖家退款列表、核身查询与同意退款能力。
 type orderRefundMTop interface {
 	FetchRefundListPageContext(ctx context.Context, cookiesStr string, pageNumber, pageSize int) (*mtop.RefundListPage, string, error)
-	AgreeRefundContext(ctx context.Context, cookiesStr, refundID string) (bool, []string, string, error)
+	QueryRefundVerifyContext(ctx context.Context, cookiesStr, refundID string) (*mtop.RefundVerifyQueryResult, string, error)
+	AgreeRefundContext(ctx context.Context, cookiesStr, refundID, authToken string) (bool, []string, string, error)
 }
 
 const agreeRefundListMaxPages = 5
@@ -382,7 +383,39 @@ func (r *OrderRuntime) AgreeRefundBySeller(ctx context.Context, cookieID, orderI
 		}
 	}
 
-	success, messages, updatedCookies, callErr := refundClient.AgreeRefundContext(requestCtx, currentCookies, matched.RefundID)
+	verifyRes, updatedAfterVerify, verifyErr := refundClient.QueryRefundVerifyContext(requestCtx, currentCookies, matched.RefundID)
+	if updatedAfterVerify != "" {
+		currentCookies = updatedAfterVerify
+	}
+	if verifyErr != nil {
+		value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, currentCookies, userID)
+		result := orderapp.RefundAgreeCallResult{RefundID: matched.RefundID, Err: fmt.Errorf("查询退款核身状态失败: %w", verifyErr)}
+		if persistErr != nil {
+			result.Err = errors.Join(result.Err, fmt.Errorf("保存退款核身响应 Cookie Jar: %w", persistErr))
+		} else if handled && valueChanged {
+			result.RuntimeCookie, result.RuntimeCookieChanged = value, true
+		}
+		return result
+	}
+	if verifyRes != nil && strings.TrimSpace(verifyRes.VerifyURL) != "" {
+		value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, currentCookies, userID)
+		result := orderapp.RefundAgreeCallResult{
+			RefundID: matched.RefundID,
+			Err:      fmt.Errorf("闲鱼要求支付宝身份核验，无法自动同意退款，请在闲鱼 App 手动同意（核身链接：%s）", strings.TrimSpace(verifyRes.VerifyURL)),
+		}
+		if persistErr != nil {
+			result.Err = errors.Join(result.Err, fmt.Errorf("保存退款核身响应 Cookie Jar: %w", persistErr))
+		} else if handled && valueChanged {
+			result.RuntimeCookie, result.RuntimeCookieChanged = value, true
+		}
+		return result
+	}
+	authToken := ""
+	if verifyRes != nil {
+		authToken = strings.TrimSpace(verifyRes.AuthToken)
+	}
+
+	success, messages, updatedCookies, callErr := refundClient.AgreeRefundContext(requestCtx, currentCookies, matched.RefundID, authToken)
 	value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, updatedCookies, userID)
 	result := orderapp.RefundAgreeCallResult{Success: success, RefundID: matched.RefundID, Messages: messages, Err: callErr}
 	if persistErr != nil {

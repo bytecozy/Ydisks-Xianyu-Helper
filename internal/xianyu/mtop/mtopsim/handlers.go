@@ -27,6 +27,7 @@ func (g *Gateway) handlers() map[string]handlerFunc {
 		APIAdjustPrice:        g.handleAdjustPrice,
 		APICloseOrderBySeller: g.handleCloseOrderBySeller,
 		APIRefundList:         g.handleRefundList,
+		APIRefundVerifyQuery:  g.handleRefundVerifyQuery,
 		APIAgreeRefund:        g.handleAgreeRefund,
 		APIRateList:           g.handleRateList,
 		APIRateCreate:         g.handleRateCreate,
@@ -337,6 +338,14 @@ func (g *Gateway) handleRefundList(acct *account, _ map[string]any) ([]string, a
 		})
 	}
 	return success(map[string]any{"data": map[string]any{"items": items, "nextPage": false, "totalCount": len(items)}})
+}
+
+// handleRefundVerifyQuery 模拟退款前支付宝核身查询，返回免核身 authToken。
+func (g *Gateway) handleRefundVerifyQuery(_ *account, data map[string]any) ([]string, any) {
+	if dataString(data, "bizId") == "" {
+		return failure(RetBadRequest)
+	}
+	return success(map[string]any{"authToken": "sim-auth-token"})
 }
 
 // handleAgreeRefund 执行卖家同意退款：按 ref-<orderID> 定位订单并关闭。

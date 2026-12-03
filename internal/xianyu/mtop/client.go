@@ -103,6 +103,8 @@ type ClientImpl struct {
 	CloseOrderURL string
 	// RefundListURL 覆盖卖家退款列表端点，仅供测试注入本地 HTTP 服务。
 	RefundListURL string
+	// RefundVerifyQueryURL 覆盖卖家退款支付宝核身查询端点，仅供测试注入本地 HTTP 服务。
+	RefundVerifyQueryURL string
 	// AgreeRefundURL 覆盖卖家同意退款端点，仅供测试注入本地 HTTP 服务。
 	AgreeRefundURL string
 	OrderDetailURL string

@@ -94,6 +94,8 @@ const (
 	APICloseOrderBySeller = "mtop.taobao.idle.trade.merchant.close.by.seller"
 	// APIRefundList 读取卖家退款申请列表（货源台专用）。
 	APIRefundList = "mtop.taobao.idle.merchant.refund.list"
+	// APIRefundVerifyQuery 查询卖家退款支付宝核身状态与 authToken（货源台专用）。
+	APIRefundVerifyQuery = "mtop.idle.alipay.verify.url.query"
 	// APIAgreeRefund 卖家同意退款申请（货源台专用）。
 	APIAgreeRefund = "mtop.taobao.idle.merchant.refund.agree.refund"
 	// APIRateList 读取待评价订单。
