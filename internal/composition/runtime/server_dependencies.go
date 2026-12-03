@@ -180,6 +180,11 @@ func (transport ordersTransport) AgreeRefund(ctx context.Context, request ordera
 	return transport.services.ManualShip.AgreeRefund(ctx, request)
 }
 
+// RateBuyer 转发卖家评价买家用例（货源台专用）。
+func (transport ordersTransport) RateBuyer(ctx context.Context, request orderapp.RateBuyerRequest) (orderapp.RateBuyerResult, error) {
+	return transport.services.ManualShip.RateBuyer(ctx, request)
+}
+
 // AdjustPrice 转发未付款订单改价用例。
 func (transport ordersTransport) AdjustPrice(ctx context.Context, request orderapp.AdjustPriceRequest) (orderapp.AdjustPriceResult, error) {
 	return transport.services.AdjustPrice.AdjustPrice(ctx, request)

@@ -119,6 +119,14 @@ func (adapter OrderRuntimeAdapter) AgreeRefundBySeller(ctx context.Context, cook
 	return adapter.runtime.AgreeRefundBySeller(ctx, cookieID, orderID, userID)
 }
 
+// RateBuyerBySeller 执行平台卖家评价买家并返回应用层结果。
+func (adapter OrderRuntimeAdapter) RateBuyerBySeller(ctx context.Context, cookieID, orderID, feedback string, userID int64) orderapp.OrderRateCallResult {
+	if adapter.runtime == nil {
+		return orderapp.OrderRateCallResult{Err: errors.New("订单运行时未初始化")}
+	}
+	return adapter.runtime.RateBuyerBySeller(ctx, cookieID, orderID, feedback, userID)
+}
+
 // UpdateRunningCookie 同步运行时账号 Cookie。
 func (adapter OrderRuntimeAdapter) UpdateRunningCookie(ctx context.Context, cookieID, value string) {
 	if adapter.runtime != nil {

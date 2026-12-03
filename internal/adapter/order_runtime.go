@@ -403,6 +403,77 @@ func (r *OrderRuntime) AgreeRefundBySeller(ctx context.Context, cookieID, orderI
 	return result
 }
 
+// orderRateMTop 是 MTOP 客户端可选实现的卖家评价买家能力。
+type orderRateMTop interface {
+	RateBuyer(ctx context.Context, cookiesStr, tradeID, feedback string) (*mtop.AccountTaskResult, error)
+}
+
+// RateBuyerBySeller 使用当前账号凭证调用 mtop.taobao.idle.rate.create 4.0 给买家好评，并保存响应 Cookie。
+func (r *OrderRuntime) RateBuyerBySeller(ctx context.Context, cookieID, orderID, feedback string, userID int64) orderapp.OrderRateCallResult {
+	if r == nil || r.store == nil || r.store.Cookies == nil {
+		return orderapp.OrderRateCallResult{Err: errors.New("订单凭证存储未初始化")}
+	}
+	unlock := r.store.LockAccountCredentials(cookieID)
+	detail, loadErr := r.store.Cookies.GetCookiePlatformRuntimeData(ctx, cookieID)
+	if loadErr != nil {
+		unlock()
+		return orderapp.OrderRateCallResult{Err: loadErr}
+	}
+	if detail.UserID != userID {
+		unlock()
+		return orderapp.OrderRateCallResult{Err: orderapp.ErrForbidden}
+	}
+	if !hasStoredOrderCredential(detail) {
+		unlock()
+		return orderapp.OrderRateCallResult{Err: errors.New("账号 Cookie 为空")}
+	}
+	requestCtx, session := withOrderCookieSnapshot(ctx, detail)
+	unlock()
+
+	rater, available := r.mtopClient().(orderRateMTop)
+	if !available {
+		return orderapp.OrderRateCallResult{Err: orderapp.ErrOrderRateUnavailable}
+	}
+
+	callRes, callErr := rater.RateBuyer(requestCtx, detail.Value, orderID, feedback)
+	updatedCookies := ""
+	if callRes != nil {
+		updatedCookies = callRes.UpdatedCookies
+	}
+	value, valueChanged, handled, persistErr := r.persistCurrentOrderCookieSession(ctx, detail, session, updatedCookies, userID)
+
+	alreadyRated := callErr != nil && mtop.IsRateAlreadyRatedErr(callErr)
+	success := alreadyRated || (callErr == nil && callRes != nil && callRes.Success)
+	result := orderapp.OrderRateCallResult{
+		Success:      success,
+		AlreadyRated: alreadyRated,
+		Err:          callErr,
+	}
+	if callRes != nil && callRes.Message != "" {
+		result.Messages = []string{callRes.Message}
+	}
+	if persistErr != nil {
+		result.Err = errors.Join(callErr, fmt.Errorf("保存评价买家响应 Cookie Jar: %w", persistErr))
+	} else if handled && valueChanged {
+		result.RuntimeCookie, result.RuntimeCookieChanged = value, true
+	}
+	if success || callErr == nil {
+		return result
+	}
+	if mtop.IsRateOrderExpiredErr(callErr) || mtop.IsRateOrderNotRateableErr(callErr) {
+		result.NotRateable = true
+		return result
+	}
+	if mtop.IsSessionExpiredErr(callErr) || mtop.IsRiskVerificationErr(callErr) {
+		return result
+	}
+	if kind, classified := mtop.MTopErrorKindOf(callErr); classified && (kind == mtop.MTopErrorBusiness || kind == mtop.MTopErrorSystem || kind == mtop.MTopErrorTokenExpired) {
+		return result
+	}
+	result.Uncertain = true
+	return result
+}
+
 // UpdateRunningCookie 同步运行时账号 Cookie。
 func (r *OrderRuntime) UpdateRunningCookie(ctx context.Context, cookieID, value string) {
 	if r != nil && r.hooks.UpdateRunningCookie != nil {

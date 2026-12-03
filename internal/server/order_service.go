@@ -427,6 +427,20 @@ func (a *orderHTTPAdapter) AgreeRefund(ctx context.Context, request orderapp.Agr
 	return approver.AgreeRefund(ctx, request)
 }
 
+// orderRateBuyerPort 是订单用例可选实现的卖家评价买家能力；未实现时接口返回 503。
+type orderRateBuyerPort interface {
+	RateBuyer(context.Context, orderapp.RateBuyerRequest) (orderapp.RateBuyerResult, error)
+}
+
+// RateBuyer 由卖家给一笔已完成订单的买家好评（货源台专用）。
+func (a *orderHTTPAdapter) RateBuyer(ctx context.Context, request orderapp.RateBuyerRequest) (orderapp.RateBuyerResult, error) {
+	rater, ok := a.services.(orderRateBuyerPort)
+	if !ok {
+		return orderapp.RateBuyerResult{}, orderapp.ErrOrderRateUnavailable
+	}
+	return rater.RateBuyer(ctx, request)
+}
+
 // manualShipRequest 描述批量手动发货请求。
 type manualShipRequest struct {
 	// UserID 是当前登录用户标识。

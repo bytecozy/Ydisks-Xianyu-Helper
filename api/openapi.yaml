@@ -7053,6 +7053,78 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  "/api/v1/orders/{order_id}/rate-buyer":
+    post:
+      operationId: postApiV1OrdersByorder_idRateBuyer
+      summary: 卖家给已完成订单的买家发送好评（货源台专用，逐单，只请求平台一次）
+      parameters:
+          - name: order_id
+            in: path
+            required: true
+            schema:
+              type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderRateBuyerRequest'
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: 闲鱼已好评或该订单之前已评价过
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderRateBuyerResponse'
+        '400':
+          description: 缺少订单ID或评价文案超长
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 无权操作此订单
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 订单不存在
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: order_not_rateable：当前订单不可评价（未完成或已过评价期）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: order_rate_failed：闲鱼明确未成功；order_rate_uncertain：结果未知，不得自动重试
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 评价买家能力未装配
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   "/api/v1/orders/import":
     post:
       operationId: postApiV1OrdersImport
@@ -11874,6 +11946,23 @@ components:
         status:
           type: string
           enum: [succeeded]
+        message:
+          type: string
+    OrderRateBuyerRequest:
+      type: object
+      properties:
+        feedback:
+          type: string
+          maxLength: 500
+    OrderRateBuyerResponse:
+      type: object
+      required: [order_id, status, message]
+      properties:
+        order_id:
+          type: string
+        status:
+          type: string
+          enum: [succeeded, already_rated]
         message:
           type: string
     OrderAdjustPriceResponse:
