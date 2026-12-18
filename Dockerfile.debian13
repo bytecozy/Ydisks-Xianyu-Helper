@@ -3,7 +3,7 @@
 FROM --platform=$BUILDPLATFORM node:24-trixie-slim AS frontend
 WORKDIR /src/frontend
 COPY frontend/package*.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci
 COPY frontend/ ./
 RUN npm run build
 
@@ -15,10 +15,12 @@ ARG VCS_REF=unknown
 ARG BUILD_TIME=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 COPY --from=frontend /src/internal/webui/static ./internal/webui/static
-RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath \
       -ldflags="-s -w -X xianyu-go/internal/version.Version=$APP_VERSION -X xianyu-go/internal/version.Commit=$VCS_REF -X xianyu-go/internal/version.BuildTime=$BUILD_TIME" \
       -o /out/xianyu-server ./cmd/server \
     && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="-s -w -X main.version=$APP_VERSION" -o /out/ydxianyu-cli ./cmd/ydxianyu-cli \
@@ -81,14 +83,11 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 WORKDIR /app
-COPY --from=backend /out/xianyu-server /app/xianyu-server
-COPY --from=backend /out/ydxianyu-cli /usr/local/bin/ydxianyu-cli
-COPY --from=backend /out/xianyu-dbseed /app/xianyu-dbseed
-COPY --from=backend /out/xianyu-dbverify /app/xianyu-dbverify
 COPY --from=playwright-runtime /ms-playwright-go /ms-playwright-go
 COPY --from=playwright-runtime /ms-playwright /ms-playwright
 # 浏览器文件本身不包含 Linux 动态链接库。使用与 runtime 同捆的 Playwright
 # driver 只安装 Chromium 所需系统依赖，并在同一镜像层清理 apt/npm/临时缓存。
+# 将高频变动的 Go 二进制放在这些稳定大层之后，避免只改业务代码时整层失效。
 RUN set -eux; \
     node /ms-playwright-go/package/cli.js install-deps chromium; \
     apt-get update; \
@@ -102,5 +101,9 @@ RUN set -eux; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/* /root/.cache /tmp/* /var/tmp/*; \
     mkdir -p /app/data /app/browser_data
+COPY --from=backend /out/xianyu-server /app/xianyu-server
+COPY --from=backend /out/ydxianyu-cli /usr/local/bin/ydxianyu-cli
+COPY --from=backend /out/xianyu-dbseed /app/xianyu-dbseed
+COPY --from=backend /out/xianyu-dbverify /app/xianyu-dbverify
 EXPOSE 59188
 CMD ["/app/xianyu-server", "-addr", ":59188"]
