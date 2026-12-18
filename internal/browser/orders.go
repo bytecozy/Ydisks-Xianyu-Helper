@@ -32,11 +32,13 @@ type OrderDetail struct {
 	CookieSnapshotComplete bool                          `json:"-"`
 }
 
-// orderStatusMap 移植自 order_fetcher_optimized._parse_api_response。纯映射，可单测。
+// orderStatusMap 仅在订单详情响应缺少明确中文状态文案时作为数字码兜底映射。
+// 实测闲鱼 C2C 逆向子状态中 8=买家申请退款待卖家确认、11=卖家拒退/客服介入，与 5/7/9/10 同属退款中；6=交易关闭、12=退款成功。
 var orderStatusMap = map[int]string{
 	1: "processing", 2: "pending_ship", 3: "shipped",
-	4: "completed", 7: "refunding", 8: "cancelled",
-	9: "refunding", 10: "cancelled", 11: "completed", 12: "cancelled",
+	4: "completed", 5: "refunding", 6: "cancelled",
+	7: "refunding", 8: "refunding", 9: "refunding",
+	10: "refunding", 11: "refunding", 12: "cancelled",
 }
 
 // FetchOrderDetail 用浏览器抓取单个订单详情。
@@ -182,43 +184,90 @@ func (m *Manager) FetchOrderDetail(ctx context.Context, orderID, cookieID, cooki
 	return od, nil
 }
 
-// parseAPIResponse 封装parseAPI响应业务协调。
+// parseAPIResponse 从浏览器拦截的订单详情响应中提取状态与实付金额。
 func parseAPIResponse(od *OrderDetail, data map[string]any) {
-	// 订单状态。
-	if ut, ok := data["utArgs"].(map[string]any); ok {
-		if // code、ok 用于本次流程后续判断的code、ok
-		code, ok := ut["orderStatus"].(float64); ok {
-			if // s、ok 用于本次流程后续判断的s、ok
-			s, ok := orderStatusMap[int(code)]; ok {
-				od.OrderStatus = s
-			}
+	// rawCode、mainTitle、statusName 和 itemStatus 保存平台状态码与中文展示文案。
+	rawCode, mainTitle, statusName, itemStatus := "", "", "", ""
+	// numericCode、hasNumericCode 标记 utArgs.orderStatus 是否解析出整数状态码。
+	numericCode, hasNumericCode := 0, false
+	// ut 保存订单详情响应中的 utArgs 节点。
+	ut, _ := data["utArgs"].(map[string]any)
+	if ut != nil {
+		// codeFloat、isFloat 识别 JSON 数字形态的平台状态码。
+		if codeFloat, isFloat := ut["orderStatus"].(float64); isFloat {
+			numericCode, hasNumericCode = int(codeFloat), true
+			rawCode = fmt.Sprintf("%d", numericCode)
+		} else {
+			// codeText 保存字符串形态的平台状态码。
+			codeText, _ := ut["orderStatus"].(string)
+			rawCode = strings.TrimSpace(codeText)
 		}
+		// mainTitleText 保存平台展示的主标题。
+		mainTitleText, _ := ut["orderMainTitle"].(string)
+		// statusNameText 保存平台展示的状态说明文案。
+		statusNameText, _ := ut["orderStatusName"].(string)
+		mainTitle = strings.TrimSpace(mainTitleText)
+		statusName = strings.TrimSpace(statusNameText)
 	}
-	// 组件中找金额和规格。
+	// 组件中找金额、规格与状态展示文案。
 	comps, _ := data["components"].([]any)
-	// c 表示当前遍历过程中的c
+	// c 表示当前遍历过程中的组件节点。
 	for _, c := range comps {
-		// cm、ok 用于本次流程后续判断的cm、ok
+		// cm、ok 保存当前组件对象。
 		cm, ok := c.(map[string]any)
 		if !ok {
 			continue
 		}
+		if cm["render"] == "orderStatusVO" && mainTitle == "" {
+			// statusData 保存状态栏组件的数据节点。
+			statusData, _ := cm["data"].(map[string]any)
+			// statusInfo 保存状态栏标题对象。
+			statusInfo, _ := statusData["orderStatusInfo"].(map[string]any)
+			// statusTitle 保存状态栏标题文本。
+			statusTitle, _ := statusInfo["title"].(string)
+			mainTitle = strings.TrimSpace(statusTitle)
+		}
 		if cm["render"] == "orderInfoVO" {
 			// 当前接口把 priceInfo 放在 component.data 下；兼容旧结构的顶层字段。
 			componentData, _ := cm["data"].(map[string]any)
-			// priceInfo 用于本次流程后续判断的priceInfo
+			// itemInfo 保存商品子状态所在的商品节点。
+			itemInfo, _ := componentData["itemInfo"].(map[string]any)
+			if itemInfo != nil && itemStatus == "" {
+				// itemStatusText 保存商品卡片上的子状态文案（如“退款中”）。
+				itemStatusText, _ := itemInfo["status"].(string)
+				itemStatus = strings.TrimSpace(itemStatusText)
+			}
+			// priceInfo 保存成交价展示节点。
 			priceInfo, _ := componentData["priceInfo"].(map[string]any)
 			if priceInfo == nil {
 				priceInfo, _ = cm["priceInfo"].(map[string]any)
 			}
 			if priceInfo != nil {
-				// amount 用于本次流程后续判断的amount
+				// amount 保存成交金额对象。
 				amount, _ := priceInfo["amount"].(map[string]any)
-				if // v、ok 用于本次流程后续判断的v、ok
-				v, ok := amount["value"].(string); ok {
-					od.Amount = v
+				// amountValue 保存字符串形式的实付金额。
+				if amountValue, hasAmount := amount["value"].(string); hasAmount {
+					od.Amount = amountValue
 				}
 			}
+		}
+	}
+	// resolved 优先采用平台中文状态语义，缺失时再回退数字状态码映射。
+	resolved := mtop.ResolveOrderDetailStatus(rawCode, itemStatus, mainTitle, statusName)
+	if resolved != "" && resolved != rawCode {
+		od.OrderStatus = resolved
+		return
+	}
+	if !hasNumericCode && rawCode != "" {
+		// scanErr 记录字符串数字状态码的解析结果。
+		if _, scanErr := fmt.Sscanf(rawCode, "%d", &numericCode); scanErr == nil {
+			hasNumericCode = true
+		}
+	}
+	if hasNumericCode {
+		// mappedStatus、found 保存数字状态码兜底映射的结果。
+		if mappedStatus, found := orderStatusMap[numericCode]; found {
+			od.OrderStatus = mappedStatus
 		}
 	}
 }

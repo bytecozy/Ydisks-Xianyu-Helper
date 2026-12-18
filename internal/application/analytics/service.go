@@ -13,10 +13,10 @@ import (
 )
 
 // ValidOrderStatuses 是参与订单分析的有效状态候选集合。
-var ValidOrderStatuses = []string{"pending_ship", "paid", "2", "shipped", "3", "completed", "4", "11"}
+var ValidOrderStatuses = []string{"pending_ship", "paid", "2", "shipped", "3", "completed", "4"}
 
 // salesStatuses 是销售统计需要纳入的订单状态候选集合（含历史数字码别名），覆盖已发货、已完成与已取消。
-var salesStatuses = []string{"shipped", "3", "completed", "4", "11", "cancelled", "6", "8", "10", "12"}
+var salesStatuses = []string{"shipped", "3", "completed", "4", "cancelled", "6", "12"}
 
 // Stage 标识订单分析失败的查询阶段。
 type Stage string
@@ -472,7 +472,7 @@ func normalizeStatus(status string) string {
 	// normalized 是历史平台数字状态到业务名称的兼容映射。
 	normalized, ok := map[string]string{
 		"paid": "pending_ship", "1": "processing", "2": "pending_ship", "3": "shipped", "4": "completed",
-		"5": "refunding", "6": "cancelled", "7": "refunding", "8": "cancelled", "9": "refunding", "10": "cancelled", "11": "completed", "12": "cancelled",
+		"5": "refunding", "6": "cancelled", "7": "refunding", "8": "refunding", "9": "refunding", "10": "refunding", "11": "refunding", "12": "cancelled",
 	}[status]
 	if ok {
 		return normalized

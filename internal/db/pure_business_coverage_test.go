@@ -15,9 +15,9 @@ func TestPureBusinessHelpers(t *testing.T) {
 		"1":            []string{"processing", "1"},
 		"paid":         []string{"pending_ship", "paid", "2", "pending_delivery"},
 		"3":            []string{"shipped", "3"},
-		"completed":    []string{"completed", "4", "11"},
-		"5":            []string{"refunding", "5", "7", "9"},
-		"cancelled":    []string{"cancelled", "6", "8", "10", "12"},
+		"completed":    []string{"completed", "4"},
+		"5":            []string{"refunding", "5", "7", "8", "9", "10", "11"},
+		"cancelled":    []string{"cancelled", "6", "12"},
 		"unrecognized": []string{"unrecognized"},
 	}
 	// status、want 分别表示当前订单状态输入和期望的查询候选值。

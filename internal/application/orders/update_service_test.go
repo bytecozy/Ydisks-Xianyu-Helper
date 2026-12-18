@@ -166,7 +166,7 @@ func TestUpdateServiceOwnershipAndReadErrors(t *testing.T) {
 // TestOrderNormalizationHelpersCoversStatusAndAmountBoundaries 验证订单状态码和金额文本的完整归一化边界。
 func TestOrderNormalizationHelpersCoversStatusAndAmountBoundaries(t *testing.T) {
 	// statuses 保存平台状态码到应用状态的映射样例。
-	statuses := map[string]string{"paid": "pending_ship", "1": "processing", "2": "pending_ship", "3": "shipped", "4": "completed", "11": "completed", "5": "refunding", "7": "refunding", "9": "refunding", "6": "cancelled", "8": "cancelled", "10": "cancelled", "12": "cancelled", "": "unknown", "custom": "custom"}
+	statuses := map[string]string{"paid": "pending_ship", "1": "processing", "2": "pending_ship", "3": "shipped", "4": "completed", "5": "refunding", "7": "refunding", "8": "refunding", "9": "refunding", "10": "refunding", "11": "refunding", "6": "cancelled", "12": "cancelled", "": "unknown", "custom": "custom"}
 	// status、want 表示当前状态码及期望的应用状态。
 	for status, want := range statuses {
 		// got 保存当前平台状态码归一化后的应用状态。

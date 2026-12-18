@@ -421,3 +421,86 @@ func TestParseOrderDetailKeepsDecimalForNumericAmount(t *testing.T) {
 		}
 	}
 }
+
+// TestParseOrderDetailResolvesRealPlatformRefundAndTerminalStates 验证闲鱼实测订单详情载荷中的退款中（状态码 8/11）、退款成功（12）、未付款关闭（6）与交易成功（含售后有退款）都能准确归一。
+func TestParseOrderDetailResolvesRealPlatformRefundAndTerminalStates(t *testing.T) {
+	// cases 覆盖线上抓取的真实闲鱼 mtop.idle.web.trade.order.detail 状态载荷。
+	cases := []struct {
+		name       string
+		payload    string
+		wantStatus string
+		wantRaw    string
+	}{
+		{
+			name:       "shipped buyer refund requested code 8",
+			payload:    `{"utArgs":{"orderStatus":"8","orderMainTitle":"买家申请退款，请尽快处理","orderStatusName":"买家申请退款，需要卖家确认退款协议"},"components":[{"render":"orderStatusVO","data":{"orderStatusInfo":{"title":"买家申请退款，请尽快处理"}}},{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1","status":"退款中"},"priceInfo":{"amount":{"value":"78.00"}}}}]}`,
+			wantStatus: "refunding",
+			wantRaw:    "8",
+		},
+		{
+			name:       "shipped seller rejected dispute code 11",
+			payload:    `{"utArgs":{"orderStatus":"11","orderMainTitle":"客服介入中","orderStatusName":"卖家不同意退款协议，等待买家修改"},"components":[{"render":"orderStatusVO","data":{"orderStatusInfo":{"title":"客服介入中"}}},{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1","status":"退款中"},"priceInfo":{"amount":{"value":"1065.00"}}}}]}`,
+			wantStatus: "refunding",
+			wantRaw:    "11",
+		},
+		{
+			name:       "unshipped refund succeeded code 12",
+			payload:    `{"utArgs":{"orderStatus":"12","orderMainTitle":"交易关闭，有退款","orderStatusName":"退款成功"},"components":[{"render":"orderStatusVO","data":{"orderStatusInfo":{"title":"交易关闭，有退款"}}},{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1"},"priceInfo":{"amount":{"value":"78.00"}}}}]}`,
+			wantStatus: "cancelled",
+			wantRaw:    "12",
+		},
+		{
+			name:       "unpaid buyer closed code 6",
+			payload:    `{"utArgs":{"orderStatus":"6","orderMainTitle":"交易关闭","orderStatusName":"买家关闭了这笔交易"},"components":[{"render":"orderStatusVO","data":{"orderStatusInfo":{"title":"交易关闭"}}},{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1"},"priceInfo":{"amount":{"value":"78.00"}}}}]}`,
+			wantStatus: "cancelled",
+			wantRaw:    "6",
+		},
+		{
+			name:       "shipped normal code 3",
+			payload:    `{"utArgs":{"orderStatus":"3","orderMainTitle":"已发货，待买家确认收货","orderStatusName":"宝贝已发出，买家还没确认收货"},"components":[{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1"},"priceInfo":{"amount":{"value":"145.00"}}}}]}`,
+			wantStatus: "shipped",
+			wantRaw:    "3",
+		},
+		{
+			name:       "completed normal code 4",
+			payload:    `{"utArgs":{"orderStatus":"4","orderMainTitle":"交易成功","orderStatusName":"买家已确认收货，交易成功"},"components":[{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1"},"priceInfo":{"amount":{"value":"249.00"}}}}]}`,
+			wantStatus: "completed",
+			wantRaw:    "4",
+		},
+		{
+			name:       "completed with after-sales refund code 4",
+			payload:    `{"utArgs":{"orderStatus":"4","orderMainTitle":"交易成功，有退款","orderStatusName":"买家已确认收货，交易成功"},"components":[{"render":"orderStatusVO","data":{"orderStatusInfo":{"title":"交易成功，有退款"}}},{"render":"orderInfoVO","data":{"itemInfo":{"buyAmount":"1"},"priceInfo":{"amount":{"value":"248.00"}}}}]}`,
+			wantStatus: "completed",
+			wantRaw:    "4",
+		},
+		{
+			name:       "orderStatusVO title fallback without utArgs titles",
+			payload:    `{"utArgs":{"orderStatus":"99"},"components":[{"render":"orderStatusVO","data":{"orderStatusInfo":{"title":"买家申请退款，请尽快处理"}}}]}`,
+			wantStatus: "refunding",
+			wantRaw:    "99",
+		},
+		{
+			name:       "minimal numeric only payload keeps raw code for NormalizeOrderStatus",
+			payload:    `{"utArgs":{"orderStatus":"8"}}`,
+			wantStatus: "8",
+			wantRaw:    "8",
+		},
+	}
+	// tc 是当前验证的真实订单详情状态场景。
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// data 是解码后的订单详情 JSON 根节点。
+			var data map[string]any
+			// err 是测试载荷 JSON 解码错误。
+			if err := json.Unmarshal([]byte(tc.payload), &data); err != nil {
+				t.Fatal(err)
+			}
+			// got 是订单详情解析结果。
+			got := parseOrderDetailData(data)
+			if got.OrderStatus != tc.wantStatus || got.RawOrderStatus != tc.wantRaw {
+				t.Fatalf("got=(status:%q, raw:%q, title:%q, name:%q, item:%q) want=(%q, %q)",
+					got.OrderStatus, got.RawOrderStatus, got.PlatformTitle, got.PlatformStatusName, got.ItemStatus, tc.wantStatus, tc.wantRaw)
+			}
+		})
+	}
+}

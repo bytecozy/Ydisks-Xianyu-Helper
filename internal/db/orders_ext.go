@@ -162,11 +162,11 @@ func normalizedStatusCandidates(status string) []string {
 	case "shipped":
 		return []string{"shipped", "3"}
 	case "completed":
-		return []string{"completed", "4", "11"}
+		return []string{"completed", "4"}
 	case "refunding":
-		return []string{"refunding", "5", "7", "9"}
+		return []string{"refunding", "5", "7", "8", "9", "10", "11"}
 	case "cancelled":
-		return []string{"cancelled", "6", "8", "10", "12"}
+		return []string{"cancelled", "6", "12"}
 	case "unknown":
 		return []string{status}
 	default:
@@ -482,11 +482,12 @@ func (o *Orders) SoftDeleteMissingForCookie(ctx context.Context, cookieID string
 }
 
 // OrderStatusMap 将数字状态码转换为文本状态。
+// 闲鱼 C2C 逆向子状态中 8=买家申请退款待卖家确认、11=卖家拒退/客服介入，与 5/7/9/10 同属退款中；6=交易关闭、12=退款成功。
 var OrderStatusMap = map[string]string{
 	"paid": "pending_ship", "pending_delivery": "pending_ship",
 	"1": "processing", "2": "pending_ship", "3": "shipped", "4": "completed",
-	"5": "refunding", "6": "cancelled", "7": "refunding", "8": "cancelled",
-	"9": "refunding", "10": "cancelled", "11": "completed", "12": "cancelled",
+	"5": "refunding", "6": "cancelled", "7": "refunding", "8": "refunding",
+	"9": "refunding", "10": "refunding", "11": "refunding", "12": "cancelled",
 }
 
 // pendingShipStatuses 是库内可能出现的全部“待发货”存量取值：规范文本、历史 paid、平台数字码 2 与 pending_delivery 别名。
@@ -504,8 +505,8 @@ func pendingShipStatusSQLList() string {
 	return "(" + strings.Join(quoted, ",") + ")"
 }
 
-// completedStatuses 是库内可能出现的全部“交易成功”存量取值：规范文本，以及历史上由订单详情原样写入的平台数字码 4、11。
-var completedStatuses = []string{"completed", "4", "11"}
+// completedStatuses 是库内可能出现的全部“交易成功”存量取值：规范文本及平台数字码 4。
+var completedStatuses = []string{"completed", "4"}
 
 // completedStatusSQLList 返回交易成功取值的 SQL 字面量列表（含括号），内容全部来自 completedStatuses 常量，不含用户输入。
 func completedStatusSQLList() string {

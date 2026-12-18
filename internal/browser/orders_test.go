@@ -12,8 +12,9 @@ func TestOrderStatusMap(t *testing.T) {
 		expect string
 	}{
 		{1, "processing"}, {2, "pending_ship"}, {3, "shipped"},
-		{4, "completed"}, {7, "refunding"}, {8, "cancelled"},
-		{9, "refunding"}, {10, "cancelled"}, {11, "completed"}, {12, "cancelled"},
+		{4, "completed"}, {5, "refunding"}, {6, "cancelled"},
+		{7, "refunding"}, {8, "refunding"}, {9, "refunding"},
+		{10, "refunding"}, {11, "refunding"}, {12, "cancelled"},
 	}
 	// c 表示当前遍历过程中的c
 	for _, c := range cases {
@@ -35,6 +36,61 @@ func TestParseAPIResponseStatusCode(t *testing.T) {
 	parseAPIResponse(od, data)
 	if od.OrderStatus != "pending_ship" {
 		t.Errorf("got %q, want pending_ship", od.OrderStatus)
+	}
+}
+
+// TestParseAPIResponseRefundSubstates 验证浏览器回退解析不会把退款中状态码 8/11 误判为已取消或已完成。
+func TestParseAPIResponseRefundSubstates(t *testing.T) {
+	// cases 覆盖已发货退款待处理（8）与拒退客服介入（11）两种真实载荷。
+	cases := []struct {
+		name string
+		data map[string]any
+		want string
+	}{
+		{
+			name: "buyer refund requested code 8",
+			data: map[string]any{
+				"utArgs": map[string]any{
+					"orderStatus":     "8",
+					"orderMainTitle":  "买家申请退款，请尽快处理",
+					"orderStatusName": "买家申请退款，需要卖家确认退款协议",
+				},
+			},
+			want: "refunding",
+		},
+		{
+			name: "seller rejected dispute code 11",
+			data: map[string]any{
+				"utArgs": map[string]any{
+					"orderStatus":     float64(11),
+					"orderMainTitle":  "客服介入中",
+					"orderStatusName": "卖家不同意退款协议，等待买家修改",
+				},
+			},
+			want: "refunding",
+		},
+		{
+			name: "refund succeeded code 12",
+			data: map[string]any{
+				"utArgs": map[string]any{
+					"orderStatus":     "12",
+					"orderMainTitle":  "交易关闭，有退款",
+					"orderStatusName": "退款成功",
+				},
+			},
+			want: "cancelled",
+		},
+	}
+	// tc 是当前验证的浏览器解析状态场景。
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// od 是待填充的浏览器订单详情结构。
+			od := &OrderDetail{}
+			parseAPIResponse(od, tc.data)
+			if od.OrderStatus != tc.want {
+				t.Fatalf("got %q, want %q", od.OrderStatus, tc.want)
+			}
+		})
 	}
 }
 

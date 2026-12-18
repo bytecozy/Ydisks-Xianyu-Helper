@@ -216,11 +216,11 @@ func NormalizeOrderStatus(status string) string {
 		return "pending_ship"
 	case "3":
 		return "shipped"
-	case "4", "11":
+	case "4":
 		return "completed"
-	case "5", "7", "9":
+	case "5", "7", "8", "9", "10", "11":
 		return "refunding"
-	case "6", "8", "10", "12":
+	case "6", "12":
 		return "cancelled"
 	case "":
 		return "unknown"

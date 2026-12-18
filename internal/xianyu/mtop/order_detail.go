@@ -15,13 +15,27 @@ import (
 	"xianyu-go/internal/xianyu/protocol"
 )
 
-// OrderDetailResult 是订单详情接口中自动发货需要的字段。
+// OrderDetailResult 是订单详情接口中自动发货与状态刷新需要的字段。
 type OrderDetailResult struct {
-	Quantity       string
-	SpecName       string
-	SpecValue      string
-	OrderStatus    string
-	Amount         string
+	// Quantity 是平台返回的成交数量。
+	Quantity string
+	// SpecName 是平台返回的规格名称。
+	SpecName string
+	// SpecValue 是平台返回的规格值。
+	SpecValue string
+	// OrderStatus 是结合平台中文状态与数字状态码解析出的订单状态。
+	OrderStatus string
+	// RawOrderStatus 是 utArgs.orderStatus 原始取值，用于日志诊断。
+	RawOrderStatus string
+	// PlatformTitle 是平台页面主标题（utArgs.orderMainTitle 或 orderStatusVO.orderStatusInfo.title）。
+	PlatformTitle string
+	// PlatformStatusName 是平台状态说明文案（utArgs.orderStatusName）。
+	PlatformStatusName string
+	// ItemStatus 是商品节点附带的交易子状态标签（如“退款中”）。
+	ItemStatus string
+	// Amount 是订单实付金额。
+	Amount string
+	// UpdatedCookies 是本次请求吸收的更新 Cookie。
 	UpdatedCookies string
 }
 
@@ -43,6 +57,14 @@ func (c *ClientImpl) FetchOrderDetail(ctx context.Context, cookiesStr, orderID s
 		currentCookies = updated
 		if err == nil && result != nil {
 			result.UpdatedCookies = currentCookies
+			c.logInfo("订单详情状态解析",
+				"order_id", orderID,
+				"order_status", result.OrderStatus,
+				"raw_status", result.RawOrderStatus,
+				"platform_title", result.PlatformTitle,
+				"platform_status_name", result.PlatformStatusName,
+				"item_status", result.ItemStatus,
+			)
 			return result, nil
 		}
 		if err == nil {
@@ -128,7 +150,62 @@ func parseOrderDetailData(data map[string]any) *OrderDetailResult {
 	// result 保存递归扫描得到的订单详情字段；平台未返回 buyAmount 时数量保持为空，由调用方决定是否可靠，绝不默认成 1。
 	result := &OrderDetailResult{}
 	collectOrderDetailData(data, result, 0)
+	result.OrderStatus = ResolveOrderDetailStatus(result.RawOrderStatus, result.ItemStatus, result.PlatformTitle, result.PlatformStatusName)
 	return result
+}
+
+// ResolveOrderDetailStatus 结合平台展示文案与原始状态码解析订单状态。
+// 闲鱼详情接口的 utArgs.orderStatus 数字码在退款/维权子状态下容易与历史猜测表漂移（如 8=买家申请退款、11=卖家拒退/客服介入），
+// 因此当响应中存在明确的中文状态标签时优先按语义判定，缺失时再回退原始状态码。
+func ResolveOrderDetailStatus(rawCode, itemStatus, mainTitle, statusName string) string {
+	// trimmedItemStatus 是商品卡片上的子状态标签（进行中退款固定为“退款中”）。
+	trimmedItemStatus := strings.TrimSpace(itemStatus)
+	if trimmedItemStatus != "" {
+		if resolved := /* resolved 是按商品子状态判定出的规范状态。 */ classifyOrderDetailText(trimmedItemStatus); resolved != "" {
+			return resolved
+		}
+	}
+	// candidate 是按优先级排列的平台状态展示文本。
+	for _, candidate := range []string{strings.TrimSpace(mainTitle), strings.TrimSpace(statusName)} {
+		if candidate == "" {
+			continue
+		}
+		if resolved := /* resolved 是按平台主标题或状态说明判定出的规范状态。 */ classifyOrderDetailText(candidate); resolved != "" {
+			return resolved
+		}
+	}
+	return strings.TrimSpace(rawCode)
+}
+
+// classifyOrderDetailText 根据闲鱼订单详情中的明确中文状态文案映射到规范订单状态；无法确定时返回空串。
+func classifyOrderDetailText(text string) string {
+	// normalized 去除首尾空白，保留原文语义匹配。
+	normalized := strings.TrimSpace(text)
+	if normalized == "" {
+		return ""
+	}
+	// rules 按优先级列出闲鱼中文状态关键词与对应规范状态（终态优先于进行中退款，避免“交易关闭/交易成功，有退款”被误判）。
+	rules := []struct {
+		status string
+		tokens []string
+	}{
+		{status: "cancelled", tokens: []string{"交易关闭", "已关闭", "退款成功", "已退款", "关闭了这笔交易", "取消了订单"}},
+		{status: "completed", tokens: []string{"交易成功", "已完成", "买家已确认收货"}},
+		{status: "refunding", tokens: []string{"退款中", "退货中", "维权中", "申请退款", "待处理退款", "退款待处理", "确认退款协议", "不同意退款", "拒绝退款", "等待买家修改", "等待买家退货", "客服介入", "小二介入"}},
+		{status: "shipped", tokens: []string{"已发货", "待买家确认收货", "还没确认收货", "待收货"}},
+		{status: "pending_ship", tokens: []string{"待发货", "等待卖家发货", "已付款"}},
+		{status: "processing", tokens: []string{"待付款", "等待买家付款", "处理中"}},
+	}
+	// rule 表示当前检查的状态分类规则。
+	for _, rule := range rules {
+		// token 表示当前匹配的平台中文状态关键词。
+		for _, token := range rule.tokens {
+			if strings.Contains(normalized, token) {
+				return rule.status
+			}
+		}
+	}
+	return ""
 }
 
 // collectOrderDetailData 递归扫描订单详情节点，并把识别出的字段合并到结果中。
@@ -140,9 +217,21 @@ func collectOrderDetailData(node any, result *OrderDetailResult, depth int) {
 	// value 保存当前响应节点的具体 JSON 类型，便于兼容对象、数组和二次编码文本。
 	switch value := node.(type) {
 	case map[string]any:
-		// utArgs 保存平台订单状态的容器；状态只接受第一个非空结果。
-		if utArgs, ok := value["utArgs"].(map[string]any); ok && result.OrderStatus == "" {
-			result.OrderStatus = mtopString(utArgs["orderStatus"])
+		// utArgs 保存平台订单状态的容器；各状态字段只接受第一个非空结果。
+		if utArgs, ok := value["utArgs"].(map[string]any); ok {
+			if result.RawOrderStatus == "" {
+				result.RawOrderStatus = strings.TrimSpace(mtopString(utArgs["orderStatus"]))
+			}
+			if result.PlatformTitle == "" {
+				result.PlatformTitle = strings.TrimSpace(mtopString(utArgs["orderMainTitle"]))
+			}
+			if result.PlatformStatusName == "" {
+				result.PlatformStatusName = strings.TrimSpace(mtopString(utArgs["orderStatusName"]))
+			}
+		}
+		// orderStatusInfo 保存订单状态栏标题，作为 utArgs.orderMainTitle 缺失时的兜底。
+		if statusInfo, ok := value["orderStatusInfo"].(map[string]any); ok && result.PlatformTitle == "" {
+			result.PlatformTitle = strings.TrimSpace(mtopString(statusInfo["title"]))
 		}
 		// itemInfo 保存平台订单商品节点；无论其位于 orderInfoVO 还是其他组件下都尝试解析。
 		if itemInfo, ok := value["itemInfo"]; ok {
@@ -196,6 +285,10 @@ func mergeOrderDetailItem(node any, result *OrderDetailResult) {
 	// quantity 保存当前商品节点中的购买数量；非空值覆盖较早的缺省值。
 	if quantity := mtopString(itemInfo["buyAmount"]); quantity != "" {
 		result.Quantity = quantity
+	}
+	// itemStatus 保存商品节点上的退款中子状态标签，避免被数字状态码误判。
+	if itemStatus := strings.TrimSpace(mtopString(itemInfo["status"])); itemStatus != "" && result.ItemStatus == "" {
+		result.ItemStatus = itemStatus
 	}
 	// specName、specValue 保存当前商品节点归一后的完整成交规格。
 	specName, specValue := orderSpecFromItemInfo(itemInfo)
