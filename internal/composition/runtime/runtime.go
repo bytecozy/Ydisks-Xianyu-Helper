@@ -7,10 +7,8 @@ import (
 
 	"xianyu-go/internal/adapter"
 	accountapp "xianyu-go/internal/application/account"
-	apikeyapp "xianyu-go/internal/application/apikey"
 	"xianyu-go/internal/application/lifecycle"
 	orderapp "xianyu-go/internal/application/orders"
-	"xianyu-go/internal/auth"
 	"xianyu-go/internal/automation"
 	"xianyu-go/internal/browser"
 	composition "xianyu-go/internal/composition"
@@ -19,6 +17,7 @@ import (
 	"xianyu-go/internal/netguard"
 	"xianyu-go/internal/renewal"
 	"xianyu-go/internal/server"
+	"xianyu-go/internal/xianyu"
 )
 
 // RuntimeOptions 是 cmd 已解析后交给组合根的运行时配置。
@@ -31,6 +30,8 @@ type RuntimeOptions struct {
 	WebDir string
 	// Addr 是 HTTP 监听地址。
 	Addr string
+	// LANAccessSetting 表示本进程由桌面安装包启动，监听范围可由管理页开关决定。
+	LANAccessSetting bool
 	// PublicBaseURL 是用户访问管理后台的对外根地址，用于通知中的查看链接；空值表示不生成链接。
 	PublicBaseURL string
 }
@@ -65,14 +66,16 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 		}
 		return services.RefreshRuntimeAccount(ctx, accountID)
 	}
-	// browserManager 是可选 Chromium 生命周期拥有者；禁用浏览器时保持 nil。
-	var browserManager *browser.Manager
-	if !options.NoBrowser {
-		browserManager = browser.NewManager(infrastructure.Logger)
+	// browserManager 是可选 Chromium 生命周期拥有者；禁用浏览器时启用静态兜底 UA 指纹。
+	browserManager := newRuntimeBrowserManager(options.NoBrowser, infrastructure.Logger)
+	// egressRuntime 持有进程级账号代理路由表、路由刷新器和浏览器驱逐函数；解析器在此安装。
+	egressRuntime, egressErr := newEgressRuntime(infrastructure.Store, browserManager)
+	if egressErr != nil {
+		return Runtime{}, egressErr
 	}
 	// runtimeBundle、bundleErr 分别是账号运行时依赖集合及其构造失败原因；对外地址只影响通知链接生成。
 	runtimeBundle, bundleErr := adapter.NewRuntimeBundle(infrastructure.Store, browserManager, infrastructure.Logger, initialOrderSync,
-		adapter.RuntimeBundleOptions{PublicBaseURL: options.PublicBaseURL, SoldItemRelist: func(ctx context.Context, accountID, itemID, orderID string) {
+		adapter.RuntimeBundleOptions{Egress: egressRuntime.registry, PublicBaseURL: options.PublicBaseURL, SoldItemRelist: func(ctx context.Context, accountID, itemID, orderID string) {
 			services.RelistSoldItem(ctx, accountID, itemID, orderID) // services 为 nil（尚未装配）时方法直接返回
 		}})
 	if bundleErr != nil {
@@ -96,6 +99,8 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 	renewalScheduler.SetVerificationRegistry(pendingVerifications)
 	// component 是按依赖顺序登记的基础后台组件，协调器负责后续取消和等待。
 	for _, component := range []lifecycle.NamedComponent{
+		// egress 必须先于账号运行时启动：路由载入失败时整个启动失败，避免绑定了代理的账号以本机 IP 连接（失败即停）。
+		{Name: "egress", Component: lifecycle.FuncComponent{StartFunc: egressRuntime.reloader.Start, CloseFunc: egressRuntime.reloader.Close}},
 		{Name: "notifier", Component: lifecycle.FuncComponent{StartFunc: func(ctx context.Context) error { runtimeBundle.Notifier.Start(ctx); return nil }, CloseFunc: runtimeBundle.Notifier.WaitContext}},
 		{Name: "account-manager", Component: lifecycle.FuncComponent{StartFunc: runtimeBundle.Manager.StartAll, CloseFunc: runtimeBundle.Manager.StopAllContext}},
 		{Name: "automation-scheduler", Component: lifecycle.FuncComponent{StartFunc: func(ctx context.Context) error { go automationScheduler.Run(ctx); return nil }, CloseFunc: automationScheduler.WaitContext}},
@@ -198,21 +203,18 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 		MTopClient: platformDependencies.MTOPClient, LongLoginClient: platformDependencies.LongLoginClient, QRLogin: platformDependencies.QRLoginService(),
 		PendingVerifications: pendingVerifications,
 		UpdateRunningCookie:  updateRunningCookie, SessionRecovery: sessionRecovery, LifecycleContext: lifecycleCoordinator.Context,
+		Egress: egressRuntime.registry, EgressReloader: egressRuntime.reloader, BrowserEvict: egressRuntime.browserEvict,
 	})
 	if buildErr != nil {
 		return Runtime{}, fmt.Errorf("构造应用服务集合失败: %w", buildErr)
 	}
-	// apiAccessTokens 是基于已迁移数据库仓储构造的访问令牌管理用例。
-	apiAccessTokens, apiAccessTokensErr := apikeyapp.NewService(adapter.NewAPIAccessTokenRepository(infrastructure.Store.APIAccessTokens))
-	if apiAccessTokensErr != nil {
-		return Runtime{}, fmt.Errorf("构造 API 访问令牌服务失败: %w", apiAccessTokensErr)
+	// httpBase、httpBaseErr 是不依赖应用服务集合的 HTTP transport 基础依赖及其构造错误。
+	httpBase, httpBaseErr := buildHTTPDependencies(options, infrastructure, databaseHealth)
+	if httpBaseErr != nil {
+		return Runtime{}, httpBaseErr
 	}
 	// serverDependencies、dependenciesErr 分别是投影给 HTTP transport 的依赖快照及其构造错误。
-	serverDependencies, dependenciesErr := ServerDependencies(services, HTTPDependencies{
-		Auth:            &auth.Service{Store: infrastructure.Store, Logger: infrastructure.Logger, Secure: options.SecureCookie},
-		APIAccessTokens: apiAccessTokens, WebDir: options.WebDir, Addr: options.Addr,
-		Logger: infrastructure.Logger, DatabaseHealth: databaseHealth,
-	}, sessionRecovery)
+	serverDependencies, dependenciesErr := ServerDependencies(services, httpBase, sessionRecovery)
 	if dependenciesErr != nil {
 		return Runtime{}, dependenciesErr
 	}
@@ -229,4 +231,17 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 		}
 	}
 	return Runtime{HTTPServer: httpServer, Lifecycle: lifecycleCoordinator}, nil
+}
+
+// newRuntimeBrowserManager 按启动模式返回浏览器管理器；禁用浏览器模式时写入静态兜底 UA 指纹，
+// 避免 WS /reg 等协议请求因无 Chromium 运行时指纹而触发 request.ua.empty。
+func newRuntimeBrowserManager(noBrowser bool, logger *slog.Logger) *browser.Manager {
+	if !noBrowser {
+		return browser.NewManager(logger)
+	}
+	xianyu.SetNoBrowserFallbackFingerprint()
+	if logger != nil {
+		logger.Info("无浏览器模式：已启用静态兜底浏览器指纹", "user_agent", xianyu.CurrentBrowserFingerprint().UserAgent)
+	}
+	return nil
 }

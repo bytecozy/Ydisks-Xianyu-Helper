@@ -16,8 +16,10 @@ import (
 
 // TaskAutoRate 用于本次流程后续判断的任务AutoRate
 const (
-	TaskAutoRate       = "auto_rate"
-	TaskAutoPolish     = "auto_polish"
+	TaskAutoRate   = "auto_rate"
+	TaskAutoPolish = "auto_polish"
+	// TaskAutoFlower 是买家确认收货后自动向买家索要小红花的账号任务。
+	TaskAutoFlower     = "auto_flower"
 	polishItemPageSize = 20
 	polishItemMaxPages = 20
 )
@@ -43,6 +45,8 @@ type AccountTaskClient interface {
 	RateBuyer(ctx context.Context, cookiesStr, tradeID, feedback string) (*mtop.AccountTaskResult, error)
 	FetchAllItems(ctx context.Context, cookiesStr string, pageSize, maxPages int) (*mtop.ItemListResult, error)
 	PolishItem(ctx context.Context, cookiesStr, itemID string) (*mtop.AccountTaskResult, error)
+	// RequireFlower 为已确认收货订单 tradeID 向买家索要小红花；平台会给买家推送求花卡片。
+	RequireFlower(ctx context.Context, cookiesStr, tradeID string) (*mtop.AccountTaskResult, error)
 }
 
 // accountTaskCookieWriter 表示能够保留 Cookie 快照 metadata 的账号任务写回能力。
@@ -202,6 +206,8 @@ func (c *accountTaskCoordinator) runConfiguredAccountTask(ctx context.Context, s
 		summary, err = c.runAutoRate(ctx, settings)
 	case TaskAutoPolish:
 		summary, err = c.runAutoPolish(ctx, settings, beijingNow(), true)
+	case TaskAutoFlower:
+		summary, err = c.runAutoFlower(ctx, settings)
 	default:
 		return AccountTaskSummary{TaskType: taskType}, fmt.Errorf("不支持的账号任务: %s", taskType)
 	}
@@ -266,6 +272,28 @@ func (c *accountTaskCoordinator) scanAccountTasks(ctx context.Context) {
 			} else {
 				c.logger.Debug("自动评价扫描完成", "account", setting.CookieID,
 					"found", summary.Found, "success", summary.Success, "failed", summary.Failed, "skipped", summary.Skipped)
+			}
+		}
+		if setting.AutoFlowerEnabled {
+			if // blocked 表示本轮自动评价刚把 Session 判定失效；同一轮不得再为该账号发起求花请求。
+			blocked, _ := c.accountTaskSessionBlocked(ctx, setting.CookieID); blocked {
+				continue
+			}
+			if // riskBlocked 表示本轮自动评价刚刚命中风控；同一轮扫描不得再为该账号发起求花请求。
+			riskBlocked, _ := c.accountTaskRiskBlocked(ctx, setting.CookieID); riskBlocked {
+				continue
+			}
+			// flowerSummary、flowerErr 保存本轮自动求花结果及其错误；风控与 Session 失效由 runConfiguredAccountTask 统一登记。
+			flowerSummary, flowerErr := c.runConfiguredAccountTask(ctx, setting, TaskAutoFlower)
+			if flowerErr != nil {
+				if errors.Is(flowerErr, errAccountTaskCredentialRenewed) {
+					c.logger.Info("自动求小红花因凭证续期暂停，下一轮自动重试", "account", setting.CookieID, "err", flowerErr)
+				} else {
+					c.logger.Warn("自动求小红花失败", "account", setting.CookieID, "err", flowerErr)
+				}
+			} else if flowerSummary.Found > 0 {
+				c.logger.Info("自动求小红花完成", "account", setting.CookieID,
+					"found", flowerSummary.Found, "success", flowerSummary.Success, "failed", flowerSummary.Failed, "skipped", flowerSummary.Skipped)
 			}
 		}
 		if setting.AutoPolishEnabled && polishDue(setting, now) {
@@ -366,6 +394,8 @@ func (c *accountTaskCoordinator) openAccountTaskCredentialSession(ctx context.Co
 	}
 	// requestContext 保存携带本轮 Cookie 会话的外部请求上下文。
 	var requestContext context.Context
+	// 声明出站账号作用域，使该请求按账号绑定的代理出站。
+	ctx = mtop.WithAccountScope(ctx, accountID)
 	// session 保存本轮平台响应的 Cookie 更新；完整快照优先于扁平 Cookie。
 	var session *mtop.CookieSession
 	// snapshot、complete 保存 metadata 中的完整 Cookie 快照及其有效性。
@@ -435,7 +465,7 @@ func (c *accountTaskCoordinator) runAutoRate(ctx context.Context, settings db.Ac
 		return summary, fmt.Errorf("账号任务存储未初始化")
 	}
 	// orderIDs、err 保存本地买家已确认收货候选订单及读取错误；该读取不触达闲鱼平台。
-	orderIDs, err := c.repository.DueAutoRateOrderIDs(ctx, settings.CookieID, 200)
+	orderIDs, err := c.repository.DueAutoRateOrderIDs(ctx, settings.CookieID, autoRateBatchLimit)
 	if err != nil {
 		return summary, fmt.Errorf("读取本地已评价订单: %w", err)
 	}

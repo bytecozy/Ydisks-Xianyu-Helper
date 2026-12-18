@@ -28,10 +28,10 @@ updateAccountTaskSettings,
 import { appendCardData,batchCreateCards,createCard,deleteCard,exportCard,getCardDetails,getCardSaleRecords,getCards,getCardAPIEditor,testCardAPI,updateCard } from './cards/api';
 import { getChatMessagePage,getChatMessages,getChatSessionPage,getChatSessions,markChatRead,sendChatImage,sendChatMessage } from './chat/api';
 import { getDashboardStats,getOrderAnalytics,getValidOrders } from './dashboard/api';
-import { cancelItemPublishBatch,createItem,deleteItem,deleteItemPublishBatch,getItemDetail,getItemPublishBatch,getItemPublishBatches,getItems,previewItemPublishBatch,publishItem,recommendPublishCategory,retryFailedItemPublishBatch,startItemPublishBatch,syncItemsFromAccount,updateItem } from './items/api';
+import { cancelItemPublishBatch,createItem,deleteItem,deleteItemPublishBatch,exportItems,getItemDetail,getItemPublishBatch,getItemPublishBatches,getItems,previewItemPublishBatch,publishItem,recommendPublishCategory,retryFailedItemPublishBatch,startItemPublishBatch,syncItemsFromAccount,updateItem } from './items/api';
 import { createNotificationChannel,deleteAccountNotifications,deleteMessageNotification,deleteNotificationChannel,getAccountBindings,getMessageNotifications,getNotificationChannel,getNotificationChannels,setAccountBindings,setMessageNotification,testNotificationChannel,updateNotificationChannel,updateSystemSettings as updateNotificationSystemSettings } from './notifications/api';
 import { OrderRefreshStillRunningError } from './orders/refreshErrors';
-import { adjustOrderPrice,cancelOrderRefreshJob,deleteOrder,getAdminStats,getOrderDeliveredCards,getOrderDetail,getOrders,manualShipOrder,syncOrders,syncSingleOrder,updateOrder } from './orders/api';
+import { adjustOrderPrice,approveOrderOwnership,cancelOrderRefreshJob,deleteOrder,getAdminStats,getOrderDeliveredCards,getOrderDetail,getOrderOwnershipApproval,getOrders,manualShipOrder,revokeOrderOwnership,sendOrderReviewGift,syncOrders,syncSingleOrder,updateOrder } from './orders/api';
 import { clearDefaultReplyRecords,clearItemGreetingRecords,deleteDefaultReply,deleteItemGreeting,getItemGreetings,saveItemGreeting,deleteReplyRule,deleteShippingRule,getAutomationIssues,getDefaultReplies,getDefaultReply,getReplyRules,getShippingRules,getShippingRulesPage,resolveAutomationRun,resolveDeferredAutomationTask,updateDefaultReply,updateReplyRule,updateShippingRule } from './rules/api';
 import { initializeAdmin,login,logout,verifySession } from './session/api';
 import { changePassword,fetchAIModels,getSystemSettings,updateLoginCredentials,updateSystemSettings } from './settings/api';
@@ -92,10 +92,11 @@ test('updateSystemSettings separates sensitive values into explicit commands', /
 });
 
 test('normalizeSystemSettingsUpdate separates every sensitive system setting', /* 当前回调验证共享归一器不会遗漏任一敏感系统设置。 */ () => {
-  // payload 是混合普通值和四类敏感值后的系统设置命令。
+  // payload 是混合普通值和五类敏感值后的系统设置命令。
   const payload = normalizeSystemSettingsUpdate({
     theme_color: 'blue',
     ai_api_key: 'test-ai-key',
+    ai_backup_api_key: 'test-backup-ai-key',
     smtp_password: 'test-smtp-password',
     qq_reply_secret_key: 'test-qq-secret',
     'captcha.remote_secret_key': 'test-captcha-secret',
@@ -103,6 +104,7 @@ test('normalizeSystemSettingsUpdate separates every sensitive system setting', /
   expect(payload.values).toEqual({ theme_color: 'blue' });
   expect(payload.secrets).toEqual({
     ai_api_key: { action: 'replace', value: 'test-ai-key' },
+    ai_backup_api_key: { action: 'replace', value: 'test-backup-ai-key' },
     smtp_password: { action: 'replace', value: 'test-smtp-password' },
     qq_reply_secret_key: { action: 'replace', value: 'test-qq-secret' },
     'captcha.remote_secret_key': { action: 'replace', value: 'test-captcha-secret' },
@@ -183,13 +185,17 @@ test('account task APIs keep rating and polish account-scoped', async () => {
 	stubContractFetch(fetchMock);
 	await updateAccountTaskSettings('a1', {
 		account_id: 'a1', auto_rate_enabled: true, rate_content: '交易愉快',
-		auto_polish_enabled: true, polish_time: '03:00',
+		auto_polish_enabled: true, polish_time: '03:00', auto_flower_enabled: true,
 	});
 	await runAccountTask('a1', 'auto_rate');
+	await runAccountTask('a1', 'auto_flower');
 	expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/account-tasks/a1');
 	expect(fetchMock.mock.calls[0][1].method).toBe('PUT');
+	// 保存请求必须携带求小红花开关，避免后端按“省略即保留”误判用户的关闭操作。
+	expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ auto_flower_enabled: true });
 	expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/account-tasks/a1/run');
 	expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ task_type: 'auto_rate' });
+	expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ task_type: 'auto_flower' });
 } /* 测试回调验证：account task APIs keep rating and polish account-scoped。 */);
 
 test('账号自动任务 API 转发外部取消信号', async () => {
@@ -201,7 +207,7 @@ test('账号自动任务 API 转发外部取消信号', async () => {
   stubContractFetch(fetchMock);
   // controller 是 AccountAutomation feature Hook 使用的请求控制器。
   const controller = new AbortController();
-  const settings = { account_id: 'a1', auto_rate_enabled: true, rate_content: '交易愉快', auto_polish_enabled: false, polish_time: '03:00' }; /* settings 表示settings。 */
+  const settings = { account_id: 'a1', auto_rate_enabled: true, rate_content: '交易愉快', auto_polish_enabled: false, polish_time: '03:00', auto_flower_enabled: false }; /* settings 表示settings。 */
   await getAccountTaskSettings('a1', { signal: controller.signal });
   await updateAccountTaskSettings('a1', settings, { signal: controller.signal });
   await runAccountTask('a1', 'auto_rate', { signal: controller.signal });
@@ -682,6 +688,16 @@ test('getAccountDetails normalizes show_browser and never exposes password', asy
   expect(accounts[0]).not.toHaveProperty('value');
 } /* 测试回调验证：getAccountDetails normalizes show_browser and never exposes password。 */);
 
+test('getAccountDetails 归一自动求小红花开关：仅明确 true 视为开启', async () => {
+  stubContractFetch(vi.fn().mockResolvedValue(jsonResponse([
+    { id: 'flower-on', enabled: true, auto_flower_enabled: true },
+    { id: 'flower-off', enabled: true, auto_flower_enabled: false },
+    { id: 'flower-missing', enabled: true },
+  ])));
+  const accounts = await getAccountDetails(); /* accounts 表示归一后的账号集合。 */
+  expect(accounts.map(/* account 是归一后的单个账号。 */ account => account.auto_flower_enabled)).toEqual([true, false, false]);
+} /* 测试回调验证：账号列表的求小红花开关归一。 */);
+
 test('列表 API 将 null 和历史 data 包裹统一为空数组', async () => {
   // fetchMock 依次模拟账号、商品、订单和规则接口的历史空响应。
   const fetchMock = vi.fn()
@@ -841,6 +857,20 @@ test('updateAccountAISettings 仅在调用方提供时提交订单阶段开关',
   expect(JSON.parse(fetchMock.mock.calls[0][1].body).order_context_enabled).toBe(true);
   expect(JSON.parse(fetchMock.mock.calls[1][1].body).order_context_enabled).toBe(false);
   expect('order_context_enabled' in JSON.parse(fetchMock.mock.calls[2][1].body)).toBe(false);
+});
+
+test('updateAccountAISettings 仅在调用方提供时提交 AI 转人工通知开关', /* 当前回调验证转人工开关显式开启、显式关闭均会提交，未提供时由服务端保留已保存值。 */ async () => {
+  // fetchMock 是账号 AI 设置保存接口的网络替身；每次调用返回新的响应对象，避免正文被重复读取。
+  const fetchMock = vi.fn().mockImplementation(/* 当前回调为每次请求生成独立的成功响应。 */ () => Promise.resolve(jsonResponse({ success: true })));
+  stubContractFetch(fetchMock);
+
+  await updateAccountAISettings('acc1', { ai_enabled: true, handoff_enabled: true });
+  await updateAccountAISettings('acc1', { ai_enabled: true, handoff_enabled: false });
+  await updateAccountAISettings('acc1', { ai_enabled: true });
+
+  expect(JSON.parse(fetchMock.mock.calls[0][1].body).handoff_enabled).toBe(true);
+  expect(JSON.parse(fetchMock.mock.calls[1][1].body).handoff_enabled).toBe(false);
+  expect('handoff_enabled' in JSON.parse(fetchMock.mock.calls[2][1].body)).toBe(false);
 });
 
 test('getShippingRules exposes buyer reviewed gift rules as automation rules', async () => {
@@ -1758,7 +1788,7 @@ const runVersionedChatTaskAPITest = async () => {
   await sendChatImage({ account_id: 'acc1', chat_id: 'chat-1', peer_user_id: 'buyer-1', image: new File(['image'], 'chat.png', { type: 'image/png' }) });
   await markChatRead('acc1', 'chat-1', []);
   await getAccountTaskSettings('acc1');
-  await updateAccountTaskSettings('acc1', { account_id: 'acc1', auto_rate_enabled: true, rate_content: '交易愉快', auto_polish_enabled: false, polish_time: '03:00' });
+  await updateAccountTaskSettings('acc1', { account_id: 'acc1', auto_rate_enabled: true, rate_content: '交易愉快', auto_polish_enabled: false, polish_time: '03:00', auto_flower_enabled: false });
   await runAccountTask('acc1', 'auto_rate');
 
   expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/chat/sessions?account_id=acc1&cursor=3&refresh=1', expect.objectContaining({ method: 'GET' }));
@@ -2005,7 +2035,73 @@ test('getOrderDeliveredCards 使用版本化路径并把秒级时间归一为毫
   const cards = await getOrderDeliveredCards('o 1');
   expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/orders/o%201/delivered-cards');
   expect(cards).toEqual([
-    { id: 2, content: 'K1', status: 'sold', cardName: '组A', deliveredAtMs: 200_000 },
-    { id: 1, content: 'K2', status: 'reserved', cardName: '接口', deliveredAtMs: 100_000 },
+    { id: 2, content: 'K1', status: 'sold', cardName: '组A', deliveredAtMs: 200_000, cookieId: 'acc1' },
+    { id: 1, content: 'K2', status: 'reserved', cardName: '接口', deliveredAtMs: 100_000, cookieId: 'acc1' },
   ]);
+});
+
+// 用例：改挂确认 adapter 使用版本化路径、把秒级时间归一为毫秒，并从订单详情读取待执行确认。
+test('改挂确认 adapter 的确认、撤销与读取', /* 改挂确认 adapter 用例回调。 */ async () => {
+  // approval 是服务端返回的确认 DTO。
+  const approval = { order_id: 'o 1', target_cookie_id: 'acc2', approved_at: 1_700_000_000 };
+  // fetchMock 依次返回确认、撤销、带确认的详情与不带确认的详情。
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(jsonResponse({ success: true, data: approval }))
+    .mockResolvedValueOnce(jsonResponse({ success: true }))
+    .mockResolvedValueOnce(jsonResponse({ success: true, data: { order_id: 'o 1', item_id: 'i', item_title: '', item_image: '', buyer_id: 'b', quantity: '1', amount: '1', order_status: 'shipped', status: 'shipped', cookie_id: 'acc1', created_at: '2026-12-01T00:00:00Z', ownership_approval: approval } }))
+    .mockResolvedValueOnce(jsonResponse({ success: true, data: { order_id: 'o 1', item_id: 'i', item_title: '', item_image: '', buyer_id: 'b', quantity: '1', amount: '1', order_status: 'shipped', status: 'shipped', cookie_id: 'acc1', created_at: '2026-12-01T00:00:00Z' } }));
+  stubContractFetch(fetchMock);
+  // expected 是归一后的确认 UI 模型。
+  const expected = { orderId: 'o 1', targetCookieId: 'acc2', approvedAtMs: 1_700_000_000_000 };
+  await expect(approveOrderOwnership('o 1', 'acc2')).resolves.toEqual(expected);
+  expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/orders/o%201/ownership-approval');
+  expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ target_cookie_id: 'acc2' });
+  await expect(revokeOrderOwnership('o 1')).resolves.toBeUndefined();
+  expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
+  await expect(getOrderOwnershipApproval('o 1')).resolves.toEqual(expected);
+  await expect(getOrderOwnershipApproval('o 1')).resolves.toBeNull();
+});
+
+// 用例：手动发货透传二次确认标记，并保留 needs_confirmation 状态。
+test('manualShipOrder 透传二次确认并保留待确认状态', /* 手动发货确认 adapter 用例回调。 */ async () => {
+  // fetchMock 返回一条待确认结果。
+  const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ partial_failure: true, message: 'm', success_count: 0, failed_count: 1, results: [{ order_id: 'o1', status: 'needs_confirmation', message: '曾发过货' }] }));
+  stubContractFetch(fetchMock);
+  // result 是归一后的批量结果。
+  const result = await manualShipOrder(['o1'], 'full_delivery', true);
+  expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ order_ids: ['o1'], ship_mode: 'full_delivery', confirm_prior_delivery: true });
+  expect(result.results[0].status).toBe('needs_confirmation');
+});
+
+// 用例：补发评价赠品 adapter 使用版本化路径并归一 sent/queued 结果。
+test('sendOrderReviewGift 归一补发结果', /* 补发评价赠品 adapter 用例回调。 */ async () => {
+  // fetchMock 依次返回立即发送与延迟入队结果。
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(jsonResponse({ success: true, data: { status: 'sent', started_rules: 1 } }))
+    .mockResolvedValueOnce(jsonResponse({ success: true, data: { status: 'queued', started_rules: 2 } }));
+  stubContractFetch(fetchMock);
+  await expect(sendOrderReviewGift('o 1')).resolves.toEqual({ status: 'sent', startedRules: 1 });
+  expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/orders/o%201/review-gift');
+  expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+  await expect(sendOrderReviewGift('o 1')).resolves.toEqual({ status: 'queued', startedRules: 2 });
+});
+
+// 用例：商品导出 adapter 按账号筛选拼接查询串，并从 Content-Disposition 还原文件名；失败抛出统一 ApiError。
+test('exportItems 按账号导出 CSV 并还原文件名', /* 商品导出 adapter 用例回调。 */ async () => {
+  // fetchMock 依次返回带文件名、无文件名与失败的响应。
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response('csv-all', { status: 200, headers: { 'Content-Type': 'text/csv', 'Content-Disposition': "attachment; filename*=utf-8''%E5%95%86%E5%93%81%E5%88%97%E8%A1%A8-20261209.csv" } }))
+    .mockResolvedValueOnce(new Response('csv-acc', { status: 200, headers: { 'Content-Type': 'text/csv' } }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ success: false, code: 'forbidden', message: '无权限操作该账号' }), { status: 403, headers: { 'content-type': 'application/json' } }));
+  stubContractFetch(fetchMock);
+  // all 是全部账号的导出结果。
+  const all = await exportItems('');
+  expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/items/export');
+  expect(all.filename).toBe('商品列表-20261209.csv');
+  expect(await all.blob.text()).toBe('csv-all');
+  // single 是单个账号的导出结果。
+  const single = await exportItems('acc 1');
+  expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/items/export?cookie_id=acc%201');
+  expect(single.filename).toBe('items.csv');
+  await expect(exportItems('other')).rejects.toMatchObject({ status: 403 });
 });

@@ -14,6 +14,19 @@
 
 Click Sync All Orders to fetch Xianyu orders. It reads the Xianyu sold-order list for the account chosen in the account drop-down (all of the current user’s accounts when none is chosen); the status tabs do not narrow it. Bulk sync does not read each order’s details; information the list does not provide, such as the specification, is filled in by Sync Order or on demand when automatic delivery is prepared. After a complete successful sync, local orders that no longer exist on Xianyu are marked deleted. Review the message (for example “订单列表同步完成，发现 N 个新订单”, with “恢复 X 单，修正 Y 单” appended when orders were restored or corrected) and any partial failures — the message lists the failed accounts or orders with reasons; handle them by checking account login state, network, and order data. The page waits about 90 seconds; after that it reports that the sync is still running in the background, already-synced orders are shown, and you should refresh later.
 
+When two accounts in the same system trade with each other, the order belongs to the seller account only. Receipt-confirmation and review reminders received by the buyer account do not create an order record, and an order previously recorded under the buyer account is reclaimed when the seller account syncs. It is not moved automatically when it has an unresolved reconciliation record, is already marked as shipped by the system or as review-requested, or the seller account already has execution records for it; those stay in the failure list.
+
+## Reassigning a mis-attributed order
+
+When an order was recorded under the wrong account of the same user (for example, it was already delivered by that account), the seller account's sync keeps reporting “订单归属待核验……未自动迁移” and deleting the order does not clear the conflict. Fix it from the order details instead of editing the database:
+
+1. Open the order's details. In the **归属复核** (ownership review) section, choose the real seller account and click **确认改挂到该账号** (confirm reassignment), then confirm the dialog. This only records your confirmation; it sends no platform request and does not move the order yet.
+2. Run **Sync All Orders** for that seller account. Only when Xianyu's sold-order list for that account returns the order is it moved; the sync message counts it among the corrected orders and the row reads “已按人工确认改挂到本账号”. The confirmation is used once.
+3. The order keeps its system-shipped mark, shipping times, and review-request count, and its old chat is cleared. Automatic delivery and the pending-shipment fallback do not deliver it again, and the old account's unfinished runs are stopped. Cards the old account sent stay in the order's delivered-cards list, labelled with the sending account.
+4. If cards were in fact never received, use Deliver Now → full delivery; because the order was delivered before, you must confirm a second time.
+
+The reassignment is still refused while the order has an unresolved reconciliation record or the seller account already has execution records for it. If the order changes after you confirm (for example, it is synced or edited again), the failure list shows “改挂确认已失效，请在订单详情重新确认”; confirm again. You can revoke a pending confirmation from the same section. Deleting either account removes the confirmation. Endpoints: `POST`/`DELETE /api/v1/orders/{order_id}/ownership-approval` with body `{"target_cookie_id": "..."}` for `POST`.
+
 Use Sync Order on one order to fetch it again through the order-detail interface (quantity, specification, amount, status, and so on). Sync does not replace paid-delivery rules; rules still match by account, product, and specification.
 
 ## Manual delivery
@@ -23,7 +36,19 @@ Only orders in Pending Shipment status can be shipped manually (Deliver Now is o
 - **Change Xianyu shipping status only:** sends no card and deducts no inventory; it only marks the Xianyu order as shipped. Use this when delivery happened elsewhere and the platform status was forgotten.
 - **Full delivery (match and send cards):** matches automation, obtains cards, sends them to the buyer, and changes the shipping status; this confirm-shipment is not limited by the account’s auto-confirm-shipment switch. The order’s account must be running online, not paused, and enabled, and the order needs a product ID, chat_id, and buyer ID. Use it only when no content has been sent and the status has not been changed.
 
-If you are unsure whether a card was already sent, inspect chat history, inventory changes, and automation exceptions before choosing full delivery. If the order already has a successful delivery-content snapshot but the Xianyu status was not synced, the system tells you to choose “change Xianyu shipping status only”.
+If you are unsure whether a card was already sent, inspect chat history, inventory changes, and automation exceptions before choosing full delivery. When the order is already marked as shipped by the system or has delivered-card records (including cards sent by another account before a reassignment), full delivery first asks you to confirm again and does nothing if you cancel. If the order already has a successful delivery-content snapshot but the Xianyu status was not synced, the system tells you to choose “change Xianyu shipping status only”.
+
+## Resending a missed review gift
+
+Review gifts are sent when the seller account receives Xianyu's "有新交易评价" (new review) system card. If the buyer has reviewed but the rule log has no Buyer Review entry and the gift was not sent, the card was not received or not recognized (for example the account was offline when the buyer reviewed). Check the runtime log first:
+
+- "收到买家评价系统事件" (review system event received) means the card arrived; look at the rule log for why it was skipped.
+- "收到疑似评价卡片但未识别为买家评价" (suspected review card not recognized) means a card arrived but did not match the known protocol. The line includes `reason` (`missing_review_key` or `not_system_message`) and `update_key_shape` with chat and order numbers removed; include them when reporting an issue.
+- Neither line means the card never reached the account.
+
+To send the gift anyway, open the order's details. Completed and shipped orders have a **评价赠品** (review gift) section; click **补发评价赠品** (resend review gift) and confirm. It runs the account's enabled Review Gift rules once for the order and records the review time, so timed review reminders stop for that order. It shares duplicate protection with the review card: the same rule never sends twice for the same order, even if the review card arrives later. If the last attempt failed because it was definitely not sent, the system retries it automatically and the button reports that instead of sending again.
+
+The order must be completed or marked as shipped by the system, belong to an online, enabled, unpaused account, and have a product ID, chat_id, and buyer ID. No Xianyu platform request is made except the chat messages that deliver the gift. Endpoint: `POST /api/v1/orders/{order_id}/review-gift` (no body); 409 means already sent, retry pending, or not eligible, and 422 means no enabled Review Gift rule matches.
 
 ## Changing the price of an unpaid order
 
@@ -43,4 +68,4 @@ Edit Order can correct status (Processing, Pending Shipment, Shipped, Completed,
 
 ## Delivered cards
 
-Order details include a **Delivered cards** section listing the cards sent for that order (from the card sales ledger), shown in plain text with a copy button; records whose delivery result is uncertain are tagged “待核对” (to verify). Content is read on demand and returned with `no-store` caching; only the owner can see it. With no records it shows “暂无自动发货卡密记录” (orders from before the upgrade, manual delivery, or non-card delivery produce no records — the UI hint text). See [Card Inventory](Card-Inventory).
+Order details include a **Delivered cards** section listing the cards sent for that order (from the card sales ledger), shown in plain text with a copy button; records whose delivery result is uncertain are tagged “待核对” (to verify), and cards sent by another account before the order was reassigned are labelled with that account. Content is read on demand and returned with `no-store` caching; only the owner can see it. With no records it shows “暂无自动发货卡密记录” (orders from before the upgrade, manual delivery, or non-card delivery produce no records — the UI hint text). See [Card Inventory](Card-Inventory).

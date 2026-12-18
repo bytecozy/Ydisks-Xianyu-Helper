@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"xianyu-go/internal/logging"
+	"xianyu-go/internal/xianyu/egress"
 	"xianyu-go/internal/xianyu/mtop"
 	"xianyu-go/internal/xianyu/ws"
 )
@@ -36,6 +37,7 @@ func (c *connectionCoordinator) run(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	// 账号标识挂到运行 ctx：Token 获取、续期等下游 MTOP/WS 日志无需逐处传参即可按账号检索。
 	ctx = logging.With(ctx, slog.String("account", a.CookieID))
+	ctx = mtop.WithAccountScope(ctx, a.CookieID) // 声明出站账号作用域：派生的 MTOP/续期请求按该账号绑定的代理出站
 	defer func() {
 		cancel()
 		// shutdownCtx、shutdownCancel 提供独立于 parent 取消状态的有限 Join 预算；
@@ -218,6 +220,12 @@ func (c *connectionCoordinator) handleWSOpenFailure(ctx context.Context, openErr
 		return a.handleWSConnectFailure(ctx, openErr)
 	}
 	a.clearConnectionToken(ctx)
+	if errors.Is(openErr, egress.ErrProxyUnavailable) && ctx.Err() == nil { // 账号被停止或重启时的取消不是代理故障，不发告警
+		// 账号绑定的代理不可用：不回落直连，也不当作凭证失效；立即发一次专用告警后按拨号退避重试。
+		a.setRuntimeState(RuntimeReconnecting, proxyUnavailableState)
+		a.notifyProxyUnavailable(ctx, openErr)
+		return sleepCtx(ctx, a.dialRetryDelay())
+	}
 	a.runtimeMu.Lock()
 	a.connFailures++
 	// failures 是含本次在内的连续失败次数，仅在第 3 次时发一次离线通知。
@@ -239,6 +247,12 @@ func (c *connectionCoordinator) prepareRun(ctx context.Context, cancel context.C
 	}
 	if a.store != nil && a.store.Cookies != nil && !a.store.Cookies.GetStatus(ctx, a.CookieID) {
 		a.logger.Info("账号在启动续期前已禁用")
+		return false, nil
+	}
+	// 风控阻断必须在启动续期和 Token 请求之前检查：续期后重启、进程重启都不得再次请求平台。
+	if blockMessage := a.tokenRiskBlockMessage(ctx, time.Now()); blockMessage != "" {
+		a.logger.Warn("消息 Token 风控阻断未解除，本次启动不请求平台", "reason", blockMessage)
+		a.setRuntimeState(RuntimeVerificationRequired, blockMessage)
 		return false, nil
 	}
 	a.startWSRecorder(ctx)
@@ -301,7 +315,21 @@ func (c *connectionCoordinator) handleTokenAcquisitionFailure(ctx context.Contex
 	a.setRuntimeError(ctx, tokenErr)
 	if mtop.IsRiskVerificationErr(tokenErr) {
 		a.logger.Warn("闲鱼要求安全验证，停止本次消息登录", "err", tokenErr)
-		a.alertEvent(ctx, EventSecurityVerification, AlertLevelWarn, "闲鱼要求安全验证", "账号触发闲鱼风控验证（滑块/人脸等），重新扫码无效；请在网页版闲鱼通过风控后，复制 token 请求里的 Cookie 粘贴到账号设置。")
+		// risk、recorded 是持久化后的阻断记录；未装配或写入失败时沿用原有提示，不影响本次退出。
+		risk, recorded := a.recordTokenRiskFailure(ctx, time.Now())
+		if recorded && risk.HardBlocked {
+			// message 同时用于运行状态与严重告警，说明阻断原因和解除方式。
+			message := fmt.Sprintf("闲鱼连续 %d 次要求安全验证，已停止自动重连。请在网页版闲鱼通过验证后更新 Cookie，或扫码登录，或停用后重新启用账号", risk.Fails)
+			a.setRuntimeState(RuntimeVerificationRequired, message)
+			a.alertEvent(ctx, EventSecurityVerification, AlertLevelCritical, "风控连续失败，已停止自动重连", message+"。在此之前续期和服务重启都不会再请求闲鱼。")
+			return false, tokenErr
+		}
+		// body 是首次风控的提醒正文；持久化成功时补充冷却期内不会自动重试的说明。
+		body := "账号触发闲鱼风控验证（滑块/人脸等），重新扫码无效；请在网页版闲鱼通过风控后，复制 token 请求里的 Cookie 粘贴到账号设置。"
+		if recorded {
+			body += fmt.Sprintf("%d 分钟内续期和服务重启都不会自动重连；再次触发风控将停止自动重连，直到你手动处理。", int(tokenRiskCooldown/time.Minute))
+		}
+		a.alertEvent(ctx, EventSecurityVerification, AlertLevelWarn, "闲鱼要求安全验证", body)
 		return false, tokenErr
 	}
 	if mtop.IsSessionExpiredErr(tokenErr) {
@@ -322,6 +350,16 @@ func (c *connectionCoordinator) handleTokenAcquisitionFailure(ctx context.Contex
 		a.setRuntimeState(RuntimeAuthExpired, reason)
 		a.notifyOffline(ctx, reason+"："+errString(tokenErr))
 		return false, tokenErr
+	}
+	if errors.Is(tokenErr, egress.ErrProxyUnavailable) && ctx.Err() == nil { // 账号被停止或重启时的取消不是代理故障，不发告警
+		// 代理故障与 Cookie 无关：保留凭证，不触发续期或重新扫码，等待代理恢复。
+		a.setRuntimeState(RuntimeReconnecting, proxyUnavailableState)
+		a.notifyProxyUnavailable(ctx, tokenErr)
+		// sleepErr 保存 sleepCtx 的返回值。
+		if sleepErr := sleepCtx(ctx, a.tokenRetryDelay()); sleepErr != nil {
+			return false, sleepErr
+		}
+		return true, nil
 	}
 	a.setRuntimeState(RuntimeReconnecting, "获取消息凭证失败，正在重试")
 	a.notifyDialRetrying(ctx, "获取消息凭证失败，正在自动重试："+errString(tokenErr))

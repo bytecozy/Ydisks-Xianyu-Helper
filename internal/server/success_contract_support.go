@@ -7,28 +7,6 @@ import (
 	notificationsapp "xianyu-go/internal/application/notifications"
 )
 
-// aiReplySettingsResponse 是账号 AI 回复设置接口的具名响应 DTO。
-type aiReplySettingsResponse struct {
-	// CookieID 是账号稳定标识；默认配置响应省略该字段。
-	CookieID string `json:"cookie_id,omitempty"`
-	// AIEnabled 表示账号 AI 回复是否启用。
-	AIEnabled bool `json:"ai_enabled"`
-	// AutoAdjustPriceEnabled 表示有效 AI 报价是否会触发真实订单改价。
-	AutoAdjustPriceEnabled bool `json:"auto_adjust_price_enabled"`
-	// MaxDiscountPercent 是允许的最大折扣比例。
-	MaxDiscountPercent int `json:"max_discount_percent"`
-	// MaxDiscountAmount 是允许的最大折扣金额。
-	MaxDiscountAmount int `json:"max_discount_amount"`
-	// MaxBargainRounds 是允许的最大砍价轮次。
-	MaxBargainRounds int `json:"max_bargain_rounds"`
-	// CustomPrompts 是账号自定义提示词或客服规则。
-	CustomPrompts string `json:"custom_prompts"`
-	// AIMode 是 AI 工作模式。
-	AIMode string `json:"ai_mode"`
-	// OrderContextEnabled 表示是否向 AI 提供买家在当前商品下的本地订单阶段。
-	OrderContextEnabled bool `json:"order_context_enabled"`
-}
-
 // aiModelsResponse 是 AI 模型发现接口的具名响应 DTO。
 type aiModelsResponse struct {
 	// Models 是远端可用模型名称列表。
@@ -87,6 +65,8 @@ type cardResponse struct {
 	UserID int64 `json:"user_id,omitempty"`
 	// SoldCount 是该卡密组已确认售出的记录数，来自售出台账。
 	SoldCount int64 `json:"sold_count"`
+	// UnitCost 是单位成本（元，两位小数文本），未设置时为 "0.00"。
+	UnitCost string `json:"unit_cost"`
 }
 
 // cardBatchResponse 是卡券批量创建接口的具名响应 DTO。
@@ -430,6 +410,8 @@ type accountTaskSettingsResponse struct {
 	AutoPolishEnabled bool `json:"auto_polish_enabled"`
 	// PolishTime 是自动擦亮本地时间。
 	PolishTime string `json:"polish_time"`
+	// AutoFlowerEnabled 表示买家确认收货后是否自动向买家索要小红花。
+	AutoFlowerEnabled bool `json:"auto_flower_enabled"`
 	// LastRateScanAt 是最近一次评价扫描时间。
 	LastRateScanAt int64 `json:"last_rate_scan_at"`
 	// LastPolishDate 是最近一次擦亮日期。
@@ -690,6 +672,12 @@ type salesStatsResponse struct {
 	RefundedOrders int `json:"refunded_orders"`
 	// Daily 是按用户本地日期聚合的销售明细。
 	Daily []salesDailyStatsResponse `json:"daily"`
+	// CostAmount 是计入销售额订单的卡密成本合计（元），按发货时的卡密组成本快照计算。
+	CostAmount float64 `json:"cost_amount"`
+	// GrossProfit 是销售额减成本（元）；未设置成本的订单按零成本计入。
+	GrossProfit float64 `json:"gross_profit"`
+	// CostedOrders 是计入销售额且有成本记录的订单数。
+	CostedOrders int `json:"costed_orders"`
 }
 
 // validOrdersResponse 是有效订单分页查询的具名响应 DTO。

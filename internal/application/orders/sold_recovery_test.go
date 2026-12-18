@@ -22,6 +22,26 @@ func (f *refreshRepositoryFake) FindOrderOwnership(ctx context.Context, userID i
 	return RefreshOwnership{OrderID: orderID, CookieID: cookieID, ItemID: order.ItemID, BuyerID: order.BuyerID, Version: order.Version, Owned: true}, nil
 }
 
+// FindOwnershipApproval 为普通夹具返回 approvals 中预置的确认；未预置时不存在。
+func (f *refreshRepositoryFake) FindOwnershipApproval(_ context.Context, _ int64, orderID string) (OwnershipApproval, bool, error) {
+	if f.approvalErr != nil {
+		return OwnershipApproval{}, false, f.approvalErr
+	}
+	// approval、found 是预置确认与存在标记。
+	approval, found := f.approvals[orderID]
+	return approval, found, nil
+}
+
+// RecoverApprovedOwnership 为普通夹具记录人工确认迁移并按 approvedRecoveryErr 返回；成功时把订单改挂到 cookieID。
+func (f *refreshRepositoryFake) RecoverApprovedOwnership(ctx context.Context, _ int64, cookieID string, expected RefreshOwnership, options UpsertOptions) error {
+	f.approvedRecoveries++
+	if f.approvedRecoveryErr != nil {
+		return f.approvedRecoveryErr
+	}
+	delete(f.approvals, expected.OrderID)
+	return f.UpsertOrder(ctx, expected.OrderID, options)
+}
+
 // RecoverSoldOwnership 为普通夹具拒绝迁移；专门恢复夹具才可实现成功路径，参数只用于满足生产窄接口。
 func (f *refreshRepositoryFake) RecoverSoldOwnership(ctx context.Context, userID int64, cookieID string, expected RefreshOwnership, options UpsertOptions) error {
 	return ErrSoldRecoveryUnsafe
@@ -252,5 +272,28 @@ func TestSoldRecoveryOptionsUnknownStatus(t *testing.T) {
 				t.Fatalf("状态转换=%q，预期=%q，砍价标记应保持未提供", options.OrderStatus, want)
 			}
 		})
+	}
+}
+
+// TestCanRecoverSoldOwnershipBuyerCopy 用 t 验证买家账号副本即使把卖家记成买家、缺少商品号也可收回，矛盾身份仍拒绝。
+func TestCanRecoverSoldOwnershipBuyerCopy(t *testing.T) {
+	// remote 是卖家已售列表返回的订单事实。
+	remote := RefreshSoldOrder{OrderID: "o", ItemID: "item", BuyerID: "buyer"}
+	// base 是买家账号收到售后卡片后留下的副本。
+	base := RefreshOwnership{OrderID: "o", CookieID: "buyer", BuyerID: "seller", Owned: true}
+	if !canRecoverSoldOwnership("seller", "seller", base, remote) {
+		t.Fatal("买家副本应允许收回")
+	}
+	// otherItem、otherUser、otherAccount 分别构造商品矛盾、跨用户和非买家账号归属。
+	otherItem, otherUser, otherAccount := base, base, base
+	otherItem.ItemID, otherUser.Owned, otherAccount.CookieID = "other", false, "third"
+	// old 是当前应拒绝的旧归属快照。
+	for _, old := range []RefreshOwnership{otherItem, otherUser, otherAccount} {
+		if canRecoverSoldOwnership("seller", "seller", old, remote) {
+			t.Fatalf("矛盾归属不应收回: %+v", old)
+		}
+	}
+	if canRecoverSoldOwnership("seller", "buyer", base, remote) {
+		t.Fatal("会话身份是买家时不应收回")
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"xianyu-go/internal/db"
 	"xianyu-go/internal/logging"
+	"xianyu-go/internal/xianyu/mtop"
 )
 
 // automationRunCompensationTimeout 限制动作取消后的状态补偿写入时间，避免安全收口无限等待数据库。
@@ -53,8 +54,21 @@ type automationRunCoordinator struct {
 	orderDetailAvailable func() bool
 }
 
-// executeRule 创建或恢复一次自动化运行，并统一处理运行成功、失败、延期和人工核对结果；resultErr 返回动作执行或结果收口错误。
-func (r automationRunCoordinator) executeRule(ctx context.Context, task Task, rule db.AutomationRule) (resultErr error) {
+// executeRule 创建或恢复一次自动化运行，并统一处理运行成功、失败、延期和人工核对结果；返回动作执行或结果收口错误。
+func (r automationRunCoordinator) executeRule(ctx context.Context, task Task, rule db.AutomationRule) error {
+	return r.executeRuleReporting(ctx, task, rule, nil)
+}
+
+// executeRuleOutcome 与 executeRule 语义相同，并额外报告本次调用是否真正取得运行并开始执行动作。
+// executed 为 false 表示重复事件、订单不满足条件等被跳过的情形（此时返回 nil），调度器据此避免让空转占用发送额度；
+// 一旦开始执行，无论成功、延期还是失败，executed 都为 true。
+func (r automationRunCoordinator) executeRuleOutcome(ctx context.Context, task Task, rule db.AutomationRule) (executed bool, resultErr error) {
+	resultErr = r.executeRuleReporting(ctx, task, rule, &executed)
+	return executed, resultErr
+}
+
+// executeRuleReporting 是规则执行的唯一实现；started 非 nil 时，在取得运行并即将执行动作前置为 true。
+func (r automationRunCoordinator) executeRuleReporting(ctx context.Context, task Task, rule db.AutomationRule, started *bool) (resultErr error) {
 	// preparedTask 是补全订单事实和凭证上下文后的任务；run 是本次独占或恢复的运行状态。
 	preparedTask, run, skipped, prepareErr := r.prepareRuleRun(ctx, task, rule)
 	if prepareErr != nil {
@@ -66,6 +80,9 @@ func (r automationRunCoordinator) executeRule(ctx context.Context, task Task, ru
 	if run == nil {
 		return errors.New("自动化运行记录缺失，已停止执行外部动作")
 	}
+	if started != nil {
+		*started = true
+	}
 	task = preparedTask
 	// 把运行关联标识挂到 ctx：动作执行中的 MTOP 请求、发卡、通知等下游日志无需逐处传参即可按 run_id 串联。
 	ctx = logging.With(ctx,
@@ -75,6 +92,8 @@ func (r automationRunCoordinator) executeRule(ctx context.Context, task Task, ru
 		slog.String("trigger", string(task.TriggerType)),
 		slog.Int64("rule_id", rule.ID),
 	)
+	// 声明出站账号作用域：发货、改价、账号任务、图片发送等 MTOP 请求按该账号绑定的代理出站。
+	ctx = mtop.WithAccountScope(ctx, task.AccountID)
 	// runStarted 是本次运行开始执行动作的时刻，用于输出运行耗时。
 	runStarted := time.Now()
 	r.audit.record(ctx, task, auditEvent{eventType: auditEventRunStarted, status: db.AuditStatusRunning, ruleID: rule.ID, runID: run.ID, summary: fmt.Sprintf("开始执行，共 %d 个动作", len(task.ActionPlan))})

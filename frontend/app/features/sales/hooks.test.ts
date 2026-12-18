@@ -29,6 +29,7 @@ const sampleStats = {
     { date: '2026-10-10', salesAmount: 18.5, receivedAmount: 8, refundedAmount: 5.25, orderCount: 3 },
     { date: '2026-10-11', salesAmount: 10, receivedAmount: 8, refundedAmount: 0, orderCount: 1 },
   ],
+  costAmount: 3, grossProfit: 25.5, costedOrders: 2,
 };
 
 // StrictModeWrapperProps 描述 StrictMode 测试包装器接收的 React 子节点。
@@ -150,6 +151,16 @@ describe('useSalesStats', /* 当前测试组验证销售统计 Hook 的成功、
     await act(/* fixAction 修正日期后等待新请求完成。 */ async () => { hook.rerender({ range: 'custom', customStartDate: '2026-10-09', customEndDate: '2026-10-10' }); });
     expect(hook.result.current.error).toBe('');
     expect(hook.result.current.data?.salesOrders).toBe(4);
+    hook.unmount();
+  });
+
+  test('全部范围不带日期请求', /* 验证 all 不限日期。 */ async () => {
+    // hook 保存全部范围的销售统计 Hook 测试实例。
+    const hook = renderHook(/* hookFactory 创建全部范围的 Hook 实例。 */ () => useSalesStats({ range: 'all', customStartDate: '', customEndDate: '' }));
+    await waitInitialLoad();
+    expect(statsMock).toHaveBeenCalledTimes(1);
+    expect(statsMock.mock.calls[0][0]).toEqual({ start_date: '', end_date: '' });
+    expect(hook.result.current.error).toBe('');
     hook.unmount();
   });
 });

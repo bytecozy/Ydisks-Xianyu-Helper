@@ -6,7 +6,7 @@
 
 ## Time range
 
-Today, Yesterday, Last 3 days, Last 7 days, Last 30 days, or a custom date range (start and end dates, then *Apply*). Orders are attributed by their **creation time** in the browser's local time zone. "Last 30 days" is labelled "一个月内" in the UI, and Last 7 days is selected by default.
+Today, Yesterday, Last 3 days, Last 7 days, Last 30 days, All, or a custom date range (start and end dates, then *Apply*). Orders are attributed by their **creation time** in the browser's local time zone. "Last 30 days" is labelled "一个月内" in the UI, and Last 7 days is selected by default. **全部** (All) shows every order in the database with no date limit. When you open the custom range, the end date defaults to today; change it if needed.
 
 ## Metrics
 
@@ -17,6 +17,8 @@ Three figures are shown side by side and are **not netted against each other**:
 | Sales amount (CNY) | Orders with status shipped + completed |
 | Received payment (CNY) | Orders with status completed |
 | Refunded payment (CNY) | Orders with status cancelled (a cancelled order is treated as refunded) |
+
+A second row shows **Total cost (CNY)** and **Gross profit (CNY)**. Total cost adds up the cost of the cards sent for orders counted in sales, using each card group's **unit cost at the time the card was sent** (see [Card Inventory](Card-Inventory#unit-cost)); refunded orders are not included. Only batch-data and API cards record a cost; text and image cards and orders without a cost count as zero cost. Gross profit = sales amount − total cost. The hint under Total cost shows how many orders carried a cost.
 
 Below the cards you get a **daily trend chart** and a **daily detail table** (order count, sales, received, refunded). The empty state means no shipped, completed or cancelled orders exist in the range.
 

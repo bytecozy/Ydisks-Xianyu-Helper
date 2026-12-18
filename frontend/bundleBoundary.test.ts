@@ -9,7 +9,7 @@ const indexHtml = readFileSync(resolve(staticRoot, 'index.html'), 'utf8');
 // PAGE_CHUNK_BUDGETS 定义每个业务页面动态分片允许的原始字节上限。
 const PAGE_CHUNK_BUDGETS: Record<string, number> = {
   Dashboard: 30 * 1024,
-  AccountList: 70 * 1024,
+  AccountList: 78 * 1024, // 含账号 IP 代理标签页、代理表单与转移弹窗的页面内逻辑（实测约 77.1 KiB）
   OrderList: 40 * 1024,
   // cURL 请求解析与安全导入能力随卡密页按路由加载，52 KiB 覆盖该完整交互而仍限制页面总下载量。
   // 卡密页新增库存记录弹窗（已售/未售记录、导出）与导出下载逻辑，实际约 59.3 KiB，60 KiB 预算容纳该功能并保留少量余量。
@@ -19,8 +19,9 @@ const PAGE_CHUNK_BUDGETS: Record<string, number> = {
   Settings: 30 * 1024,
   // Rules 页面包含模板发货模式入口、模板变量编辑器、规则筛选和商品首次回复面板，以及 Agent 回复的 OpenAI/Anthropic 协议选择（模型与系统提示词表单），实际约 85.3 KiB，86 KiB 预算保留少量余量。
   Rules: 86 * 1024,
-  // DeliveryTemplates 页面承载模板 CRUD 编辑器。
-  DeliveryTemplates: 12 * 1024,
+  // DeliveryTemplates 页面承载模板 CRUD 编辑器，并在模板卡片与编辑器标题上展示批量铺货引用的模板编号，
+  // 实际约 12.2 KiB，13 KiB 预算容纳该标识并保留少量余量。
+  DeliveryTemplates: 13 * 1024,
   Notifications: 45 * 1024,
   Chat: 50 * 1024,
   // RuntimeLogs 页面承载运行日志过滤与日志流展示。

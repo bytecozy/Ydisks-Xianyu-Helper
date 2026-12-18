@@ -10,7 +10,8 @@ Only administrators can see System and AI (the page header reads "System Setting
 2. Set the log output level (Debug / Info / Warn / Error) and log output format (Text / JSON) for the deployment. After saving, JSON format takes effect only after a service restart.
 3. "Renewal log retention (days)" is described below. "New-message browser notification sound" is stored only in the current browser: it plays a sound when a new buyer message raises a browser notification, and requires browser reminders to be turned on first in the online chat page.
 4. To restrict user-configured HTTP requests to public-network destinations, enable "Restrict user-configured outbound HTTP requests to the public network" and save. It constrains API delivery, AI, HTTP notifications, remote images, and the remote slider service, takes effect immediately after saving, and may block private-network services.
-5. Click Save All Configuration at the bottom right. Restart the service for settings the page says require it.
+5. Desktop installers also show an "Allow LAN access" switch: it is saved immediately and takes effect after the background service restarts, see [Deployment and Database](Deployment-and-Database). Docker and command-line deployments do not show it.
+6. Click Save All Configuration at the bottom right. Restart the service for settings the page says require it.
 
 Do not paste Cookies, notification tokens, or database passwords here. Sensitive values in system settings (AI API key, SMTP password, remote slider secret and so on) are stored encrypted with `XIANYU_DATA_KEY`, so back that key up; after saving the page never echoes them, it only shows that they are configured.
 
@@ -27,6 +28,16 @@ Optional **Recognize buyer images** (off by default): when ticked and the accoun
 AI handles bargaining by default; an account can switch to Full Service mode to also answer consultation, shipping, and after-sales messages, and each product can override the account setting. After the item first reply (sent on its own), the priority is keyword reply, Agent reply, AI reply, then default reply, so keywords always win over the Agent and AI, and messages the earlier levels do not handle continue to the default reply. Test discount amount, percentage, and maximum rounds with a low-risk account before enabling it. The account-side settings are explained in [AI, Notifications and Operations](AI-Notifications-and-Operations).
 
 Read Models uses the URL and key currently entered on the page (they need not be saved) and requests the model list over the selected protocol (`<API URL>/models` for OpenAI-compatible); with the key left empty the saved key is used, and an empty list or an error from the service is shown on the page. Models are read once automatically when the page opens, and if the model field is empty the first model read is filled in. Saving clears the model list; click Read Models again if you need it.
+
+## Backup model (optional)
+
+Below the main model fields you can enter a backup model: protocol (defaults to the same as the main model), API URL, API key and model name. It is used only when all three of URL, key and model are filled in; leave the URL empty to turn it off. The backup key is stored encrypted like the main key and is never shown again after saving.
+
+- If a request to the main model times out, hits a network error or returns HTTP 5xx, the same buyer message is answered by the backup model right away, so the buyer still gets a reply. HTTP 429, other 4xx errors and requests cancelled because the buyer sent a newer message do not count.
+- After 3 such failures in a row the helper switches to the backup model. From then on it tries the main model once every 30 minutes and switches back as soon as one request succeeds.
+- Switching to the backup sends a warning and switching back sends an info notification, both in the **System error** (`system_error`) category of the account's notification channels. The switch state lives in memory per account and resets when the service restarts.
+
+Read Models and Test connection only check the main model.
 
 ## AI connection test
 

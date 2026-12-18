@@ -24,6 +24,7 @@ import { normalizeConsignProofMode } from './consignProof';
 import { normalizeManualTakeoverMinutes,normalizeManualTakeoverScope } from './manualTakeover';
 import { normalizeReplyMergeSeconds } from './replyMerge';
 export type * from './models';
+import type { AccountProxy,AccountProxyInput,ProxyChangeResult,ProxyScheme } from './proxies/models';
 
 // QRLoginStatusResult 描述账号 feature 消费的非敏感二维码状态字段。
 export type QRLoginStatusResult = Pick<
@@ -94,6 +95,7 @@ export const getAccountDetails = async (options?: RequestControlOptions): Promis
 		rate_content: item.rate_content || '不错的买家，交易愉快',
 		auto_polish_enabled: item.auto_polish_enabled,
 		polish_time: item.polish_time || '03:00',
+		auto_flower_enabled: item.auto_flower_enabled === true,
 		last_rate_scan_at: Number(item.last_rate_scan_at || 0),
 		last_polish_date: item.last_polish_date || '',
 		last_polish_at: Number(item.last_polish_at || 0),
@@ -109,7 +111,7 @@ export const updateAccountTaskSettings = async (id: string, settings: AccountTas
 	runContractRequest(/* signal 控制账号计划任务更新的取消和超时。 */ signal => contractClient.PUT('/api/v1/account-tasks/{cid}', { params: { path: { cid: id } }, body: settings, signal }), options);
 
 // runAccountTask 立即执行账号计划任务。
-export const runAccountTask = async (id: string, taskType: 'auto_rate' | 'auto_polish', options?: RequestControlOptions): Promise<AccountTaskRunResponseEnvelope> =>
+export const runAccountTask = async (id: string, taskType: 'auto_rate' | 'auto_polish' | 'auto_flower', options?: RequestControlOptions): Promise<AccountTaskRunResponseEnvelope> =>
 	runContractRequest(/* signal 控制账号计划任务立即执行的取消和长超时。 */ signal => contractClient.POST('/api/v1/account-tasks/{cid}/run', { params: { path: { cid: id } }, body: { task_type: taskType }, signal }), { timeoutMs: 120_000, ...options });
 
 
@@ -145,10 +147,14 @@ export const startCredentialVerification = async (accountId: string, options?: R
 export const isVerificationExpiredError = (error: unknown): boolean => error instanceof ApiError && error.status === 409;
 
 // generateQRLogin 生成二维码登录会话。
-export const generateQRLogin = async (options?: RequestControlOptions): Promise<QRLoginGenerateResponse> => {
+// proxyId 为扫码所在的代理标签页：0 表示直连，省略表示不改变账号现有代理绑定。
+export const generateQRLogin = async (options?: RequestControlOptions & {
+  // proxyId 是扫码所在代理标签页：0 直连，省略表示不改变账号现有代理绑定。
+  proxyId?: number;
+}): Promise<QRLoginGenerateResponse> => {
   // 风控后匿名 token 接口可能超过通用的 30 秒请求窗口；后端总生成窗口为 2 分钟。
   return runContractRequest(
-    /* signal 是本次二维码生成请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/qr-login/generate', { signal }),
+    /* signal 是本次二维码生成请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/qr-login/generate', options?.proxyId === undefined ? { signal } : { body: { proxy_id: options.proxyId }, signal }),
     { ...options, timeoutMs: options?.timeoutMs ?? 130_000 },
   );
 };
@@ -382,6 +388,8 @@ export const updateAccountAISettings = async (cookieId: string, settings: Partia
     ai_mode: settings.ai_mode ?? 'bargain_only',
     // 调用方未提供订单阶段开关时省略该字段，由服务端保留已保存的值，避免局部更新把开关意外重置。
     ...(settings.order_context_enabled === undefined ? {} : { order_context_enabled: settings.order_context_enabled }),
+    // 同理，未提供 AI 转人工通知开关时省略，由服务端保留已保存的值。
+    ...(settings.handoff_enabled === undefined ? {} : { handoff_enabled: settings.handoff_enabled }),
   };
   return runContractRequest(/* signal 控制账号 AI 设置更新的取消和超时。 */ signal => contractClient.PUT('/api/v1/settings/ai-reply/{cookie_id}', { params: { path: { cookie_id: cookieId } }, body: payload, signal }), options);
 }
@@ -432,3 +440,139 @@ export const getAccountBindings = async (cookieId: string, options?: RequestCont
   const result = objectFrom<Partial<AccountBindingsResponse>>(response, ['data', 'result']) || {};
   return Array.isArray(result.channel_ids) ? result.channel_ids : [];
 }
+
+// ===== 账号 IP 代理（HTTP/SOCKS5）适配器：账号页的代理标签页、转移和连通性检测使用 =====
+
+// proxyDTO 是代理接口响应项的最小结构，仅在本适配器内使用。
+interface ProxyDTO {
+  // id 是代理标识。
+  id: number;
+  // name 是代理名称。
+  name: string;
+  // scheme 是代理协议文本。
+  scheme: string;
+  // host 是代理主机。
+  host: string;
+  // port 是代理端口。
+  port: number;
+  // username 是认证用户名。
+  username: string;
+  // has_password 表示是否已保存密码。
+  has_password: boolean;
+  // account_ids 是绑定到该代理的账号 ID。
+  account_ids?: string[];
+  // last_check 是最近一次检测结果。
+  last_check?: {
+    // ok 表示检测是否成功。
+    ok: boolean;
+    // ip 是检测到的出口 IP。
+    ip: string;
+    // latency_ms 是检测耗时毫秒。
+    latency_ms: number;
+    // error 是失败原因。
+    error: string;
+    // checked_at 是检测时间 Unix 秒。
+    checked_at: number;
+  };
+}
+
+// toScheme 把后端协议文本收敛到已知协议，未知值按 http 展示。
+const toScheme = (value: string): ProxyScheme => (value === 'https' || value === 'socks5' ? value : 'http');
+
+// toProxy 把代理 DTO 转换为 UI 模型。
+export const toProxy = (dto: ProxyDTO): AccountProxy => ({
+  id: dto.id,
+  name: dto.name,
+  scheme: toScheme(dto.scheme),
+  host: dto.host,
+  port: dto.port,
+  username: dto.username || '',
+  hasPassword: dto.has_password === true,
+  accountIds: dto.account_ids ?? [],
+  lastCheck: {
+    ok: dto.last_check?.ok === true,
+    ip: dto.last_check?.ip || '',
+    latencyMs: dto.last_check?.latency_ms ?? 0,
+    error: dto.last_check?.error || '',
+    checkedAt: dto.last_check?.checked_at ?? 0,
+  },
+});
+
+// ChangeResponseDTO 是创建、更新、转移响应的最小结构。
+interface ChangeResponseDTO {
+  // data 是变更后的代理，转移时为空。
+  data?: ProxyDTO;
+  // affected_account_ids 是实际变化的账号。
+  affected_account_ids?: string[];
+  // restart_failures 是重启失败的账号及原因。
+  restart_failures?: {
+    // account_id 是重启失败的账号。
+    account_id: string;
+    // message 是失败原因。
+    message: string;
+  }[];
+  // routes_pending 为 true 表示已保存但出站路由刷新失败，受影响账号已暂停出站并会自动重试。
+  routes_pending?: boolean;
+}
+
+// toChange 把变更响应转换为 UI 结果。
+const toChange = (response: ChangeResponseDTO): ProxyChangeResult => ({
+  proxy: response.data ? toProxy(response.data) : undefined,
+  affectedAccountIds: response.affected_account_ids ?? [],
+  routesPending: response.routes_pending === true,
+  restartFailures: (response.restart_failures ?? []).map(/* 当前回调转换单个重启失败项。 */ item => ({ accountId: item.account_id, message: item.message })),
+});
+
+// proxyBody 把表单输入转换为请求体；密码为空字符串时视为“保持不变”。
+const proxyBody = (input: AccountProxyInput) => ({
+  name: input.name.trim(),
+  scheme: input.scheme,
+  host: input.host.trim(),
+  port: input.port,
+  username: input.username.trim(),
+  ...(input.password ? { password: input.password } : {}),
+  ...(input.clearPassword ? { clear_password: true } : {}),
+});
+
+// listAccountProxies 读取当前用户的全部代理及其绑定账号。
+export const listAccountProxies = async (options?: RequestControlOptions): Promise<AccountProxy[]> => {
+  // response 是代理列表响应。
+  const response = await runContractRequest(/* signal 是本次代理列表请求的超时与取消控制信号。 */ signal => contractClient.GET('/api/v1/account-proxies', { signal }), options);
+  return (response.data ?? []).map(toProxy);
+};
+
+// createAccountProxy 新建代理，可同时转入账号。
+export const createAccountProxy = async (input: AccountProxyInput, options?: RequestControlOptions): Promise<ProxyChangeResult> =>
+  toChange(await runContractRequest(
+    /* signal 是本次创建代理请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/account-proxies', { body: { ...proxyBody(input), account_ids: input.accountIds ?? [] }, signal }),
+    { ...options, timeoutMs: options?.timeoutMs ?? 120_000 },
+  ));
+
+// updateAccountProxy 更新代理；绑定账号会被重启以使用新参数。
+export const updateAccountProxy = async (id: number, input: AccountProxyInput, options?: RequestControlOptions): Promise<ProxyChangeResult> =>
+  toChange(await runContractRequest(
+    /* signal 是本次更新代理请求的超时与取消控制信号。 */ signal => contractClient.PUT('/api/v1/account-proxies/{proxy_id}', { params: { path: { proxy_id: String(id) } }, body: proxyBody(input), signal }),
+    { ...options, timeoutMs: options?.timeoutMs ?? 120_000 },
+  ));
+
+// deleteAccountProxy 删除没有账号的代理。
+export const deleteAccountProxy = async (id: number, options?: RequestControlOptions): Promise<void> => {
+  await runContractRequest(/* signal 是本次删除代理请求的超时与取消控制信号。 */ signal => contractClient.DELETE('/api/v1/account-proxies/{proxy_id}', { params: { path: { proxy_id: String(id) } }, signal }), options);
+};
+
+// testAccountProxy 手动检测代理连通性，返回带最新检测结果的代理。
+export const testAccountProxy = async (id: number, options?: RequestControlOptions): Promise<AccountProxy> => {
+  // response 是检测响应，其中 data 为带最新检测结果的代理。
+  const response = await runContractRequest(
+    /* signal 是本次代理检测请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/account-proxies/{proxy_id}/test', { params: { path: { proxy_id: String(id) } }, signal }),
+    { ...options, timeoutMs: options?.timeoutMs ?? 40_000 },
+  );
+  return toProxy(response.data);
+};
+
+// assignAccountsToProxy 批量转移账号；proxyId 为 null 表示转回直连。
+export const assignAccountsToProxy = async (accountIds: string[], proxyId: number | null, options?: RequestControlOptions): Promise<ProxyChangeResult> =>
+  toChange(await runContractRequest(
+    /* signal 是本次账号转移请求的超时与取消控制信号。 */ signal => contractClient.PUT('/api/v1/accounts/proxy-assignment', { body: { account_ids: accountIds, proxy_id: proxyId }, signal }),
+    { ...options, timeoutMs: options?.timeoutMs ?? 120_000 },
+  ));

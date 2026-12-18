@@ -26,6 +26,8 @@ func (c *credentialCoordinator) refreshToken(ctx context.Context) (string, strin
 func (c *credentialCoordinator) refreshTokenWithMinGap(ctx context.Context, _ bool) (string, string, error) {
 	// a 是本凭证协调器绑定的账号 facade，集中访问 MTOP、Cookie repository 和状态。
 	a := c.account
+	// 刷新 Token 是账号自己的请求：无论调用方的上下文是否来自运行根，都声明所属账号，出站才能按绑定的代理发出。
+	ctx = mtop.WithAccountScope(ctx, a.CookieID)
 	// releaseRefreshGate 释放 Token 刷新占用的通道令牌。
 	releaseRefreshGate, gateErr := a.acquireRefreshGate(ctx)
 	if gateErr != nil {
@@ -183,6 +185,8 @@ func (c *credentialCoordinator) refreshTokenWithMinGap(ctx context.Context, _ bo
 		a.tokenFetchFailures = 0
 		a.lastTokenStatus = tokenRefreshSuccess
 		a.mu.Unlock()
+		// 成功获取 Token 说明风控已解除，删除持久化阻断，下一次风控重新从第 1 次计数。
+		a.clearTokenRiskBlock(ctx)
 		a.runtimeMu.Lock()
 		a.lastMsgReceived = time.Time{}
 		a.runtimeMu.Unlock()

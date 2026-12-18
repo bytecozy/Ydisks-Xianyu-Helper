@@ -7,9 +7,11 @@ Order,
 OrderBatchResponse,
 OrderDTOResponse,
 OrderDeliveredCard,
+OrderOwnershipApproval,
 OrderPriceAdjustResult,
 OrderRefreshJobCancelResponse,
 OrderRefreshResponse,
+OrderReviewGiftResult,
 OrderSingleRefreshResponse,
 PaginatedResponse
 } from './models';
@@ -284,13 +286,14 @@ export const syncSingleOrder = async (orderId: string): Promise<OrderSingleRefre
   }));
 };
 
-// manualShipOrder 手动发货订单。
-export const manualShipOrder = async (orderIds: string[], shipMode: 'status_only' | 'full_delivery'): Promise<OrderBatchResponse> => {
+// manualShipOrder 手动发货订单；confirmPriorDelivery 为 true 表示用户已确认订单曾发过货仍要完整发货。
+export const manualShipOrder = async (orderIds: string[], shipMode: 'status_only' | 'full_delivery', confirmPriorDelivery = false): Promise<OrderBatchResponse> => {
     // response 是生成契约约束的批量发货 transport DTO，随后归一化为旧 UI 模型。
     const response = await runContractRequest(/* signal 是本次批量发货请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/orders/manual-ship', {
       body: {
         order_ids: orderIds,
         ship_mode: shipMode,
+        confirm_prior_delivery: confirmPriorDelivery,
       },
       signal,
     }));
@@ -323,7 +326,7 @@ const normalizeOrderBatchResponse = (response: OrderBatchTransportResponse): Ord
   failed_count: response.failed_count,
   results: (response.results || []).map(/* item 是当前待归一化的批量订单结果 DTO。 */ item => ({
     ...item,
-    status: item.status === 'failed' || item.status === 'succeeded' || item.status === 'reconciliation_required' ? item.status : undefined,
+    status: item.status === 'failed' || item.status === 'succeeded' || item.status === 'reconciliation_required' || item.status === 'needs_confirmation' ? item.status : undefined,
   })),
 });
 
@@ -340,5 +343,53 @@ export const getOrderDeliveredCards = async (orderId: string, options?: RequestC
     status: item.status === 'sold' ? 'sold' : 'reserved',
     cardName: item.card_name,
     deliveredAtMs: (item.sold_at || item.created_at) * 1000,
+    cookieId: item.cookie_id,
   }));
+};
+
+// toOwnershipApproval 把改挂确认 transport DTO 转为 UI 模型；approved_at 是 Unix 秒。
+const toOwnershipApproval = (approval: { /** 订单号。 */ order_id: string; /** 目标账号。 */ target_cookie_id: string; /** 确认时间（秒）。 */ approved_at: number }): OrderOwnershipApproval => ({
+  orderId: approval.order_id,
+  targetCookieId: approval.target_cookie_id,
+  approvedAtMs: approval.approved_at * 1000,
+});
+
+// getOrderOwnershipApproval 读取订单详情中待执行的改挂确认，没有时返回 null；options 控制取消。
+export const getOrderOwnershipApproval = async (orderId: string, options?: RequestControlOptions): Promise<OrderOwnershipApproval | null> => {
+  // result 是订单详情响应，只取其中的改挂确认。
+  const result = await runContractRequest(/* signal 绑定当前详情弹窗的请求生命周期。 */ signal => contractClient.GET('/api/v1/orders/{order_id}', {
+    params: { path: { order_id: orderId } },
+    signal,
+  }), options);
+  return result.data.ownership_approval ? toOwnershipApproval(result.data.ownership_approval) : null;
+};
+
+// approveOrderOwnership 确认把错绑订单改挂到 targetCookieId；只记录确认，不请求平台。
+export const approveOrderOwnership = async (orderId: string, targetCookieId: string): Promise<OrderOwnershipApproval> => {
+  // result 是保存后的确认响应。
+  const result = await runContractRequest(/* signal 是本次确认请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/orders/{order_id}/ownership-approval', {
+    params: { path: { order_id: orderId } },
+    body: { target_cookie_id: targetCookieId },
+    signal,
+  }));
+  return toOwnershipApproval(result.data);
+};
+
+// revokeOrderOwnership 撤销订单的改挂确认；没有确认时幂等成功。
+export const revokeOrderOwnership = async (orderId: string): Promise<void> => {
+  await runContractRequest(/* signal 是本次撤销请求的超时与取消控制信号。 */ signal => contractClient.DELETE('/api/v1/orders/{order_id}/ownership-approval', {
+    params: { path: { order_id: orderId } },
+    signal,
+  }));
+};
+
+// sendOrderReviewGift 在评价卡片漏收时为订单补发一次评价赠品；服务端与评价卡片共用防重，同一订单同一规则最多发送一次。
+// 每次调用对应一次补发请求，调用方必须自行防止重复提交；失败以 ApiError 抛出。
+export const sendOrderReviewGift = async (orderId: string): Promise<OrderReviewGiftResult> => {
+  // result 是补发结果响应。
+  const result = await runContractRequest(/* signal 是本次补发请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/orders/{order_id}/review-gift', {
+    params: { path: { order_id: orderId } },
+    signal,
+  }));
+  return { status: result.data.status === 'queued' ? 'queued' : 'sent', startedRules: result.data.started_rules };
 };

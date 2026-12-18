@@ -16,8 +16,10 @@ type Store struct {
 	Users    *Users
 	Sessions *Sessions
 	// APIAccessTokens 保存外部 API 访问令牌摘要，不保存明文令牌。
-	APIAccessTokens   *APIAccessTokens
-	Cookies           *Cookies
+	APIAccessTokens *APIAccessTokens
+	Cookies         *Cookies
+	// AccountProxies 保存账号级 IP 代理及账号绑定；代理密码加密落库。
+	AccountProxies    *AccountProxies
 	Items             *Items
 	Cards             *Cards
 	Automation        *AutomationRules
@@ -49,9 +51,11 @@ type Store struct {
 	WSMessages     *WSMessageStore
 	PublishBatches *ItemPublishBatches
 	Tokens         *AccountTokens
-	Renewal        *RenewalStore
-	LoginLogs      *AccountLoginLogs
-	RiskLogs       *RiskControlLogs
+	// TokenRisks 保存消息 Token 风控阻断状态，跨进程重启保持有效，不含凭证内容。
+	TokenRisks *AccountTokenRisks
+	Renewal    *RenewalStore
+	LoginLogs  *AccountLoginLogs
+	RiskLogs   *RiskControlLogs
 	// SecurityAudit 保存敏感配置访问审计记录。
 	SecurityAudit *SecurityAuditLogs
 	Chats         *ChatStore
@@ -95,6 +99,7 @@ func NewStore(db *sql.DB, dialect Dialect) *Store {
 		Sessions:            &Sessions{DB: db, Dialect: dialect},
 		APIAccessTokens:     &APIAccessTokens{DB: db, Dialect: dialect},
 		Cookies:             &Cookies{DB: db, Dialect: dialect, codec: codec},
+		AccountProxies:      &AccountProxies{DB: db, Dialect: dialect, codec: codec},
 		Items:               items,
 		Cards:               &Cards{DB: db, Dialect: dialect, codec: codec},
 		Automation:          &AutomationRules{DB: db, Dialect: dialect, codec: codec},
@@ -119,6 +124,7 @@ func NewStore(db *sql.DB, dialect Dialect) *Store {
 		WSMessages:          &WSMessageStore{DB: db},
 		PublishBatches:      &ItemPublishBatches{DB: db},
 		Tokens:              &AccountTokens{DB: db, Dialect: dialect, codec: codec},
+		TokenRisks:          &AccountTokenRisks{DB: db, Dialect: dialect},
 		Renewal:             &RenewalStore{DB: db, Dialect: dialect},
 		LoginLogs:           &AccountLoginLogs{DB: db},
 		RiskLogs:            &RiskControlLogs{DB: db, Dialect: dialect},

@@ -90,6 +90,8 @@ type AIReplySettings struct {
 	AIMode string
 	// OrderContextEnabled 表示是否把买家在当前商品下的本地订单阶段作为事实提供给 AI；默认关闭。
 	OrderContextEnabled bool
+	// HandoffEnabled 表示是否允许 AI 判断需要人工时发送“买家请求人工客服”通知并暂停 AI；默认关闭。
+	HandoffEnabled bool
 }
 
 // AuditRecord 是敏感设置访问审计的非敏感应用模型。
@@ -217,7 +219,14 @@ func (s *Service) GetSystem(ctx context.Context, userID int64) (map[string]strin
 	if err := s.audit(ctx, AuditRecord{UserID: userID, Action: "settings.read", Resource: "system_settings", Keys: keys}); err != nil {
 		return nil, err
 	}
-	return s.repository.RedactedSystem(ctx)
+	// values、err 是脱敏后的系统设置与读取错误。
+	values, err := s.repository.RedactedSystem(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 专用设置键不进入通用设置视图，避免设置页整表保存时把它原样写回。
+	delete(values, AllowLANAccessKey)
+	return values, nil
 }
 
 // ApplySystemChanges 校验并原子保存系统设置，敏感命令写入前必须完成审计。
@@ -268,6 +277,9 @@ func (s *Service) SetSystem(ctx context.Context, userID int64, key, value, actio
 	key = strings.TrimSpace(key)
 	if key == "" || len(key) > 100 {
 		return errors.New("设置键无效")
+	}
+	if IsReservedSettingKey(key) {
+		return ErrReservedSettingKey
 	}
 	if s.repository.IsSensitiveSettingKey(key) {
 		// change 是敏感设置的显式三态命令。
@@ -560,6 +572,9 @@ func (s *Service) validateValues(values map[string]string) error {
 		key = strings.TrimSpace(key)
 		if key == "" || len(key) > 100 {
 			return errors.New("设置键无效")
+		}
+		if IsReservedSettingKey(key) {
+			return ErrReservedSettingKey
 		}
 		if s.repository.IsSensitiveSettingKey(key) {
 			return errors.New("敏感设置必须放入 secrets 命令")

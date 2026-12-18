@@ -45,10 +45,64 @@ func TestParseReviewRuleConfig(t *testing.T) {
 	if cfg.AfterShippedHours != 72 {
 		t.Fatalf("非法 JSON 应兜底默认: %+v", cfg)
 	}
-	// 0 或负值应被忽略（保留默认）。
+	// 首次等待小时显式为 0 表示立即发送（#175），必须被采用；max_attempts 非正值仍忽略。
 	cfg = parseReviewRuleConfig(`{"after_shipped_hours":0,"max_attempts":-1}`)
-	if cfg.AfterShippedHours != 72 || cfg.MaxAttempts != 1 {
-		t.Fatalf("非正值应忽略: %+v", cfg)
+	if cfg.AfterShippedHours != 0 || cfg.MaxAttempts != 1 {
+		t.Fatalf("显式 0 小时应采用、非正次数应忽略: %+v", cfg)
+	}
+	// 旧字段 first_delay_hours 保持历史语义：显式 0 不覆盖 after_shipped_hours，也不把缺省值改为立即发送；大于 0 时仍覆盖。
+	cfg = parseReviewRuleConfig(`{"first_delay_hours":"0"}`)
+	if cfg.AfterShippedHours != 72 {
+		t.Fatalf("first_delay_hours 显式 0 不应生效: %+v", cfg)
+	}
+	cfg = parseReviewRuleConfig(`{"after_shipped_hours":72,"first_delay_hours":0}`)
+	if cfg.AfterShippedHours != 72 {
+		t.Fatalf("first_delay_hours 为 0 时不得覆盖 after_shipped_hours: %+v", cfg)
+	}
+	cfg = parseReviewRuleConfig(`{"after_shipped_hours":72,"first_delay_hours":5}`)
+	if cfg.AfterShippedHours != 5 {
+		t.Fatalf("first_delay_hours 大于 0 时仍应覆盖: %+v", cfg)
+	}
+	// 负数、空串、非数字或字段缺失保留默认 72。
+	// raw 表示当前遍历的非法或缺失首次等待配置。
+	for _, raw := range []string{`{"after_shipped_hours":0.5}`, `{"after_shipped_hours":"0.5"}`, `{"after_shipped_hours":-3}`, `{"after_shipped_hours":""}`, `{"after_shipped_hours":"abc"}`, `{"after_shipped_hours":null}`, `{"max_attempts":2}`} {
+		cfg = parseReviewRuleConfig(raw)
+		if cfg.AfterShippedHours != 72 {
+			t.Fatalf("%s 应保留默认 72: %+v", raw, cfg)
+		}
+	}
+}
+
+// TestReviewRequestRuleDueZeroWait 验证首次等待 0 小时时：系统发货订单立即到期、按确认收货计时需等收货、达到次数上限后停止。
+func TestReviewRequestRuleDueZeroWait(t *testing.T) {
+	// now 是本用例的发货/收货时间基点，使用刚刚发生的时间模拟“立即发送”。
+	now := time.Now().UTC().Format(time.RFC3339)
+	// shippedRule 是按发货计时、等待 0 小时的求评价（提醒收货）规则。
+	shippedRule := db.AutomationRule{ConfigJSON: `{"after_shipped_hours":0,"max_attempts":1}`}
+	// shipped 是刚由系统发货、尚未确认收货的订单。
+	shipped := db.Order{SystemShipped: true, ShippedAt: now}
+	if !reviewRequestRuleDue(shipped, shippedRule) {
+		t.Fatal("等待 0 小时的规则应在系统发货后立即到期")
+	}
+	// notSystemShipped 是非系统发货但已确认收货的订单，按发货计时的规则不得处理。
+	notSystemShipped := db.Order{ShippedAt: now, CompletedAt: now}
+	if reviewRequestRuleDue(notSystemShipped, shippedRule) {
+		t.Fatal("按发货计时的规则不应处理非系统发货订单")
+	}
+	// sentOnce 是已经发送过一次的订单，达到次数上限后不再发送。
+	sentOnce := db.Order{SystemShipped: true, ShippedAt: now, ReviewRequestCount: 1, LastReviewRequestAt: now}
+	if reviewRequestRuleDue(sentOnce, shippedRule) {
+		t.Fatal("达到最多次数后不应再次到期")
+	}
+	// completedRule 是按确认收货计时、等待 0 小时的规则。
+	completedRule := db.AutomationRule{ConfigJSON: `{"basis":"completed","after_shipped_hours":0,"max_attempts":1}`}
+	if reviewRequestRuleDue(shipped, completedRule) {
+		t.Fatal("按确认收货计时的规则在买家确认收货前不应到期")
+	}
+	// completed 是刚确认收货的系统发货订单。
+	completed := db.Order{SystemShipped: true, ShippedAt: now, CompletedAt: now}
+	if !reviewRequestRuleDue(completed, completedRule) {
+		t.Fatal("按确认收货计时、等待 0 小时的规则应在确认收货后立即到期")
 	}
 }
 
@@ -505,30 +559,50 @@ func TestSchedulerScansMoreThanOneReviewPage(t *testing.T) {
 	ctx := context.Background()
 	// admin 用于本次流程后续判断的admin
 	admin, _ := store.Users.GetByUsername(ctx, "admin")
-	if // err 用于本次流程后续判断的err
-	_, err := store.Automation.Create(ctx, db.AutomationRuleInput{
-		UserID: admin.ID, CookieID: "cid", Name: "review-all", TriggerType: TriggerReviewMissingTimeout, Enabled: true,
-		ConfigJSON: `{"after_shipped_hours":1,"max_attempts":1}`,
-		Actions:    []db.AutomationActionInput{{ActionType: ActionSendText, MessageTemplate: "review", Enabled: true}},
-	}); err != nil {
+	// cid2 是第二个账号，需与夹具默认的 cid 一样开启自动发货，才会被求评价扫描放行。
+	if // err 是写入 cid2 账号凭证夹具的错误。
+	err := store.Cookies.Save(ctx, "cid2", "unb=456; _m_h5_tk=tk_2;", admin.ID); err != nil {
 		t.Fatal(err)
+	}
+	// enabled 表示 cid2 开启自动发货。
+	enabled := true
+	if // err 是开启 cid2 自动发货设置的错误。
+	_, err := store.Cookies.UpdateSettings(ctx, "cid2", db.AccountSettingsUpdate{UserID: admin.ID, AutoConsign: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	// 两个账号各有一条求评价规则：cid 占满第一页（200 单），cid2 的订单排在第二页。
+	for _, cookieID := range []string{"cid", "cid2"} {
+		if // err 用于本次流程后续判断的err
+		_, err := store.Automation.Create(ctx, db.AutomationRuleInput{
+			UserID: admin.ID, CookieID: cookieID, Name: "review-" + cookieID, TriggerType: TriggerReviewMissingTimeout, Enabled: true,
+			ConfigJSON: `{"after_shipped_hours":1,"max_attempts":1}`,
+			Actions:    []db.AutomationActionInput{{ActionType: ActionSendText, MessageTemplate: "review", Enabled: true}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// shipped 用于本次流程后续判断的shipped
 	shipped := time.Now().UTC().Add(-2 * time.Hour).Format("2006-01-02 15:04:05")
 	for // i 用于本次流程后续判断的i
 	i := 0; i < 205; i++ {
+		// cookieID 是订单所属账号：前 200 单（第一页）属于 cid，其余属于 cid2。
+		cookieID := "cid"
+		if i >= 200 {
+			cookieID = "cid2"
+		}
 		if // err 用于本次流程后续判断的err
 		_, err := store.DB.ExecContext(ctx, `INSERT INTO orders
 			(order_id,cookie_id,buyer_id,chat_id,system_shipped,shipped_at,review_request_count,updated_at)
-			VALUES (?,?,?,?,1,?,0,?)`, fmt.Sprintf("review-%03d", i), "cid", "buyer", fmt.Sprintf("chat-%03d", i), shipped, shipped); err != nil {
+			VALUES (?,?,?,?,1,?,0,?)`, fmt.Sprintf("review-%03d", i), cookieID, "buyer", fmt.Sprintf("chat-%03d", i), shipped, shipped); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// sender 用于本次流程后续判断的sender
 	sender := &testSender{}
 	NewScheduler(New(store, testSenderProvider{sender: sender}, nil)).scan(ctx)
-	if len(sender.texts) != 205 {
-		t.Fatalf("sent=%d want 205", len(sender.texts))
+	// 两个账号各受每账号单轮限额约束；cid2 的订单全在第二页，它也发满额度即证明扫描仍会翻页。
+	if want := 2 * reviewRequestPerAccountPerScan; len(sender.texts) != want {
+		t.Fatalf("sent=%d want %d", len(sender.texts), want)
 	}
 }
 

@@ -43,14 +43,14 @@ func (s *Server) updateAccountTaskSettings(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusForbidden, "无权操作该账号")
 		return
 	}
-	// input 用于本次流程后续判断的input
-	var input automationapp.AccountTaskSettings
-	if decodeJSON(r, &input) != nil {
+	// request 是账号任务设置更新的具名请求 DTO。
+	var request accountTaskSettingsUpdateRequest
+	if decodeJSON(r, &request) != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	// stored、err 用于本次流程后续判断的stored、err
-	input.CookieID = cid
+	// input 是转换后的应用层账号任务设置；未携带求花开关时由持久化层原子保留当前值。
+	input := request.settings(cid)
 	// stored、err 保存应用服务规范化后的设置及写入错误。
 	stored, err := s.accountTaskApplication().UpdateSettings(r.Context(), input)
 	if err != nil {
@@ -91,7 +91,7 @@ func (s *Server) runAccountTask(w http.ResponseWriter, r *http.Request) {
 	}
 	// input 用于本次流程后续判断的input
 	var input accountTaskRunRequest
-	if decodeJSON(r, &input) != nil || (input.TaskType != automationapp.TaskAutoRate && input.TaskType != automationapp.TaskAutoPolish) {
+	if decodeJSON(r, &input) != nil || !automationapp.IsAccountTaskType(input.TaskType) {
 		writeErr(w, http.StatusBadRequest, "不支持的任务类型")
 		return
 	}
@@ -106,6 +106,42 @@ func (s *Server) runAccountTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, accountTaskRunResponseEnvelope{Success: true, Summary: newApplicationAccountTaskSummaryResponse(summary)})
+}
+
+// accountTaskSettingsUpdateRequest 是保存账号任务设置的具名 HTTP 请求 DTO。
+// AutoFlowerEnabled 使用指针区分“未携带”与“明确关闭”，以兼容在该字段加入前编写的客户端。
+type accountTaskSettingsUpdateRequest struct {
+	// AccountID 是旧客户端可能回传的账号 ID；账号始终以路径参数为准，该值被忽略。
+	AccountID string `json:"account_id"`
+	// AutoRateEnabled 表示是否启用自动评价。
+	AutoRateEnabled bool `json:"auto_rate_enabled"`
+	// RateContent 是自动评价文案。
+	RateContent string `json:"rate_content"`
+	// AutoPolishEnabled 表示是否启用每日擦亮。
+	AutoPolishEnabled bool `json:"auto_polish_enabled"`
+	// PolishTime 是每日擦亮的本地时间（HH:mm）。
+	PolishTime string `json:"polish_time"`
+	// AutoFlowerEnabled 表示是否在买家确认收货后自动求小红花；nil 表示请求未携带，保留当前值。
+	AutoFlowerEnabled *bool `json:"auto_flower_enabled"`
+	// LastRateScanAt 是客户端回传的最近一次评价扫描时间；仅首次创建设置时写入。
+	LastRateScanAt int64 `json:"last_rate_scan_at"`
+	// LastPolishDate 是客户端回传的最近一次擦亮日期；仅首次创建设置时写入。
+	LastPolishDate string `json:"last_polish_date"`
+	// LastPolishAt 是客户端回传的最近一次擦亮时间；仅首次创建设置时写入。
+	LastPolishAt int64 `json:"last_polish_at"`
+}
+
+// settings 将请求 DTO 转换为账号 accountID 的应用层设置；未携带求花开关时标记 KeepAutoFlower，
+// 由持久化层在同一条 upsert 中保留已存储值，避免“先读后写”被并发保存覆盖。
+func (request accountTaskSettingsUpdateRequest) settings(accountID string) automationapp.AccountTaskSettings {
+	// flowerEnabled 是请求中明确携带的求花开关值。
+	flowerEnabled := request.AutoFlowerEnabled != nil && *request.AutoFlowerEnabled
+	return automationapp.AccountTaskSettings{
+		CookieID: accountID, AutoRateEnabled: request.AutoRateEnabled, RateContent: request.RateContent,
+		AutoPolishEnabled: request.AutoPolishEnabled, PolishTime: request.PolishTime, AutoFlowerEnabled: flowerEnabled,
+		KeepAutoFlower: request.AutoFlowerEnabled == nil,
+		LastRateScanAt: request.LastRateScanAt, LastPolishDate: request.LastPolishDate, LastPolishAt: request.LastPolishAt,
+	}
 }
 
 // accountTaskRunRequest 是手动执行账号任务的具名 HTTP 请求 DTO。

@@ -374,8 +374,13 @@ func (a *Adapter) HandleSystemEvent(ctx context.Context, task automation.Task) e
 	if a.automation == nil {
 		return nil
 	}
-	// 入口日志只表示收到平台卡片，不代表已经匹配规则或执行动作；统一使用 DEBUG 避免半成品和重复推送污染业务 INFO 日志。
-	a.logger.Debug("收到系统自动化事件", "account", task.AccountID, "trigger", task.TriggerType, "order_id", task.OrderID)
+	// 入口日志只表示收到平台卡片，不代表已经匹配规则或执行动作；一般使用 DEBUG 避免半成品和重复推送污染业务 INFO 日志。
+	// 买家评价卡片低频且漏收时无从补救，使用 INFO 让默认日志级别也能区分“收到了评价卡片”与“完全没收到”。
+	if task.TriggerType == automation.TriggerBuyerReviewed {
+		a.logger.Info("收到买家评价系统事件", "account", task.AccountID, "trigger", task.TriggerType, "order_id", task.OrderID)
+	} else {
+		a.logger.Debug("收到系统自动化事件", "account", task.AccountID, "trigger", task.TriggerType, "order_id", task.OrderID)
+	}
 	// err 保存自动化中心处理结果；自动上架在其后执行，不改变也不延迟自动发货的判定。
 	err := a.automation.HandleTask(ctx, task)
 	a.relistAfterPaid(ctx, task)
@@ -432,6 +437,7 @@ func (a *Adapter) fetchOrderDetailAttempt(ctx context.Context, cookieID, orderID
 	cookieStr := platformData.Value
 	// requestCtx 用于本次流程后续判断的请求Ctx
 	var requestCtx context.Context
+	ctx = mtop.WithAccountScope(ctx, cookieID) // 声明出站账号作用域，使该请求按账号绑定的代理出站
 	// cookieSession 用于本次流程后续判断的登录凭证会话
 	var cookieSession *mtop.CookieSession
 	if // snapshot、complete 用于本次流程后续判断的snapshot、complete
@@ -732,6 +738,7 @@ func (a *Adapter) tryProtocolCredentialRenew(ctx context.Context, d *db.CookiePl
 	if d == nil {
 		return false, nil
 	}
+	ctx = mtop.WithAccountScope(ctx, d.ID) // 声明出站账号作用域，使该请求按账号绑定的代理出站
 	// current 用于本次流程后续判断的current
 	current := d.Value
 	// api 用于本次流程后续判断的api

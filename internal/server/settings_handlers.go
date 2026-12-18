@@ -48,6 +48,8 @@ type aiReplySettingsUpdateRequest struct {
 	AIMode string `json:"ai_mode"`
 	// OrderContextEnabled 是“向 AI 提供买家订单阶段”开关；省略（nil）时保留已保存的值，兼容尚未携带该字段的旧客户端。
 	OrderContextEnabled *bool `json:"order_context_enabled"`
+	// HandoffEnabled 是“AI 判断需要人工时通知人工客服”开关；省略（nil）时保留已保存的值，兼容旧客户端。
+	HandoffEnabled *bool `json:"handoff_enabled"`
 }
 
 // aiModelListRequest 是读取指定 AI 服务模型目录的 HTTP 请求 DTO。
@@ -196,6 +198,9 @@ func collectSystemSettingValues(raw map[string]json.RawMessage, values map[strin
 		if key == "" || len(key) > 100 {
 			return errors.New("设置键无效")
 		}
+		if settingsapp.IsReservedSettingKey(key) {
+			return settingsapp.ErrReservedSettingKey
+		}
 		if isSensitive(key) {
 			return fmt.Errorf("敏感设置 %q 必须使用 secrets 命令", key)
 		}
@@ -272,6 +277,10 @@ func (s *Server) allSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) setSetting(w http.ResponseWriter, r *http.Request) {
 	// key 用于本次流程后续判断的key
 	key := chi.URLParam(r, "key")
+	if settingsapp.IsReservedSettingKey(key) {
+		writeErr(w, http.StatusBadRequest, settingsapp.ErrReservedSettingKey.Error())
+		return
+	}
 	// req 用于本次流程后续判断的req
 	var req systemSettingUpdateRequest
 	if // err 用于本次流程后续判断的err
@@ -354,7 +363,7 @@ func (s *Server) listAIReply(w http.ResponseWriter, r *http.Request) {
 		result[row.CookieID] = aiReplySettingsResponse{
 			CookieID: row.CookieID, AIEnabled: row.AIEnabled, AutoAdjustPriceEnabled: row.AutoAdjustPriceEnabled, MaxDiscountPercent: row.MaxDiscountPercent,
 			MaxDiscountAmount: row.MaxDiscountAmount, MaxBargainRounds: row.MaxBargainRounds, CustomPrompts: row.CustomPrompts, AIMode: row.AIMode,
-			OrderContextEnabled: row.OrderContextEnabled,
+			OrderContextEnabled: row.OrderContextEnabled, HandoffEnabled: row.HandoffEnabled,
 			// 账号标识和五项配置字段保持旧 JSON 名称。
 			// 布尔值继续由数据库整数转换得到。
 			// 自定义提示词不做额外格式化。
@@ -395,7 +404,7 @@ func (s *Server) getAIReply(w http.ResponseWriter, r *http.Request) {
 	// CustomPrompts 仍返回原始提示词文本。
 	// 该响应仅静态化 JSON 结构，不改变存储或校验逻辑。
 	// 旧客户端可以继续直接读取这些字段。
-	writeJSON(w, http.StatusOK, aiReplySettingsResponse{CookieID: cfg.CookieID, AIEnabled: cfg.AIEnabled, AutoAdjustPriceEnabled: cfg.AutoAdjustPriceEnabled, MaxDiscountPercent: cfg.MaxDiscountPercent, MaxDiscountAmount: cfg.MaxDiscountAmount, MaxBargainRounds: cfg.MaxBargainRounds, CustomPrompts: cfg.CustomPrompts, AIMode: cfg.AIMode, OrderContextEnabled: cfg.OrderContextEnabled})
+	writeJSON(w, http.StatusOK, aiReplySettingsResponse{CookieID: cfg.CookieID, AIEnabled: cfg.AIEnabled, AutoAdjustPriceEnabled: cfg.AutoAdjustPriceEnabled, MaxDiscountPercent: cfg.MaxDiscountPercent, MaxDiscountAmount: cfg.MaxDiscountAmount, MaxBargainRounds: cfg.MaxBargainRounds, CustomPrompts: cfg.CustomPrompts, AIMode: cfg.AIMode, OrderContextEnabled: cfg.OrderContextEnabled, HandoffEnabled: cfg.HandoffEnabled})
 }
 
 // setAIReply 封装setAI回复业务协调。
@@ -450,11 +459,16 @@ func (s *Server) setAIReply(w http.ResponseWriter, r *http.Request) {
 	if req.OrderContextEnabled != nil {
 		orderContextEnabled = *req.OrderContextEnabled
 	}
+	// handoffEnabled 是最终保存的 AI 转人工通知开关：请求省略该字段时沿用已保存的值，未保存过则为关闭。
+	handoffEnabled := existing.HandoffEnabled
+	if req.HandoffEnabled != nil {
+		handoffEnabled = *req.HandoffEnabled
+	}
 	// err 是 AI 回复配置写入错误。
 	err := s.settingsApplication().UpsertAIReply(r.Context(), sess.UserID, cid, settingsapp.AIReplySettings{
 		CookieID: cid, AIEnabled: req.AIEnabled, AutoAdjustPriceEnabled: req.AutoAdjustPriceEnabled, MaxDiscountPercent: req.MaxDiscountPercent,
 		MaxDiscountAmount: req.MaxDiscountAmount, MaxBargainRounds: req.MaxBargainRounds,
-		CustomPrompts: req.CustomPrompts, AIMode: req.AIMode, OrderContextEnabled: orderContextEnabled,
+		CustomPrompts: req.CustomPrompts, AIMode: req.AIMode, OrderContextEnabled: orderContextEnabled, HandoffEnabled: handoffEnabled,
 	})
 	if err != nil {
 		if errors.Is(err, settingsapp.ErrPricingModeConflict) {

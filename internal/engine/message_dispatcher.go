@@ -9,6 +9,7 @@ import (
 
 	"xianyu-go/internal/automation"
 	"xianyu-go/internal/logging"
+	"xianyu-go/internal/xianyu/mtop"
 )
 
 // messageDispatcher 负责 WebSocket 消息的事实解析、去重、防抖、出站回显观察和并发投递。
@@ -176,6 +177,7 @@ func (d *messageDispatcher) handleMessage(decrypted map[string]any) {
 func (d *messageDispatcher) handleMessageContext(ctx context.Context, decrypted map[string]any) {
 	// 每条消息的处理链都带账号标识，系统事件分支再补充订单与触发类型，聊天分支由回复链补充 chat_id。
 	ctx = logging.With(ctx, slog.String("account", d.cookieID))
+	ctx = mtop.WithAccountScope(ctx, d.cookieID)
 	// observedAt 在分类和防抖之前固定消息的本地接纳顺序，后续数据库写入延迟不会改变它与删除动作的先后关系。
 	observedAt := time.Now().UTC().UnixMilli()
 	// receipt、ok 保存解析出的平台已读回执及是否命中已读事件格式。
@@ -204,6 +206,12 @@ func (d *messageDispatcher) handleMessageContext(ctx context.Context, decrypted 
 			}
 		}
 		return
+	}
+	// notice、suspected 保存疑似买家评价卡片的诊断摘要；只输出日志，后续仍按原有聊天分流处理，不改变任何自动化判断。
+	if notice, suspected := automation.DetectUnrecognizedReviewNotice(decrypted); suspected {
+		d.logger.InfoContext(ctx, "收到疑似评价卡片但未识别为买家评价，未触发评价赠品",
+			"chat_id", notice.ChatID, "order_id", notice.OrderID, "content_type", notice.ContentType,
+			"reason", notice.Reason, "update_key_shape", notice.KeyShape)
 	}
 	// ownEcho 保存当前账号从官方客户端发出后回显的消息；它必须实时落库，但绝不能进入自动回复防抖链。
 	if ownEcho := extractOwnWebSocketEcho(decrypted, d.cookieID, d.currentCookie()); ownEcho != nil {
@@ -346,6 +354,7 @@ func (d *messageDispatcher) scheduleDebouncedReply(chat ChatMessage) {
 func (d *messageDispatcher) receiveChat(ctx context.Context, chat ChatMessage) {
 	// 接收链路的日志统一带账号与会话，落库失败与回复决策无需再逐条补参。
 	ctx = logging.With(ctx, slog.String("account", d.cookieID), slog.String("chat_id", chat.ChatID), slog.String("item_id", chat.ItemID))
+	ctx = mtop.WithAccountScope(ctx, d.cookieID)
 	// handler 是当前业务处理器，负责消息落库与新消息通知。
 	if handler := d.currentHandler(); handler != nil {
 		// err 是落库或通知失败原因；失败时不进入自动回复，与历史行为一致。
@@ -408,6 +417,7 @@ func (d *messageDispatcher) fireDebounced(chatID string, deadline time.Time) {
 	defer finish()
 	// 回复链路的日志统一带账号与会话，回复决策与发送失败无需再逐条补参。
 	ctx = logging.With(ctx, slog.String("account", d.cookieID), slog.String("chat_id", lastMessage.ChatID), slog.String("item_id", lastMessage.ItemID))
+	ctx = mtop.WithAccountScope(ctx, d.cookieID)
 	if !d.canAutoReply(ctx, lastMessage) {
 		// 不允许自动回复的会话（商品不属于本账号、缺少身份等）不会有回复轮次消费等待消息，必须主动丢弃以免滞留。
 		d.reply.discardPending(chatID)

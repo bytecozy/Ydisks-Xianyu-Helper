@@ -33,12 +33,13 @@ import ItemGreetingPanel from '../components/ItemGreetingPanel';
 import ReviewPlanEditor from '../components/ReviewPlanEditor';
 import { buildReviewActions,parseReviewPlan } from '../reviewPlan';
 import SearchableSelect from '../../../../shared/ui/SearchableSelect';
+import NonNegativeIntegerInput from '../../../../shared/ui/NonNegativeIntegerInput';
 import { useRulesData } from '../hooks';
 import { filterAutomationIssues } from '../issueState';
 import { useRuleActions } from '../ruleActions';
 import type { AutomationTriggerType,ReplyRule,RulesProps,RulesTab } from '../types';
 import type { CreatedCard } from '../../../../shared/ui/cardCreate';
-import { accentClasses,accountLabel,actionSummary,adjustPriceTarget,buildReviewConfig,canUseCreatedCard,reviewLookbackHours,cardActionsForTrigger,isDeliveryCardReady,needsAllItemsConfirmation,statusPill,triggerMeta,triggerOrder,variantPatchForCreatedCard,withAllItemsConfirmation } from '../utils';
+import { accentClasses,accountLabel,actionSummary,adjustPriceTarget,buildReviewConfig,canUseCreatedCard,reviewLookbackHours,reviewWaitHours,cardActionsForTrigger,isDeliveryCardReady,needsAllItemsConfirmation,statusPill,triggerMeta,triggerOrder,variantPatchForCreatedCard,withAllItemsConfirmation } from '../utils';
 import { ImageSourceField } from '../../../../shared/ui/ImageSourceField';
 import { PageHeader } from '../../../../shared/ui/PageHeader';
 
@@ -1063,18 +1064,16 @@ const Rules: React.FC<RulesProps> = ({ initialDeliveryTarget, onDeliveryTargetHa
                         </div>
                         <div>
                           <label className="block text-sm font-bold text-gray-700 mb-2">{reviewConfig.basis === 'completed' ? '确认收货后等待小时' : '发货后等待小时'}</label>
-                          <input
-                            type="number"
-                            min="1"
-                            value={Number(reviewConfig.after_shipped_hours || 72)}
-                            onChange={/* 当前回调处理用户交互或异步状态变化。 */ event => setEditingAutomationRule({
+                          <NonNegativeIntegerInput
+                            ariaLabel="首次等待小时"
+                            value={reviewWaitHours(reviewConfig.after_shipped_hours)}
+                            onCommit={/* 当前回调写入合法的首次等待小时（允许 0 表示立即发送）；编辑中的清空或中间态不会写入。 */ hours => setEditingAutomationRule({
                               ...editingAutomationRule,
-                              config_json: buildReviewConfig(editingAutomationRule.config_json, {
-                                after_shipped_hours: Math.max(1, Number(event.target.value) || 72),
-                              }),
+                              config_json: buildReviewConfig(editingAutomationRule.config_json, { after_shipped_hours: hours }),
                             })}
                             className="w-full ios-input px-4 py-3 rounded-xl"
                           />
+                          <p className="text-xs text-gray-500 mt-2">填 0 表示计时起点后立即发送；按发货计时时可用作发货后提醒买家确认收货。</p>
                         </div>
                         <div>
                           <label className="block text-sm font-bold text-gray-700 mb-2">再次求评间隔小时</label>

@@ -20,7 +20,7 @@ Add Product creates a local association for a product that already exists on Xia
 ## Publish one product
 
 1. Click Publish Product and select the publishing account.
-2. Enter title, inventory, description (the title is used when blank), price, original price (optional), and postage mode. The optional shipping origin may be omitted for a virtual product.
+2. Enter title, inventory, description (the title is used when blank), price, original price (optional), and postage mode. The optional shipping origin may be omitted for a virtual product. The title and description are submitted to Xianyu separately, so the item page shows the title you entered (bulk listing behaves the same).
 3. Optionally enter a category keyword and fetch a category. One request returns the recommended category plus the other candidates Xianyu offers; when more than one exists, candidate buttons appear under the selected category so you can switch to another. If blank, Xianyu attempts automatic recognition, then uses Electronic Materials as the fallback.
 4. Add specifications when needed. Up to two specification types are supported, with at least two values per type, and at most 1500 combinations in total.
 5. Fill price and inventory for each generated combination; upload specification images when needed.
@@ -40,6 +40,10 @@ A single listing offers four modes: **free shipping**, **by distance**, **fixed 
 - Stock on a product card adjusts the quantity on Xianyu (single-variant: one number from 1 to 999999; multi-variant: one number per variant from 0 to 999999, at least one above 0). Opening the dialog sends one read request to Xianyu; saving sends one read and one write request, never retried automatically. If the stock changed on Xianyu in the meantime the dialog asks you to reload instead of overwriting. Some categories cannot be edited from the web edition; the dialog then asks you to change the stock in the Xianyu app. To sell out a product, take it off the shelf instead of setting the stock to 0. If Xianyu asks for security verification or the account session has expired, complete verification in the Xianyu app or sign the account in again before retrying.
 - Delete (the trash icon shown on hover on a card, or in the actions column in list mode) removes only the local record; it does not delete the product on Xianyu. A confirmation prompt appears; confirm that orders and rules will not be affected. Deleting a product, or a product sync removing one that no longer exists on the platform, also deletes that product's automation rules and their run history, and they are not restored if the product reappears. Rules with running, review-pending or retryable runs are only disabled and hidden.
 - Use Link Delivery Rule/View Delivery Rules/N delivery rules to inspect the product rules. For specification products, verify every specification match.
+
+## Export the product list
+
+**导出商品** (Export products), next to the list filters, downloads the products matching the current account filter as CSV (all accounts when "全部账号" is selected). Columns: account, product ID, title, price, category, multi-spec, multi-quantity delivery, description. Deleted products and the raw product detail data are not exported. It reads local records only and makes no Xianyu request; run Sync products first for the latest data. Card inventory is exported per card group on the Cards page (see [Card Inventory](Card-Inventory)); for a full backup or migration, back up the database. Endpoint: `GET /api/v1/items/export?cookie_id=` (`cookie_id` optional).
 
 ## Bulk listing
 

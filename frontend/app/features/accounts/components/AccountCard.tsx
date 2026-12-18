@@ -1,4 +1,4 @@
-import { AlertCircle,Bot,CalendarClock,Check,ClipboardPaste,Clock,ExternalLink,Edit2,Loader2,MessageCircle,Power,QrCode,RefreshCw,Sparkles,Trash2,User } from 'lucide-react';
+import { AlertCircle,Bot,CalendarClock,Check,ClipboardPaste,Clock,ExternalLink,Edit2,Flower2,Loader2,MessageCircle,Network,Power,QrCode,RefreshCw,Sparkles,Trash2,User } from 'lucide-react';
 import React from 'react';
 import type { AccountDetail } from '../api';
 import { accountRuntimePresentation } from '../runtime';
@@ -32,6 +32,8 @@ export interface AccountCardProps {
   onDelete: (account: AccountDetail) => void;
   // onOpenChat 跳转到在线聊天并优先选中当前账号；未注入时聊天按钮仍展示但不产生跳转。
   onOpenChat?: (accountID: string) => void;
+  // onTransfer 打开“转移到其他 IP 代理”弹窗；未注入时不展示转移按钮。
+  onTransfer?: (account: AccountDetail) => void;
 }
 
 // AccountCard 渲染单个账号的状态摘要、在线聊天入口和其余操作入口。
@@ -48,6 +50,7 @@ export const AccountCard = React.memo(/* AccountCard 负责渲染单个账号卡
   onToggle,
   onDelete,
   onOpenChat,
+  onTransfer,
 }: AccountCardProps) {
   // runtime 保存账号运行状态的展示样式。
   const runtime = accountRuntimePresentation(account);
@@ -90,6 +93,11 @@ export const AccountCard = React.memo(/* AccountCard 负责渲染单个账号卡
             {account.auto_polish_enabled && (
               <span className="flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-700">
                 <Sparkles className="h-3 w-3" /> 每日擦亮
+              </span>
+            )}
+            {account.auto_flower_enabled && (
+              <span className="flex items-center gap-1 rounded-lg bg-rose-100 px-2.5 py-0.5 text-xs font-bold text-rose-700">
+                <Flower2 className="h-3 w-3" /> 求小红花
               </span>
             )}
             {account.auto_confirm && <span className="flex items-center gap-1 rounded-lg bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-700"><Check className="h-3 w-3" /> 自动发货</span>}
@@ -157,6 +165,11 @@ export const AccountCard = React.memo(/* AccountCard 负责渲染单个账号卡
               <button onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => onReauthorize(account)} className={`flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${requiresLogin ? 'text-red-600 bg-red-50 hover:bg-red-100' : 'text-blue-600 hover:bg-blue-50'}`} aria-label="重新扫码授权当前账号" title="重新扫码授权当前账号">
                 <QrCode className="w-5 h-5" />
               </button>
+              {onTransfer && (
+                <button onClick={/* 打开代理转移弹窗。 */ () => onTransfer(account)} className="flex h-11 w-11 items-center justify-center rounded-xl hover:bg-sky-100 transition-colors text-sky-600" aria-label="转移到其他 IP 代理" title="转移到其他 IP 代理">
+                  <Network className="w-5 h-5" />
+                </button>
+              )}
               <button onClick={/* 当前回调处理用户交互或异步状态变化。 */ () => onEdit(account)} className="flex h-11 w-11 items-center justify-center rounded-xl hover:bg-gray-100 transition-colors text-gray-600" aria-label="编辑账号" title="编辑账号">
                 <Edit2 className="w-5 h-5" />
               </button>
