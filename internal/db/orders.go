@@ -285,6 +285,9 @@ func upsertOrder(ctx context.Context, execer sqlQueryExecer, dialect Dialect, or
 		}
 		// set、args 保存本次合并字段和参数，最终追加旧版本及旧账号作原子写入条件。
 		set, args := orderUpsertAssignments(current)
+		if NormalizeOrderStatus(existingStatus.String) == "completed" && current.OrderStatus != "" && NormalizeOrderStatus(current.OrderStatus) != "completed" {
+			set = append(set, "completed_at=''")
+		}
 		if deletedAt.Valid && deletedAt.String != "" {
 			set = append(set, "deleted_at=NULL")
 		}
@@ -412,8 +415,8 @@ func NormalizeOrderAmount(raw string) (string, bool) {
 
 // shouldUpdateOrderStatus 判断 incoming 能否覆盖 current，防止延迟或重复的事件把订单阶段回退。
 // platformSnapshot 表示 incoming 是刚从闲鱼订单列表或详情读取的平台当前状态：只有它能让“退款中”回到
-// “待发货”（买家在发货前撤回退款），也只有它能把“已取消”改成“退款中”或“已完成”；WebSocket 等事件
-// 来源可能迟到，不能做这两类改写。其余阶段倒退对两类来源一律拦截，避免旧快照重新触发自动发货。
+// “待发货”（买家在发货前撤回退款）、让误判为“已完成”的订单回到“已发货”（买家尚未确认收货），也只有它能把
+// “已取消”改成“退款中”或“已完成”；WebSocket 等事件来源可能迟到，不能做这几类改写。其余阶段倒退对两类来源一律拦截，避免旧快照重新触发自动发货。
 func shouldUpdateOrderStatus(current, incoming string, platformSnapshot bool) bool {
 	current = NormalizeOrderStatus(current)
 	incoming = NormalizeOrderStatus(incoming)
@@ -426,6 +429,9 @@ func shouldUpdateOrderStatus(current, incoming string, platformSnapshot bool) bo
 	if current == "cancelled" && (incoming == "refunding" || incoming == "completed") {
 		return platformSnapshot
 	}
+	if current == "completed" && incoming == "shipped" {
+		return platformSnapshot
+	}
 	// early 用于本次流程后续判断的early
 	early := incoming == "processing" || incoming == "paid" || incoming == "pending_ship"
 	// advanced 用于本次流程后续判断的advanced
@@ -435,7 +441,7 @@ func shouldUpdateOrderStatus(current, incoming string, platformSnapshot bool) bo
 	if early && advanced {
 		return false
 	}
-	if incoming == "shipped" && (current == "completed" || current == "cancelled") {
+	if incoming == "shipped" && current == "cancelled" {
 		return false
 	}
 	return true
