@@ -32,6 +32,8 @@ export interface TemplateDraft {
   specImageIds: Record<string, number>;
   /** automation 是发布后自动化。 */
   automation: LibraryAutomation;
+  /** itemGroupId 是发布成功后把新商品写入的商品分组标识，空串表示不分组。 */
+  itemGroupId: string;
 }
 
 /** defaultCategory 是未选择类目时的电子资料兜底类目，与批量铺货的兜底一致。 */
@@ -49,7 +51,7 @@ export const emptyAutomation = (): LibraryAutomation => ({
 /** emptyDraft 创建一份空白模板草稿。 */
 export const emptyDraft = (): TemplateDraft => ({
   name: '', title: '', description: '', price: '', originalPrice: '', quantity: '1', postageMode: 'free', postage: '',
-  category: { ...defaultCategory }, imageIds: [], specs: [], skuRows: [], specImageIds: {}, automation: emptyAutomation(),
+  category: { ...defaultCategory }, imageIds: [], specs: [], skuRows: [], specImageIds: {}, automation: emptyAutomation(), itemGroupId: '',
 });
 
 /** draftFromTemplate 把已保存模板还原为可编辑草稿，并按规格值文本恢复 SKU 行。 */
@@ -76,7 +78,7 @@ export const draftFromTemplate = (template: ProductTemplate): TemplateDraft => {
     price: specs.length ? '' : template.price, originalPrice: template.originalPrice, quantity: specs.length ? '1' : String(template.quantity),
     postageMode: template.postageMode, postage: template.postage === '0.00' ? '' : template.postage,
     category: { ...template.category }, imageIds: [...template.imageIds], specs, skuRows: reconcilePublishSkuRows(specs, previousRows),
-    specImageIds, automation: structuredClone(template.automation),
+    specImageIds, automation: structuredClone(template.automation), itemGroupId: template.itemGroupId,
   };
 };
 
@@ -200,6 +202,7 @@ export const toRequest = (draft: TemplateDraft): TemplateRequestTransport => {
         max_attempts: draft.automation.reviewRequest.maxAttempts, delay_seconds: draft.automation.reviewRequest.delaySeconds,
       },
     },
+    item_group_id: draft.itemGroupId,
   };
 };
 
@@ -223,7 +226,30 @@ export const reconcileDraftSpecs = (draft: TemplateDraft, specs: PublishSpec[], 
     ...draft, specs, skuRows,
     specImageIds: Object.fromEntries(Object.entries(draft.specImageIds).filter(/* [valueId] 过滤已删除的规格值。 */ ([valueId]) => alive.has(valueId))),
   };
-  return { ...next, automation: pruneAutomation(next.automation, specScopes(next)) };
+  return { ...next, automation: pruneAutomation(remapAutomationScopes(draft, next), specScopes(next)) };
+};
+
+/** scopeKey 是动作范围键，与 pruneAutomation 使用同一格式。 */
+const scopeKey = (scope: Pick<SpecScope, 'specName' | 'specValue'>): string => `${scope.specName}\u0000${scope.specValue}`;
+
+/** remapAutomationScopes 按规格值标识把动作迁移到改名后的范围，避免用户每改一个字就丢掉已配置的发货动作。 */
+const remapAutomationScopes = (before: TemplateDraft, after: TemplateDraft): LibraryAutomation => {
+  // names 是修改后的规格维度名称。
+  const names = after.specs.filter(/* spec 保留已命名的维度。 */ spec => spec.name.trim()).map(/* spec 提取名称。 */ spec => spec.name.trim()).join('；');
+  // rows 按规格值标识组合索引修改后的 SKU 行。
+  const rows = new Map(after.skuRows.map(/* row 以其规格值标识组合为键。 */ row => [row.valueIds.join('\u0000'), row] as const));
+  // targets 是旧范围键到新范围的映射；标识组合不再存在的范围不迁移，由后续清理删除。
+  const targets = new Map<string, Pick<SpecScope, 'specName' | 'specValue'>>();
+  // oldScopes 与旧 SKU 行一一对应。
+  const oldScopes = specScopes(before);
+  before.skuRows.forEach(/* row、index 是旧 SKU 行及其范围下标。 */ (row, index) => {
+    // renamed 是同一规格值组合在修改后的行。
+    const renamed = rows.get(row.valueIds.join('\u0000'));
+    if (renamed && names && oldScopes[index]) targets.set(scopeKey(oldScopes[index]), { specName: names, specValue: renamed.valueLabels.join('；') });
+  });
+  /** move 把动作组中的每个动作迁移到新范围。 */
+  const move = (group: LibraryActionGroup): LibraryActionGroup => ({ ...group, actions: group.actions.map(/* action 是待迁移的动作。 */ action => ({ ...action, ...targets.get(scopeKey(action)) })) });
+  return { ...after.automation, paidDelivery: move(after.automation.paidDelivery), reviewGift: move(after.automation.reviewGift) };
 };
 
 /** newSpecId 为新规格值生成草稿标识，供图片选择等流程复用。 */

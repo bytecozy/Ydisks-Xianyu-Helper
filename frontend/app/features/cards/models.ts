@@ -56,6 +56,8 @@ export interface CardAPIConfigSummary {
   headers_configured: boolean;
   /** 是否已配置请求参数模板。 */
   params_configured: boolean;
+  /** 是否已配置并启用退款 API；不包含退款地址或模板。 */
+  refund_configured?: boolean;
   /** 当前配置是否可以被规则使用。 */
   ready: boolean;
   /** 当前配置的非敏感校验错误。 */
@@ -70,6 +72,32 @@ export interface CardAPIEditor extends Pick<CardAPIConfigSummary, 'url' | 'metho
   params: string;
   /** 完整请求正文模板。 */
   body: string;
+  /** 退款回调的完整配置，未配置时缺省。 */
+  refund?: CardAPIRefundEditor;
+}
+
+/** 退款回调配置的编辑视图，模板可能含密钥，只保留在当前编辑草稿。 */
+export interface CardAPIRefundEditor {
+  /** 是否启用退款回调。 */ enabled: boolean;
+  /** 退款判断接口地址。 */ url: string;
+  /** 请求方法。 */ method: 'GET' | 'POST';
+  /** 超时秒数。 */ timeout_seconds: number;
+  /** 正文编码类型。 */ content_type: string;
+  /** 请求头 JSON 文本。 */ headers: string;
+  /** 查询参数 JSON 文本。 */ params: string;
+  /** 正文 JSON 文本。 */ body: string;
+}
+
+/** 退款回调的提交配置；整体替换已保存的退款配置。 */
+export interface CardAPIRefundInput {
+  /** 是否启用退款回调。 */ enabled: boolean;
+  /** 退款判断接口地址。 */ url: string;
+  /** 请求方法。 */ method: 'GET' | 'POST';
+  /** 超时秒数。 */ timeout_seconds: number;
+  /** 请求头 JSON 文本或对象。 */ headers?: string | Record<string, unknown>;
+  /** 查询参数 JSON 文本或对象。 */ params?: string | Record<string, unknown>;
+  /** 正文 JSON 文本或对象。 */ body?: string | Record<string, unknown>;
+  /** 正文编码类型。 */ content_type?: string;
 }
 
 /** API 卡券提交用的具名配置；敏感模板为空时由服务端保留旧值。 */
@@ -96,6 +124,8 @@ export interface CardAPIConfigInput {
   response_path?: string;
   /** 是否启用幂等重试。 */
   retry_enabled?: boolean;
+  /** 退款回调配置：省略表示保留已保存配置，null 表示清除，对象表示整体替换。 */
+  refund?: CardAPIRefundInput | null;
 }
 
 /** API 测试请求返回的非敏感诊断结果。 */
@@ -206,6 +236,52 @@ export interface CardSaleRecord {
   buyerId: string;
   /** 确认售出的 Unix 毫秒时间；待核对记录回退为扣库存时间。 */
   soldAtMs: number;
+  /** 该条记录的成本（元，两位小数文本）。 */
+  cost: string;
+  /** 记录来源：auto 为自动发货写入，manual 为手动补录。 */
+  source: 'auto' | 'manual';
+}
+
+/** 手动补录已售的提交内容；content 为卡密明文，只在提交期间持有。 */
+export interface ManualSaleInput {
+  /** 已发出的一条卡密。 */
+  content: string;
+  /** 关联订单号，空文本表示不关联。 */
+  orderId: string;
+  /** 售出时刻的 Unix 秒；0 表示由服务端取当前时间。 */
+  soldAt: number;
+  /** 成本（元）。 */
+  unitCost: string;
+  /** 用户是否已确认卡密不在库存时只补录记录。 */
+  allowMissingStock: boolean;
+}
+
+/** 批量修正成本的范围与目标成本。 */
+export interface SaleCostBackfillInput {
+  /** 售出时间起点的 Unix 秒（包含）；0 表示不限。 */
+  soldFrom: number;
+  /** 售出时间终点的 Unix 秒（不包含）；0 表示不限。 */
+  soldBefore: number;
+  /** 是否连同已有成本的记录一起修正。 */
+  includeCosted: boolean;
+  /** 目标成本（元）。 */
+  unitCost: string;
+}
+
+/** 批量修正成本的预览结果，金额为两位小数的元文本。 */
+export interface SaleCostPreview {
+  /** 会影响的售出记录数。 */
+  records: number;
+  /** 会影响的订单数。 */
+  orders: number;
+  /** 将写入每条记录的成本。 */
+  unitCost: string;
+  /** 当前成本合计。 */
+  oldCost: string;
+  /** 修正后成本合计。 */
+  newCost: string;
+  /** 服务端返回的范围指纹，提交时原样带回。 */
+  token: string;
 }
 
 /** 售出记录分页查询条件。 */

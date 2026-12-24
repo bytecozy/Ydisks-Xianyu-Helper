@@ -6,6 +6,7 @@ ChatItemPage,
 ChatMessage,
 ChatQuickReply,
 ChatSession,
+ConversationOrders,
 OperationResponse
 } from './models';
 import { contractClient, contractMultipartBody, runContractRequest } from '../../../shared/api-contract/client';
@@ -55,6 +56,16 @@ export const getChatSessionPage = async (accountId: string, cursor?: number, opt
 // getChatSessions 读取聊天会话列表。
 export const getChatSessions = async (accountId: string, options?: RequestControlOptions): Promise<ChatSession[]> =>
 	(await getChatSessionPage(accountId, undefined, options)).sessions;
+
+/** 在本机隐藏指定会话并物理清空其展示消息。 */
+/** 切换 accountId/chatId 的人工门禁；mode 为 human/ai，version 防止恢复较新的接管，不发送消息。 */
+export const transferChatConversation = async (accountId: string, chatId: string, mode: 'human' | 'ai', version: string, options?: RequestControlOptions): Promise<ChatSession> => {
+  // response 使用公开版本化契约，返回与本地列表相同的会话摘要。
+  const response = await runContractRequest(/* signal 取消过期选择的请求等待，不承诺撤销服务端已提交操作。 */ signal => contractClient.PUT('/api/v1/chat/sessions/handoff', {
+    body: { account_id: accountId, chat_id: chatId, mode, version }, signal,
+  }), options);
+  return response.session;
+};
 
 /** 在本机隐藏指定会话并物理清空其展示消息。 */
 export const deleteChatSession = async (accountId: string, chatId: string, options?: RequestControlOptions): Promise<OperationResponse> =>
@@ -248,3 +259,27 @@ export const markChatRead = async (accountId: string, chatId: string, messageIDs
     body: { account_id: accountId, chat_id: chatId, message_ids: messageIDs.map(/* receipt 是当前待序列化的平台已读回执。 */ receipt => ({ messageId: receipt.messageId, sessionId: receipt.sessionId, cid: receipt.cid, conversationType: receipt.conversationType })) },
     signal,
   }), options);
+
+/** 会话订单查询条件；buyerId 为空时只返回商品信息。 */
+export interface ConversationOrderQuery {
+  /** 会话对端买家。 */ buyerId?: string;
+  /** 当前会话标识。 */ chatId?: string;
+  /** 会话关联商品。 */ itemId?: string;
+}
+
+/** 读取当前会话买家在该账号下的本地订单与退款 API 结论；只读本地数据，不访问平台。 */
+export const getConversationOrders = async (accountId: string, query: ConversationOrderQuery, options?: RequestControlOptions): Promise<ConversationOrders> => {
+  // response 是会话订单 transport DTO，转换为 UI 模型后返回。
+  const response = await runContractRequest(/* signal 是本次会话订单请求的超时与取消控制信号。 */ signal => contractClient.GET('/api/v1/chat/orders', {
+    params: { query: { account_id: accountId, buyer_id: query.buyerId || undefined, chat_id: query.chatId || undefined, item_id: query.itemId || undefined } },
+    signal,
+  }), options);
+  return {
+    item: response.item ? { item_id: response.item.item_id, title: response.item.title, image: response.item.image, price: response.item.price } : undefined,
+    orders: response.orders.map(/* order 是当前待转换的订单 DTO。 */ order => ({
+      ...order,
+      match: order.match,
+      refund_checks: order.refund_checks.map(/* check 是当前待转换的退款结论 DTO。 */ check => ({ ...check })),
+    })),
+  };
+};

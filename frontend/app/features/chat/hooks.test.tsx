@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act,renderHook,waitFor } from '@testing-library/react';
-import { beforeEach,describe,expect,test,vi } from 'vitest';
+import { act,cleanup,renderHook,waitFor } from '@testing-library/react';
+import { afterEach,beforeEach,describe,expect,test,vi } from 'vitest';
 import type { AccountDetail,ChatMessage,ChatSession } from './api';
 import { confirmedOutgoingMessageFromError,deleteChatSession,getAccountDetails,getAccountRuntimeStatuses,getChatMessagePage,getChatSessionPage,markChatRead,sendChatImage,sendChatLibraryImage,sendChatMessage,uncertainOutgoingMessageFromError } from './api';
 import { useChat } from './hooks';
+import { transferChatConversation } from './api';
 import { publishChatConnectionState,publishChatLiveMessage } from './liveEvents';
 import { requestChatAccount } from '../../../shared/browser/chatAccountTarget';
 import type { ChatDeepLink } from '../../router/routes';
@@ -13,6 +14,7 @@ vi.mock('./api', /* chatApiMockFactory 提供聊天 Hook 的确定性 API 替身
   getAccountRuntimeStatuses: vi.fn(),
   getChatMessagePage: vi.fn(),
   getChatSessionPage: vi.fn(),
+  transferChatConversation: vi.fn(),
 	deleteChatSession: vi.fn(),
   markChatRead: vi.fn(),
   sendChatImage: vi.fn(),
@@ -64,6 +66,42 @@ const deferredChatReview = <T,>(): { /** promise 是待完成请求。 */ promis
 };
 
 describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时连接状态。 */ () => {
+  test.each(['human', 'ai'] as const)('零分钟 %s 在切出后确认，只更新原双键，切回可继续操作', /* mode 是明确操作，不发送消息或创建第二份门禁。 */ async mode => {
+    // first、second 使用相同 chat_id 和不同账号，暂停没有自动截止时间。
+    const first = { ...sessionFixture, handoff: { paused: mode === 'ai', explicit: mode === 'ai', resume_at: 0, scope: 'all', version: '0' } };
+    // second 是另一账号相同聊天 ID，不得接收第一账号的晚到状态。
+    const second = { ...first, account_id: 'account-2' };
+    getDetailsMock.mockResolvedValue([accountFixture, { ...accountFixture, id: second.account_id }]);
+    getSessionPageMock.mockImplementation(/* accountID 严格决定原本地会话页，不扩大分页。 */ async accountID => ({ sessions: [accountID === first.account_id ? first : second], has_more: false }));
+    getMessagePageMock.mockImplementation(/* accountID 的历史摘要故意不提供 handoff，不能覆盖列表状态。 */ async accountID => ({ messages: [], has_more: false, session: { ...sessionFixture, account_id: accountID } }));
+    // pending 是服务器已经生效但响应尚未返回的 PUT。
+    const pending = deferredChatReview<ChatSession>();
+    vi.mocked(transferChatConversation).mockReturnValueOnce(pending.promise);
+    // hook 是持久列表所有者，不因切换标题重新创建命令状态。
+    const hook = renderHook(/* 只创建一份真实聊天列表状态。 */ () => useChat());
+    await waitFor(/* 等待初始真实账号会话。 */ () => expect(hook.result.current.selectedSession?.handoff).toBeDefined());
+    act(/* 同一帧同键重复点击也只能提交一次 PUT。 */ () => { void hook.result.current.handoffCommands.transfer(mode); void hook.result.current.handoffCommands.transfer(mode); });
+    act(/* 响应前用上游已有账号选择切到另一账号同名会话。 */ () => hook.result.current.setActiveAccountID(second.account_id));
+    await waitFor(/* 保证当前选择已经提交为第二账号。 */ () => expect(hook.result.current.activeAccountID).toBe(second.account_id));
+    act(/* 原 PUT 尚未确认就快速切回，同键仍必须显示等待并拒绝重复提交。 */ () => hook.result.current.setActiveAccountID(first.account_id));
+    expect(hook.result.current.handoffCommands.pending).toBe(true);
+    act(/* 切回后的反向点击也不能抢在旧命令完成前提交。 */ () => { void hook.result.current.handoffCommands.transfer(mode === 'human' ? 'ai' : 'human'); hook.result.current.setActiveAccountID(second.account_id); });
+    // updated 是服务器已经生效的原账号最新摘要。
+    const updated = { ...first, handoff: { ...first.handoff, paused: mode === 'human', explicit: mode === 'human', version: 'next' } };
+    await act(/* 晚到结果仍交回原列表双键，不切换选择。 */ async () => pending.resolve(updated));
+    expect(hook.result.current.selectedSession?.account_id).toBe(second.account_id);
+    expect(hook.result.current.selectedSession?.handoff?.paused).toBe(second.handoff.paused);
+    act(/* 切回后应立即显示原命令确认的真实状态，无须消息历史刷新。 */ () => hook.result.current.setActiveAccountID(first.account_id));
+    await waitFor(/* 验证原账号最新版本没有丢失。 */ () => expect(hook.result.current.selectedSession?.handoff?.version).toBe('next'));
+    expect(hook.result.current.selectedSession?.handoff?.paused).toBe(mode === 'human');
+    expect(hook.result.current.handoffCommands.error).toBe('');
+    expect(transferChatConversation).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    hook.unmount();
+  });
+
+  afterEach(/* 卸载未显式卸载的 Hook，避免其继续响应后续用例的全局连接事件。 */ () => cleanup());
+
   beforeEach(/* 当前回调重置聊天 API 替身和全局实时连接状态。 */ () => {
     vi.clearAllMocks();
     getDetailsMock.mockResolvedValue([accountFixture]);
@@ -85,6 +123,55 @@ describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时
     // createObjectURLMock 和 revokeObjectURLMock 模拟浏览器图片预览地址的创建与释放。
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(/* 当前回调为测试图片生成稳定的临时地址。 */ (file: File) => `blob:${file.name}`) });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  });
+
+  test('已读上报失败时静默忽略，消息照常展示', /* 两处上报都必须自行接住拒绝。 */ async () => {
+    // catches 收集每次上报返回值上的 catch 调用监视；Vitest 会代为处理拒绝，只能直接断言调用方挂了 catch。
+    const catches: Array<ReturnType<typeof vi.spyOn>> = [];
+    markReadMock.mockImplementation(/* 返回失败的上报。 */ () => {
+      // rejected 是本次上报的失败结果。
+      const rejected = Promise.reject(new Error('Failed to fetch'));
+      catches.push(vi.spyOn(rejected, 'catch'));
+      return rejected;
+    });
+    // hook 是被测聊天 Hook。
+    const hook = renderHook(/* 创建聊天 Hook。 */ () => useChat());
+    await waitFor(/* 等待历史消息展示。 */ () => expect(hook.result.current.messages).toEqual([messageFixture]));
+    // callsBefore 是实时消息到达前的上报次数。
+    const callsBefore = catches.length;
+    expect(callsBefore).toBeGreaterThan(0);
+    await act(/* 发布一条实时入站消息，覆盖第二处上报。 */ async () => publishChatLiveMessage({ ...messageFixture, message_key: 'live-1' }));
+    expect(catches.length).toBeGreaterThan(callsBefore);
+    for (const /* caught 是单次上报的 catch 监视。 */ caught of catches) expect(caught).toHaveBeenCalled();
+    expect(hook.result.current.error).toBe('');
+    hook.unmount();
+  });
+
+  test('全部账号的同 ID 会话按实际账号发送和已读，分页只读本地', /* 聚合只改变列表范围，不能用会话 ID 替代账号归属。 */ async () => {
+    /** secondAccount 是另一个授权账号；secondSession 具有相同聊天 ID，用于检查跨账号隔离。 */
+    const secondAccount = { ...accountFixture, id: 'account-2' };
+    /** secondSession 与另一账号共用聊天 ID，未读计数必须独立。 */
+    const secondSession = { ...sessionFixture, account_id: secondAccount.id, last_message_at: 100, unread_count: 5 };
+    getDetailsMock.mockResolvedValue([accountFixture, secondAccount]);
+    getSessionPageMock.mockImplementation(/* accountID 决定返回哪个账号的缓存，禁止聚合模式远程刷新。 */ async accountID => ({ sessions: [accountID === secondAccount.id ? secondSession : sessionFixture], has_more: true, stored_has_more: true, platform_has_more: true, next_stored_cursor: 'local-next' }));
+    getMessagePageMock.mockImplementation(/* accountID 是历史读取和已读的真实账号。 */ async accountID => ({ messages: [], has_more: false, session: accountID === secondAccount.id ? secondSession : sessionFixture }));
+    /** hook 管理测试中的聊天状态和异步取消。 */
+    const hook = renderHook(/* 为本测试创建独立聊天状态。 */ () => useChat());
+    await waitFor(/* 等待账号和缓存初次加载完成。 */ () => expect(hook.result.current.loading).toBe(false));
+    await act(/* 聚合范围不会改变当前实际会话。 */ () => hook.result.current.setAllAccounts(true));
+    getSessionPageMock.mockClear();
+    await act(/* 选中第二个账号下的同 ID 会话。 */ () => hook.result.current.selectSession(secondSession));
+    await waitFor(/* 确认历史加载已完成。 */ () => expect(hook.result.current.messagesLoading).toBe(false));
+    expect(hook.result.current.activeAccountID).toBe(secondAccount.id);
+    expect(hook.result.current.filteredSessions).toHaveLength(2);
+    expect(hook.result.current.allAccounts).toBe(true);
+    expect(markReadMock).toHaveBeenLastCalledWith(secondAccount.id, secondSession.chat_id, [], expect.anything());
+    await act(/* 文字必须发往选中的真实账号。 */ async () => hook.result.current.handleQuickReply('回复'));
+    expect(sendMessageMock).toHaveBeenLastCalledWith(expect.objectContaining({ account_id: secondAccount.id, chat_id: secondSession.chat_id }), expect.anything());
+    await act(/* 聚合分页只读一个账号的一页本地缓存。 */ async () => hook.result.current.loadMoreContacts());
+    expect(getSessionPageMock).toHaveBeenCalledTimes(1);
+    expect(getSessionPageMock).toHaveBeenLastCalledWith(expect.any(String), undefined, expect.anything(), false, 'local-next');
+    hook.unmount();
   });
 
   test('加载账号、会话和消息后可以发送文字与图片', /* 当前回调验证聊天 Hook 成功加载和发送路径。 */ async () => {
@@ -1176,4 +1263,110 @@ describe('useChat', /* 当前回调处理聊天加载、分页、发送和实时
 		expect(hook.result.current.activeChatID).toBe('chat-1');
 		hook.unmount();
 	});
+
+  test('刷新会话列表时保留不在首页的当前会话', /* 当前回调验证不会自动跳到其他买家。 */ async () => {
+    // hook 管理当前账号会话。
+    const hook = renderHook(/* 创建聊天状态。 */ () => useChat());
+    await waitFor(/* 等待初始会话。 */ () => expect(hook.result.current.activeChatID).toBe('chat-1'));
+    // other 是刷新后首页唯一返回的会话。
+    const other = { ...sessionFixture, chat_id: 'chat-other', last_message_at: 99 };
+    getSessionPageMock.mockResolvedValue({ sessions: [other], has_more: false });
+    await act(/* 刷新会话列表。 */ async () => hook.result.current.reloadSessions('account-1'));
+    expect(hook.result.current.activeChatID).toBe('chat-1');
+    expect(hook.result.current.filteredSessions.map(/* session 取会话标识。 */ session => session.chat_id)).toEqual(expect.arrayContaining(['chat-1', 'chat-other']));
+    hook.unmount();
+  });
+
+  test('切换会话立即清空旧消息，旧发送不锁住新会话且保留新草稿', /* 当前回调验证切换时的状态归属。 */ async () => {
+    // second 是待切换的另一会话。
+    const second = { ...sessionFixture, chat_id: 'chat-2' };
+    getSessionPageMock.mockResolvedValue({ sessions: [sessionFixture, second], has_more: false });
+    // hook 管理会话切换。
+    const hook = renderHook(/* 创建聊天状态。 */ () => useChat());
+    await waitFor(/* 等待首个会话消息。 */ () => expect(hook.result.current.messages).toHaveLength(1));
+    // pendingSend 是被切换打断的发送。
+    const pendingSend = deferredChatReview<{ /** 已发送消息。 */ message: ChatMessage }>();
+    sendMessageMock.mockReturnValueOnce(pendingSend.promise as never);
+    act(/* 填写草稿。 */ () => hook.result.current.setDraft('回复内容'));
+    act(/* 发送但不等待。 */ () => { void hook.result.current.handleSend(); });
+    expect(hook.result.current.sending).toBe(true);
+    // pendingPage 控制新会话消息返回。
+    const pendingPage = deferredChatReview<Awaited<ReturnType<typeof getChatMessagePage>>>();
+    getMessagePageMock.mockReturnValueOnce(pendingPage.promise);
+    act(/* 切换会话。 */ () => hook.result.current.selectSession(second));
+    expect(hook.result.current.messages).toEqual([]);
+    expect(hook.result.current.hasOlder).toBe(false);
+    expect(hook.result.current.sending).toBe(false);
+    act(/* 在新会话输入草稿。 */ () => hook.result.current.setDraft('新草稿'));
+    await act(/* 放行旧发送与新消息页。 */ async () => { pendingSend.resolve({ message: sentMessageFixture }); pendingPage.resolve({ messages: [], has_more: false, session: second }); });
+    expect(hook.result.current.draft).toBe('新草稿');
+    expect(hook.result.current.messages).toEqual([]);
+    hook.unmount();
+  });
+
+  test('发送期间继续输入的内容不会被清空', /* 当前回调验证草稿只在未变化时清空。 */ async () => {
+    // hook 管理发送草稿。
+    const hook = renderHook(/* 创建聊天状态。 */ () => useChat());
+    await waitFor(/* 等待初始消息。 */ () => expect(hook.result.current.messages).toHaveLength(1));
+    // pendingSend 是在途发送。
+    const pendingSend = deferredChatReview<{ /** 已发送消息。 */ message: ChatMessage }>();
+    sendMessageMock.mockReturnValueOnce(pendingSend.promise as never);
+    act(/* 填写草稿。 */ () => hook.result.current.setDraft('第一句'));
+    act(/* 发送。 */ () => { void hook.result.current.handleSend(); });
+    act(/* 继续输入。 */ () => hook.result.current.setDraft('第二句'));
+    await act(/* 放行发送。 */ async () => pendingSend.resolve({ message: sentMessageFixture }));
+    expect(hook.result.current.draft).toBe('第二句');
+    hook.unmount();
+  });
+
+  test('部分账号会话读取失败不影响其他账号，全部失败才报错', /* 当前回调验证初始化隔离。 */ async () => {
+    // consoleSpy 屏蔽预期日志。
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(/* 忽略预期错误。 */ () => undefined);
+    getDetailsMock.mockResolvedValue([accountFixture, { ...accountFixture, id: 'account-2' }]);
+    getSessionPageMock.mockImplementation(/* 仅第二账号读取失败。 */ async accountID => { if (accountID === 'account-2') throw new Error('读取失败'); return { sessions: [sessionFixture], has_more: false }; });
+    // partial 是部分失败场景。
+    const partial = renderHook(/* 创建聊天状态。 */ () => useChat());
+    await waitFor(/* 等待可用账号会话。 */ () => expect(partial.result.current.activeChatID).toBe('chat-1'));
+    expect(partial.result.current.error).toBe('');
+    partial.unmount();
+    getSessionPageMock.mockRejectedValue(new Error('全部失败'));
+    // failed 是全部失败场景。
+    const failed = renderHook(/* 创建聊天状态。 */ () => useChat());
+    await waitFor(/* 等待错误提示。 */ () => expect(failed.result.current.error).toContain('全部失败'));
+    failed.unmount();
+    consoleSpy.mockRestore();
+  });
+
+  test('断线重连后补齐会话与当前消息，30 秒内反复断连只补一次', /* 当前回调验证补齐内容与平台请求上限。 */ async () => {
+    // hook 管理实时连接。
+    const hook = renderHook(/* 创建聊天状态。 */ () => useChat());
+    await waitFor(/* 等待初始消息。 */ () => expect(hook.result.current.messages).toHaveLength(1));
+    getSessionPageMock.mockClear();
+    getMessagePageMock.mockClear();
+    // missed 是断线期间的新消息；重叠的旧消息证明没有缺口。
+    const missed = { ...messageFixture, id: 9, message_key: 'missed', content: '断线期间', sent_at: 9 } as ChatMessage;
+    getMessagePageMock.mockResolvedValue({ messages: [messageFixture, missed], has_more: false, session: sessionFixture });
+    getSessionPageMock.mockResolvedValue({ sessions: [{ ...sessionFixture, unread_count: 3 }, { ...sessionFixture, chat_id: 'chat-new' }], has_more: false });
+    vi.useFakeTimers();
+    try {
+      await act(/* 首次连接上线不补齐。 */ async () => { publishChatConnectionState('online'); await vi.advanceTimersByTimeAsync(0); });
+      expect(getMessagePageMock).not.toHaveBeenCalled();
+      await act(/* 断开后重连。 */ async () => { publishChatConnectionState('offline'); publishChatConnectionState('online'); await vi.advanceTimersByTimeAsync(0); });
+      expect(getMessagePageMock).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.messages.map(/* message 取内容。 */ message => message.content)).toEqual(['你好', '断线期间']);
+      expect(hook.result.current.hasOlder).toBe(true);
+      expect(hook.result.current.filteredSessions.find(/* session 查找当前会话。 */ session => session.chat_id === 'chat-1')?.unread_count).toBe(0);
+      expect(hook.result.current.filteredSessions.some(/* session 查找新会话。 */ session => session.chat_id === 'chat-new')).toBe(true);
+      getMessagePageMock.mockResolvedValue({ messages: [{ ...missed, message_key: 'gap', content: '缺口之后' }], has_more: false, session: sessionFixture });
+      await act(/* 短时间内反复断连。 */ async () => { for (let /* round 是断连次数。 */ round = 0; round < 3; round += 1) { publishChatConnectionState('offline'); publishChatConnectionState('online'); } await vi.advanceTimersByTimeAsync(29_000); });
+      expect(getMessagePageMock).toHaveBeenCalledTimes(1);
+      await act(/* 间隔期满后只补一次。 */ async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(getMessagePageMock).toHaveBeenCalledTimes(2);
+      expect(hook.result.current.messages.map(/* message 取内容。 */ message => message.content)).toEqual(['缺口之后']);
+      expect(hook.result.current.hasOlder).toBe(false);
+    } finally {
+      hook.unmount();
+      vi.useRealTimers();
+    }
+  });
 });

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"xianyu-go/internal/money"
@@ -60,6 +62,10 @@ type Order struct {
 type Orders struct {
 	DB      *sql.DB
 	Dialect Dialect
+	// statusObserverMu 保护 statusObserver 的并发读写；持锁期间不执行回调。
+	statusObserverMu sync.Mutex
+	// statusObserver 在订单状态写入提交成功后接收退款/取消迁移事件。
+	statusObserver OrderStatusObserver
 }
 
 // OrderPatch 区分“字段未提供”(nil)与“显式清空”(指向空字符串)。
@@ -131,7 +137,8 @@ func patchOrder(ctx context.Context, execer sqlExecer, orderID string, patch Ord
 	if len(set) == 0 {
 		return nil
 	}
-	set = append(set, "updated_at=CURRENT_TIMESTAMP")
+	// 版本必须一并递增，否则并发的 Upsert 会用旧快照通过版本检查并覆盖本次修改。
+	set = append(set, "version=version+1", "updated_at=CURRENT_TIMESTAMP")
 	args = append(args, orderID)
 	// err 用于本次流程后续判断的err
 	_, err := execer.ExecContext(ctx, `UPDATE orders SET `+joinSet(set)+` WHERE order_id=?`, args...)
@@ -140,14 +147,25 @@ func patchOrder(ctx context.Context, execer sqlExecer, orderID string, patch Ord
 
 // Upsert 插入或更新订单。仅更新提供的非零字段（INSERT OR IGNORE 占位 + 动态 UPDATE）。
 // version 参与乐观锁，保证 WebSocket、浏览器同步和 HTTP 并发更新不会绕过状态防倒退规则。
-// Upsert 封装Upsert业务协调。
+// 写入成功后若状态从已知非退款态进入退款中或已取消，则触发已注册的状态观察者。
 func (o *Orders) Upsert(ctx context.Context, orderID string, opts OrderUpsertOpts) error {
-	return upsertOrder(ctx, o.DB, o.Dialect, orderID, opts)
+	// change、err 保存本次写入产生的状态迁移事实与执行错误。
+	change, err := upsertOrder(ctx, o.DB, o.Dialect, orderID, opts)
+	if err != nil {
+		return err
+	}
+	if change != nil {
+		o.notifyOrderStatusChange(*change)
+	}
+	return nil
 }
 
 // UpsertTx 在调用方事务内插入或更新订单。
+// 事务尚未提交，因此本方法不在事务内触发状态观察者，避免事务回滚导致误通知。
 func (o *Orders) UpsertTx(ctx context.Context, tx *sql.Tx, orderID string, opts OrderUpsertOpts) error {
-	return upsertOrder(ctx, tx, o.Dialect, orderID, opts)
+	// err 保存事务内订单写入错误；状态观察者不在未提交事务内触发。
+	_, err := upsertOrder(ctx, tx, o.Dialect, orderID, opts)
+	return err
 }
 
 // BatchOrderUpsert 描述订单刷新批量 UPSERT 的一行数据。
@@ -159,6 +177,7 @@ type BatchOrderUpsert struct {
 }
 
 // UpsertMany 为 o 的订单仓储逐条执行归属与版本 CAS；ctx 控制取消，rows 任一失败会回滚整批并返回错误。
+// 仅在整批事务提交成功后，才逐条触发状态观察者，保证回滚时不会误发通知。
 func (o *Orders) UpsertMany(ctx context.Context, rows []BatchOrderUpsert) error {
 	if len(rows) == 0 {
 		return nil
@@ -169,40 +188,55 @@ func (o *Orders) UpsertMany(ctx context.Context, rows []BatchOrderUpsert) error 
 		return err
 	}
 	defer tx.Rollback()
-	// err 保存批量订单写入错误，任何单条冲突都必须使事务失败。
-	if err := upsertManyOrders(ctx, tx, o.Dialect, rows); err != nil {
+	// changes、err 保存批量写入记录的状态迁移事实与错误，任何单条冲突都必须使事务失败。
+	changes, err := upsertManyOrders(ctx, tx, o.Dialect, rows)
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	// err 保存整批事务提交结果；仅提交成功后才向外触发观察者。
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// change 保存当前已提交的订单状态迁移事实。
+	for _, change := range changes {
+		o.notifyOrderStatusChange(change)
+	}
+	return nil
 }
 
 // UpsertManyTx 使用 o 的方言在 tx 内逐单写入 rows；ctx 控制取消，错误由调用方负责回滚事务。
+// 事务尚未提交，因此本方法不在事务内触发状态观察者。
 func (o *Orders) UpsertManyTx(ctx context.Context, tx *sql.Tx, rows []BatchOrderUpsert) error {
-	return upsertManyOrders(ctx, tx, o.Dialect, rows)
+	// err 保存事务内批量写入错误；观察者不在未提交事务内触发。
+	_, err := upsertManyOrders(ctx, tx, o.Dialect, rows)
+	return err
 }
 
 // upsertManyOrders 在调用方事务中逐单复用版本与归属 CAS；任一冲突必须返回错误，由调用方回滚整批。
 // ctx 控制 SQL 与有界重试；execer 是事务执行器，dialect 决定占位插入语法，rows 保持原输入顺序。
-func upsertManyOrders(ctx context.Context, execer sqlQueryExecer, dialect Dialect, rows []BatchOrderUpsert) error {
+// 返回本批产生的状态迁移事实列表，由外层在事务提交成功后触发观察者。
+func upsertManyOrders(ctx context.Context, execer sqlQueryExecer, dialect Dialect, rows []BatchOrderUpsert) ([]OrderStatusChange, error) {
 	// seen 在写入前拒绝同批重复订单，保持原有批量输入契约。
 	seen := make(map[string]struct{}, len(rows))
 	// row 是当前验证订单；先验证整批以避免无效输入产生中间写入。
 	for _, row := range rows {
 		if strings.TrimSpace(row.OrderID) == "" {
-			return errors.New("order_id 不能为空")
+			return nil, errors.New("order_id 不能为空")
 		}
 		// exists 表示当前标识已出现，同号重复输入必须明确失败。
 		if _, exists := seen[row.OrderID]; exists {
-			return fmt.Errorf("批量订单包含重复 order_id: %s", row.OrderID)
+			return nil, fmt.Errorf("批量订单包含重复 order_id: %s", row.OrderID)
 		}
 		seen[row.OrderID] = struct{}{}
 		if row.Options.Amount != "" {
 			// valid 表示金额符合通用订单金额规则。
 			if _, valid := NormalizeOrderAmount(row.Options.Amount); !valid {
-				return errors.New("订单金额必须是普通格式的非负有限数字")
+				return nil, errors.New("订单金额必须是普通格式的非负有限数字")
 			}
 		}
 	}
+	// changes 汇总本批发生状态更新的订单，等待外层事务提交后统一通知。
+	var changes []OrderStatusChange
 	// row 是当前被事务保护的订单，任何写入失败都向批量调用方传播。
 	for _, row := range rows {
 		// 历史批量只合并订单详情和已明确匹配的会话，不写系统履约状态；未匹配会话的空值不会覆盖旧值。
@@ -215,12 +249,16 @@ func upsertManyOrders(ctx context.Context, execer sqlQueryExecer, dialect Dialec
 		if row.Options.IsBargain != nil && !*row.Options.IsBargain {
 			row.Options.IsBargain = nil
 		}
-		// err 是单条 CAS 写入失败，不能忽略而将整批计为成功。
-		if err := upsertOrder(ctx, execer, dialect, row.OrderID, row.Options); err != nil {
-			return err
+		// change、err 保存单条 CAS 写入的状态迁移事实与错误，失败时回滚整批。
+		change, err := upsertOrder(ctx, execer, dialect, row.OrderID, row.Options)
+		if err != nil {
+			return nil, err
+		}
+		if change != nil {
+			changes = append(changes, *change)
 		}
 	}
-	return nil
+	return changes, nil
 }
 
 // SoftDelete 将订单标记为逻辑删除，保留历史数据供审计和后续恢复。
@@ -240,16 +278,17 @@ func (o *Orders) SoftDelete(ctx context.Context, orderID string) (bool, error) {
 // upsertOrder 写入一条订单并以版本列防止并发更新覆盖状态推进。
 // ctx 控制数据库操作及竞争退避；同一版本竞争会在有界、可取消的等待后重读并重试，超出次数返回 ErrOrderConflict。
 // execer 为连接池或调用方事务，dialect 决定插入语法；orderID 标识订单，opts 仅合并提供字段，跨账号返回 ErrForbidden。
-func upsertOrder(ctx context.Context, execer sqlQueryExecer, dialect Dialect, orderID string, opts OrderUpsertOpts) error {
+// 当 CAS 命中且本次写入携带新状态时返回对应的状态迁移事实，供外层在事务提交后触发观察者。
+func upsertOrder(ctx context.Context, execer sqlQueryExecer, dialect Dialect, orderID string, opts OrderUpsertOpts) (*OrderStatusChange, error) {
 	if orderID == "" {
-		return errors.New("order_id 不能为空")
+		return nil, errors.New("order_id 不能为空")
 	}
 	opts.ItemID = strings.TrimSpace(opts.ItemID)
 	if opts.Amount != "" {
 		// normalized、ok 保存无货币符号的金额及合法性，拒绝非有限值与歧义格式。
 		normalized, ok := NormalizeOrderAmount(opts.Amount)
 		if !ok {
-			return errors.New("订单金额必须是普通格式的非负有限数字")
+			return nil, errors.New("订单金额必须是普通格式的非负有限数字")
 		}
 		opts.Amount = normalized
 	}
@@ -259,29 +298,40 @@ func upsertOrder(ctx context.Context, execer sqlQueryExecer, dialect Dialect, or
 		 VALUES (?, ?, ?, ?, 'unknown', 1)`+dialectInsertIgnore(dialect, []string{"order_id"}),
 		orderID, opts.ItemID, opts.BuyerID, opts.CookieID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	// inTx 表示写入发生在调用方事务内。
+	_, inTx := execer.(*sql.Tx)
 	for // attempt 是本次有界 CAS 尝试序号，最后一次失败不再退避。
 	attempt := 0; attempt < maxOrderUpsertRetries; attempt++ {
-		// existingCookie、existingStatus、deletedAt 保存当前归属、阶段和软删除标记，分别约束写入身份、状态推进和恢复。
-		var existingCookie, existingStatus, deletedAt sql.NullString
+		// existingCookie、existingStatus、deletedAt、existingCompletedAt 保存当前归属、阶段、软删除标记与已有确认收货时间。
+		var existingCookie, existingStatus, deletedAt, existingCompletedAt sql.NullString
 		// version 是读取快照的版本，必须与实际 UPDATE 时的版本匹配。
 		var version int
+		// snapshotQuery 读取当前归属与版本；MySQL 可重复读事务的普通读取始终返回旧快照，
+		// 冲突重试必须改用加锁读取才能看到并发提交后的最新版本。
+		snapshotQuery := `SELECT cookie_id,order_status,version,deleted_at,COALESCE(completed_at,'') FROM orders WHERE order_id=?`
+		if attempt > 0 && inTx && dialect == DialectMySQL {
+			snapshotQuery += ` FOR UPDATE`
+		}
 		if // err 保存占位插入后的快照读取失败，失败时不执行猜测性更新。
-		err := execer.QueryRowContext(ctx,
-			`SELECT cookie_id,order_status,version,deleted_at FROM orders WHERE order_id=?`, orderID).
-			Scan(&existingCookie, &existingStatus, &version, &deletedAt); err != nil {
-			return err
+		err := execer.QueryRowContext(ctx, snapshotQuery, orderID).
+			Scan(&existingCookie, &existingStatus, &version, &deletedAt, &existingCompletedAt); err != nil {
+			return nil, err
 		}
 		if opts.CookieID != "" && existingCookie.Valid && existingCookie.String != "" && existingCookie.String != opts.CookieID {
-			return ErrForbidden
+			return nil, ErrForbidden
 		}
 
-		// current 是过滤状态倒退后的候选字段，不修改调用方传入的 opts。
+		// current 是过滤状态倒退与已有事件时间后的候选字段，不修改调用方传入的 opts。
 		current := opts
 		if current.OrderStatus != "" && !shouldUpdateOrderStatus(existingStatus.String, current.OrderStatus, current.PlatformSnapshot) {
 			current.OrderStatus = ""
+		}
+		// 列表同步带来的确认收货时间只用于补记刚漏掉的确认收货事件，其余一律丢弃，避免历史订单进入自动化。
+		if current.CompletedAt != "" && !shouldBackfillCompletedAt(existingStatus.String, existingCompletedAt.String, current, time.Now()) {
+			current.CompletedAt = ""
 		}
 		// set、args 保存本次合并字段和参数，最终追加旧版本及旧账号作原子写入条件。
 		set, args := orderUpsertAssignments(current)
@@ -292,7 +342,7 @@ func upsertOrder(ctx context.Context, execer sqlQueryExecer, dialect Dialect, or
 			set = append(set, "deleted_at=NULL")
 		}
 		if len(set) == 0 {
-			return nil
+			return nil, nil
 		}
 		set = append(set, "version=version+1", "updated_at=CURRENT_TIMESTAMP")
 		args = append(args, orderID, version, existingCookie.String)
@@ -300,25 +350,56 @@ func upsertOrder(ctx context.Context, execer sqlQueryExecer, dialect Dialect, or
 		res, err := execer.ExecContext(ctx,
 			`UPDATE orders SET `+joinSet(set)+` WHERE order_id=? AND version=? AND COALESCE(cookie_id,'')=?`, args...)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// n、rowsErr 保存实际 CAS 命中行数及驱动错误；零行必须重读归属，不能当作写入成功。
 		n, rowsErr := res.RowsAffected()
 		if rowsErr != nil {
-			return rowsErr
+			return nil, rowsErr
 		}
 		if n == 1 {
-			return nil
+			if current.OrderStatus == "" {
+				return nil, nil
+			}
+			return &OrderStatusChange{
+				OrderID:   orderID,
+				CookieID:  cookieIDOf(opts.CookieID, existingCookie.String),
+				OldStatus: existingStatus.String,
+				NewStatus: current.OrderStatus,
+				ItemID:    current.ItemID,
+				BuyerID:   current.BuyerID,
+				Amount:    current.Amount,
+				Quantity:  current.Quantity,
+			}, nil
 		}
 		if attempt+1 < maxOrderUpsertRetries {
 			// retryErr 保存等待下一次乐观锁读取期间的取消错误；调用方取消后不得继续占用数据库连接。
 			retryErr := waitOrderUpsertRetry(ctx, attempt)
 			if retryErr != nil {
-				return retryErr
+				return nil, retryErr
 			}
 		}
 	}
-	return ErrOrderConflict
+	return nil, ErrOrderConflict
+}
+
+// soldCompletionBackfillWindow 是允许由订单列表补记确认收货时间的最长延迟，与自动求小红花窗口一致。
+const soldCompletionBackfillWindow = AutoFlowerWindow
+
+// shouldBackfillCompletedAt 判断订单列表给出的确认收货时间能否写入：本地原本跟踪着待发货或已发货的订单，
+// 本次变为交易成功、本地尚无确认收货时间，且该时间在 now 之前的补记窗口内。新发现的订单占位状态为 unknown，因此不会写入。
+func shouldBackfillCompletedAt(existingStatus, existingCompletedAt string, candidate OrderUpsertOpts, now time.Time) bool {
+	if candidate.OrderStatus != "completed" || strings.TrimSpace(existingCompletedAt) != "" {
+		return false
+	}
+	// status 是去除首尾空白的本地原状态，兼容历史数字码。
+	status := strings.TrimSpace(existingStatus)
+	if status != "shipped" && status != "3" && !slices.Contains(pendingShipStatuses, status) {
+		return false
+	}
+	// completedAt、err 是解析后的确认收货时间及格式错误。
+	completedAt, err := time.Parse(time.RFC3339, candidate.CompletedAt)
+	return err == nil && now.Sub(completedAt) <= soldCompletionBackfillWindow
 }
 
 // waitOrderUpsertRetry 在订单版本比较失败后执行有上限的指数退避。
@@ -375,6 +456,7 @@ func orderUpsertAssignments(opts OrderUpsertOpts) ([]string, []any) {
 	add("buyer_id", opts.BuyerID, opts.BuyerID != "")
 	add("cookie_id", opts.CookieID, opts.CookieID != "")
 	add("created_at", opts.CreatedAt, opts.CreatedAt != "")
+	add("completed_at", opts.CompletedAt, opts.CompletedAt != "")
 	add("order_status", opts.OrderStatus, opts.OrderStatus != "")
 	add("spec_name", opts.SpecName, opts.SpecName != "")
 	add("spec_value", opts.SpecValue, opts.SpecValue != "")
@@ -453,7 +535,9 @@ type OrderUpsertOpts struct {
 	BuyerID  string
 	CookieID string
 	// CreatedAt 是平台订单创建时间；为空时不覆盖数据库已有时间。
-	CreatedAt     string
+	CreatedAt string
+	// CompletedAt 是平台订单确认收货时间（RFC3339 UTC）；仅在 shouldBackfillCompletedAt 允许时写入。
+	CompletedAt   string
 	OrderStatus   string
 	SpecName      string
 	SpecValue     string

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"xianyu-go/internal/db"
 	"xianyu-go/internal/logging"
 	"xianyu-go/internal/xianyu/egress"
 	"xianyu-go/internal/xianyu/mtop"
@@ -58,8 +59,12 @@ func (c *connectionCoordinator) run(parent context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// 账号是否被禁用。
-		if !a.store.Cookies.GetStatus(ctx, a.CookieID) {
+		// enabled、statusErr 是账号当前启用状态及等待被取消的原因；数据库瞬时故障不会被当成“已禁用”。
+		enabled, statusErr := c.waitAccountStatus(ctx)
+		if statusErr != nil {
+			return statusErr
+		}
+		if !enabled {
 			a.logger.Info("账号已禁用，停止主循环")
 			return nil
 		}
@@ -152,61 +157,83 @@ func (c *connectionCoordinator) run(parent context.Context) error {
 			return ctx.Err()
 		}
 
-		// 连接结束：只有认证类失败才清 token。已经建立后的网络断线继续
-		// 使用内存 token 与数据库缓存，避免无意义调用 Token API。
-		if session.Rotated {
-			a.logger.Info("WS Token 到达提前轮换时间，正在重新获取 Token", "expires_at", expiresAt, "remaining", time.Until(expiresAt).Round(time.Second))
-			a.clearConnectionToken(ctx)
-			a.setRuntimeState(RuntimeReconnecting, "WS Token 即将到期，正在主动轮换")
-			continue
+		// endErr 是连接结束处理结果：errStopConnectionLoop 表示正常退出，其余非 nil 为等待被取消。
+		if endErr := c.handleSessionEnd(ctx, session, expiresAt); endErr != nil {
+			if errors.Is(endErr, errStopConnectionLoop) {
+				return nil
+			}
+			return endErr
 		}
-		if ws.IsConnectLimitError(session.ReceiveErr) {
-			a.clearConnectionToken(ctx)
-			// reason 是服务端移除会话时记录给用户与通知的认证失效原因。
-			reason := "消息会话已被服务端移除"
-			a.setRuntimeState(RuntimeAuthExpired, reason)
-			a.notifyOffline(ctx, reason)
-			return nil
-		}
-		if ws.IsAuthenticationError(session.ReceiveErr) {
-			// 官网把 /push/kickout 转成 UNCONNECTED，页面监听器随后立即
-			// reConnect，并由 authTokenCallback 获取新的连接凭证。
-			a.clearConnectionToken(ctx)
-			a.setRuntimeState(RuntimeReconnecting, "消息会话被服务端踢下线，正在重新连接")
-			continue
-		}
-		// 心跳失败会先关闭连接，ReceiveLoop 往往只观察到 context canceled。
-		// 官网以心跳 Promise 的 reject 为真实断线原因并立即 reConnect。
-		// receiveErr 是后续错误分类使用的本地副本；心跳错误优先于 context canceled。
-		// receiveErr 是用于下方重连分类的最终接收错误。
-		receiveErr := session.ReceiveErr
-		if session.HeartbeatErr != nil && !errors.Is(session.HeartbeatErr, context.Canceled) &&
-			(receiveErr == nil || errors.Is(receiveErr, context.Canceled)) {
-			receiveErr = session.HeartbeatErr
-		}
-
-		// 正常 close 的 async-for 会直接进入下一轮，不计任何失败。
-		if receiveErr == nil {
-			a.clearConnectionToken(ctx)
-			a.setRuntimeState(RuntimeReconnecting, "消息连接已结束，正在重新连接")
-			continue
-		}
-
-		if isEstablishedNetworkError(receiveErr) || errors.Is(receiveErr, context.Canceled) {
-			a.clearConnectionToken(ctx)
-			a.setRuntimeState(RuntimeReconnecting, "网络连接已断开，正在重新连接")
-			a.logger.Warn("WS 网络连接结束", "err", receiveErr, "connected_duration", session.ConnectedDuration.Round(time.Second), "heartbeat_err", session.HeartbeatErr)
-			// 官网当前页面在 CONN_UNCONNECTED 事件后立即调用 reConnect。
-			continue
-		}
-
-		// 其他已经建立后的非认证错误同样进入 UNCONNECTED；不升级为
-		// 密码登录、指数退避或永久禁用。
-		a.clearConnectionToken(ctx)
-		a.setRuntimeState(RuntimeReconnecting, "消息连接已断开，正在重新连接")
-		a.logger.Warn("WS 连接结束", "err", receiveErr, "heartbeat_err", session.HeartbeatErr)
 	}
 }
+
+// handleSessionEnd 按已注册连接 session 的结束原因更新状态并在重连前退避；expiresAt 仅用于轮换日志。
+// 返回 nil 表示调用方应立即开始下一轮连接；errStopConnectionLoop 表示账号循环正常退出；
+// 其他错误是退避等待被取消的原因。
+func (c *connectionCoordinator) handleSessionEnd(ctx context.Context, session connectionSessionResult, expiresAt time.Time) error {
+	// a 是协调器拥有的账号 facade。
+	a := c.account
+	// 连接结束：每一轮都会清掉本次连接专用 token，下一轮重新调用 Token API。
+	// 只有主动轮换立即重连；其余结束都按连接持续时间退避，避免互踢或服务端
+	// 反复断开时形成高频登录请求。
+	if session.Rotated {
+		a.logger.Info("WS Token 到达提前轮换时间，正在重新获取 Token", "expires_at", expiresAt, "remaining", time.Until(expiresAt).Round(time.Second))
+		a.clearConnectionToken(ctx)
+		a.setRuntimeState(RuntimeReconnecting, "WS Token 即将到期，正在主动轮换")
+		return nil
+	}
+	if ws.IsConnectLimitError(session.ReceiveErr) {
+		a.clearConnectionToken(ctx)
+		// reason 是服务端移除会话时记录给用户与通知的认证失效原因。
+		reason := "消息会话已被服务端移除"
+		a.setRuntimeState(RuntimeAuthExpired, reason)
+		a.notifyOffline(ctx, reason)
+		return errStopConnectionLoop
+	}
+	if ws.IsAuthenticationError(session.ReceiveErr) {
+		// 官网把 /push/kickout 转成 UNCONNECTED，页面监听器随后立即
+		// reConnect，并由 authTokenCallback 获取新的连接凭证。
+		a.clearConnectionToken(ctx)
+		a.setRuntimeState(RuntimeReconnecting, "消息会话被服务端踢下线，正在重新连接")
+		a.logger.Warn("WS 会话被服务端踢下线", "err", session.ReceiveErr, "connected_duration", session.ConnectedDuration.Round(time.Second))
+		return a.waitBeforeSessionReconnect(ctx, session.ConnectedDuration)
+	}
+	// 心跳失败会先关闭连接，ReceiveLoop 往往只观察到 context canceled。
+	// 官网以心跳 Promise 的 reject 为真实断线原因并立即 reConnect。
+	// receiveErr 是后续错误分类使用的本地副本；心跳错误优先于 context canceled。
+	// receiveErr 是用于下方重连分类的最终接收错误。
+	receiveErr := session.ReceiveErr
+	if session.HeartbeatErr != nil && !errors.Is(session.HeartbeatErr, context.Canceled) &&
+		(receiveErr == nil || errors.Is(receiveErr, context.Canceled)) {
+		receiveErr = session.HeartbeatErr
+	}
+
+	// 正常 close 的 async-for 会直接进入下一轮，不计任何失败。
+	if receiveErr == nil {
+		a.clearConnectionToken(ctx)
+		a.setRuntimeState(RuntimeReconnecting, "消息连接已结束，正在重新连接")
+		return a.waitBeforeSessionReconnect(ctx, session.ConnectedDuration)
+	}
+
+	if isEstablishedNetworkError(receiveErr) || errors.Is(receiveErr, context.Canceled) {
+		a.clearConnectionToken(ctx)
+		a.setRuntimeState(RuntimeReconnecting, "网络连接已断开，正在重新连接")
+		a.logger.Warn("WS 网络连接结束", "err", receiveErr, "connected_duration", session.ConnectedDuration.Round(time.Second), "heartbeat_err", session.HeartbeatErr)
+		// 官网页面在 CONN_UNCONNECTED 后立即 reConnect；这里对过早断开的连接
+		// 额外退避，稳定连接只等待约 1 秒。
+		return a.waitBeforeSessionReconnect(ctx, session.ConnectedDuration)
+	}
+
+	// 其他已经建立后的非认证错误同样进入 UNCONNECTED；不升级为
+	// 密码登录或永久禁用，只按连接持续时间退避。
+	a.clearConnectionToken(ctx)
+	a.setRuntimeState(RuntimeReconnecting, "消息连接已断开，正在重新连接")
+	a.logger.Warn("WS 连接结束", "err", receiveErr, "heartbeat_err", session.HeartbeatErr)
+	return a.waitBeforeSessionReconnect(ctx, session.ConnectedDuration)
+}
+
+// errStopConnectionLoop 表示连接结束后账号循环应正常退出（如服务端移除会话）。
+var errStopConnectionLoop = errors.New("停止账号连接循环")
 
 // handleWSOpenFailure 处理拨号或 /reg 阶段的失败：服务端明确的 RegError（Token 无效、鉴权失败、会话被移除）
 // 仍交给 handleWSConnectFailure 终止账号；其余错误只可能是网络类瞬时故障，按递增退避重试，
@@ -238,6 +265,32 @@ func (c *connectionCoordinator) handleWSOpenFailure(ctx context.Context, openErr
 	return sleepCtx(ctx, a.dialRetryDelay())
 }
 
+// waitAccountStatus 读取账号启用状态；账号不存在按停用处理。数据库读取失败时按拨号退避持续重试，
+// 避免一次瞬时故障让启用中的账号永久退出连接循环；仅 ctx 取消时返回错误。
+func (c *connectionCoordinator) waitAccountStatus(ctx context.Context) (bool, error) {
+	// a 是当前连接协调器绑定的账号 facade。
+	a := c.account
+	for // failures 是本次等待内连续读取失败的次数，决定退避时长。
+	failures := 1; ; failures++ {
+		// enabled、err 保存启用状态及读取失败原因。
+		enabled, err := a.store.Cookies.Status(ctx, a.CookieID)
+		if err == nil {
+			return enabled, nil
+		}
+		if errors.Is(err, db.ErrNotFound) {
+			return false, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		a.logger.Warn("读取账号启用状态失败，稍后重试", "failures", failures, "err", err)
+		// sleepErr 表示退避等待被账号停止取消。
+		if sleepErr := sleepCtx(ctx, a.statusRetryDelay(failures)); sleepErr != nil {
+			return false, sleepErr
+		}
+	}
+}
+
 // prepareRun 建立账号生命周期、记录 worker 并执行首次 API 续期；返回 false 表示账号已禁用。
 func (c *connectionCoordinator) prepareRun(ctx context.Context, cancel context.CancelFunc) (bool, error) {
 	// a 是当前连接协调器绑定的账号 facade；生命周期只能在它完整构造后开始。
@@ -245,9 +298,16 @@ func (c *connectionCoordinator) prepareRun(ctx context.Context, cancel context.C
 	if !a.lifecycle.start(ctx, cancel) {
 		return false, context.Canceled
 	}
-	if a.store != nil && a.store.Cookies != nil && !a.store.Cookies.GetStatus(ctx, a.CookieID) {
-		a.logger.Info("账号在启动续期前已禁用")
-		return false, nil
+	if a.store != nil && a.store.Cookies != nil {
+		// enabled、statusErr 是账号启用状态及等待被取消的原因。
+		enabled, statusErr := c.waitAccountStatus(ctx)
+		if statusErr != nil {
+			return false, statusErr
+		}
+		if !enabled {
+			a.logger.Info("账号在启动续期前已禁用")
+			return false, nil
+		}
 	}
 	// 风控阻断必须在启动续期和 Token 请求之前检查：续期后重启、进程重启都不得再次请求平台。
 	if blockMessage := a.tokenRiskBlockMessage(ctx, time.Now()); blockMessage != "" {
@@ -282,6 +342,7 @@ func (c *connectionCoordinator) markConnectionOnline(ctx context.Context, conn W
 	// offlineSince 保存该离线周期起始时间，用于恢复通知中的持续时长诊断。
 	offlineSince := a.offlineSince
 	a.offlineNotified = false
+	a.loginRequiredNotified = false
 	a.offlineSince = time.Time{}
 	a.lastOfflineReason = ""
 	a.runtimeMu.Unlock()
@@ -338,7 +399,7 @@ func (c *connectionCoordinator) handleTokenAcquisitionFailure(ctx context.Contex
 		a.logger.Warn("token API 检测到 Session 过期，停止重试并开始即时续期", "err", tokenErr)
 		a.clearTokenCache(ctx)
 		a.setRuntimeState(RuntimeReconnecting, reason)
-		a.notifyOffline(ctx, reason+"："+errString(tokenErr))
+		a.notifyRecoveringOffline(ctx, reason+"："+errString(tokenErr))
 		if a.handler != nil && a.handler.OnPasswordLoginRefresh(ctx, a.CookieID) {
 			a.reloadCookieFromDB(ctx)
 			a.clearCurrentToken()

@@ -9,7 +9,6 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	cardsapp "xianyu-go/internal/application/cards"
-	orderapp "xianyu-go/internal/application/orders"
 	"xianyu-go/internal/auth"
 )
 
@@ -34,6 +33,10 @@ type cardSaleRecordResponse struct {
 	// CreatedAt 是扣减库存时刻，SoldAt 是确认售出时刻，均为 Unix 秒；未确认时 SoldAt 为 0。
 	CreatedAt int64 `json:"created_at"`
 	SoldAt    int64 `json:"sold_at"`
+	// Cost 是该条记录的成本（元，两位小数文本）。
+	Cost string `json:"cost"`
+	// Source 为 auto（自动发货）或 manual（手动补录）。
+	Source string `json:"source"`
 }
 
 // cardSaleRecordListResponse 是卡密售出记录分页接口的具名响应 DTO。
@@ -66,7 +69,7 @@ func newCardSaleRecordResponses(records []cardsapp.SaleRecord) []cardSaleRecordR
 		result = append(result, cardSaleRecordResponse{
 			ID: record.ID, CardID: record.CardID, CardName: record.CardName, CardType: record.CardType, Content: record.Content,
 			Status: record.Status, CookieID: record.CookieID, OrderID: record.OrderID, ItemID: record.ItemID,
-			BuyerID: record.BuyerID, CreatedAt: record.CreatedAt, SoldAt: record.SoldAt,
+			BuyerID: record.BuyerID, CreatedAt: record.CreatedAt, SoldAt: record.SoldAt, Cost: formatCents(record.CostCents), Source: record.Source,
 		})
 	}
 	return result
@@ -81,7 +84,19 @@ func writeCardSaleError(w http.ResponseWriter, r *http.Request, err error, fallb
 		writeErr(w, http.StatusNotFound, "卡券不存在")
 	case errors.Is(err, cardsapp.ErrForbidden):
 		writeErr(w, http.StatusForbidden, "无权操作该卡密组")
-	case errors.Is(err, cardsapp.ErrNotDataType), errors.Is(err, cardsapp.ErrInvalidCardID), errors.As(err, &validationErr):
+	case errors.Is(err, cardsapp.ErrSaleRecordNotFound):
+		writeErrCode(w, http.StatusNotFound, "sale_record_not_found", err.Error(), "")
+	case errors.Is(err, cardsapp.ErrSaleOrderNotFound):
+		writeErrCode(w, http.StatusNotFound, "order_not_found", err.Error(), "")
+	case errors.Is(err, cardsapp.ErrSaleOrderStatus):
+		writeErrCode(w, http.StatusConflict, "order_not_shipped", err.Error(), "")
+	case errors.Is(err, cardsapp.ErrSaleAlreadyRecorded):
+		writeErrCode(w, http.StatusConflict, "card_already_recorded", err.Error(), "")
+	case errors.Is(err, cardsapp.ErrSaleNotInStock):
+		writeErrCode(w, http.StatusConflict, "card_not_in_stock", err.Error(), "")
+	case errors.Is(err, cardsapp.ErrSaleCostChanged):
+		writeErrCode(w, http.StatusConflict, "sale_cost_changed", err.Error(), "")
+	case errors.Is(err, cardsapp.ErrNotDataType), errors.Is(err, cardsapp.ErrManualSaleNotData), errors.Is(err, cardsapp.ErrInvalidCardID), errors.As(err, &validationErr):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	default:
 		writeInternalErr(w, r, http.StatusInternalServerError, fallback, err)
@@ -114,6 +129,8 @@ func (s *Server) listCardSaleRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	// totalPages 是按总数和页大小计算的总页数。
 	totalPages := int((result.Total + int64(result.PageSize) - 1) / int64(result.PageSize))
+	// 响应含卡密明文，禁止被浏览器或代理缓存。
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, cardSaleRecordListResponse{
 		Success: true, Data: newCardSaleRecordResponses(result.Records), Total: result.Total,
 		Page: result.Page, PageSize: result.PageSize, TotalPages: totalPages,
@@ -162,11 +179,7 @@ func (s *Server) getOrderDeliveredCards(w http.ResponseWriter, r *http.Request) 
 	// order、err 保存通过归属校验的订单及错误。
 	order, err := s.orders().Get(r.Context(), sess.UserID, chi.URLParam(r, "order_id"))
 	if err != nil {
-		if errors.Is(err, orderapp.ErrForbidden) {
-			writeErr(w, http.StatusForbidden, "无权操作此订单")
-		} else {
-			writeErr(w, http.StatusNotFound, "订单不存在")
-		}
+		writeOrderAccessError(w, r, err)
 		return
 	}
 	// records、recordsErr 保存订单的已发卡密台账及读取错误。

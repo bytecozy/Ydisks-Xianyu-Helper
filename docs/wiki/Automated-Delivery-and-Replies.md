@@ -30,7 +30,7 @@ The Automation page (自动化规则) has five tabs: Trade Automation (交易自
 Prerequisites: the account is online, Automatic Delivery is enabled for the account, the product is synced, and an enabled card group has sufficient inventory. The separate Automatic Shipping Confirmation setting controls whether the platform order is marked shipped.
 
 1. Open Automation → Trade Automation, click New automation and choose Paid Delivery.
-2. Set a rule name and select the target account and product. For products with specifications (the multi-spec status comes from the Xianyu item and cannot be changed here), fill in the spec names and spec values (multiple SKUs joined with “；”, in the same order) for each specification that needs delivery. If you leave the product empty to create an account-level rule, you must tick “I confirm this delivery content applies to all products of this account”; without it the rule is not used as a fallback when a product has no rule.
+2. Set a rule name and select the target account and product. For products with specifications (the multi-spec status comes from the Xianyu item and cannot be changed here), fill in the spec names and spec values (multiple SKUs joined with “；”, in the same order) for each specification that needs delivery. The account can also be left empty: such a rule applies to every account you own and can match products by “product name contains” (case-sensitive, surrounding whitespace ignored) plus an explicit single-spec or multi-spec condition, or keep selecting specific products. Precedence is: rules for a specific product > name-matching rules > confirmed all-products fallback rules; within one scope the priority number and rule ID still decide. Matching uses only local product and order facts; missing facts are never guessed and no platform request is made. An account-less “auto price change for unpaid orders” rule is mutually exclusive with the account’s AI bargaining, just like an account-bound one. If you leave the product empty to create an account-level rule, you must tick “I confirm this delivery content applies to all products of this account”; without it the rule is not used as a fallback when a product has no rule.
 3. Click Add delivery content, choose the delivery method (card inventory or delivery template), choose the card inventory (or click “+ New card” to create one in place — it is selected automatically once it is ready for automatic delivery; an API card whose configuration is not ready is created but not selected) and set quantity per item (1–100). A specification can have several contents, all sent in order after payment.
 4. To override the card’s default delay, tick “Override default card delay” and enter seconds (0–3600); otherwise the card’s default delay is used.
 5. Tick Enable rule and save.
@@ -49,6 +49,17 @@ To configure review reminders:
 3. Set "仅处理最近 N 小时内发货（或确认收货）的订单" (only process orders shipped or received within the last N hours). Orders whose timing start is older than this window are never reminded, so re-enabling a rule after a pause does not message old orders. The default is the time needed to finish all reminders plus 24 hours, and it is never below the first wait time.
 4. Enable and fill in the messages to send: lead-in, review text for the buyer to copy, and copy hint (at least one; see [Chat and Account Automation](Chat-and-Account-Automation)), then save and enable the rule.
 5. Use a test order to confirm that no message is sent early and that reminders stop at the maximum.
+
+Before every send the helper re-reads the latest local order state. If the order is cancelled, refunded successfully, or its state cannot be confirmed, or if its account, buyer or conversation no longer matches the task snapshot, no review reminder is sent. Orders in refunding or partial-shipment states keep their existing behavior.
+
+### Once per buyer per day
+
+Review Gift and timed review-reminder rules each have a **同一买家每天只发一次（北京时间）** (once per buyer per day, Beijing time) switch, off by default. It is counted per account, buyer, rule type and Beijing calendar day; gifts and reminders are counted separately.
+
+- Review gift: the first order reviewed that day gets the gift. Reviews of the same buyer's other orders that day are logged as skipped and are not sent later. **补发评价赠品** (resend review gift) in order details is not limited.
+- Review reminder: the buyer's other due orders wait until the next day without counting as an attempt; orders that fall outside the lookback window are never reminded. Widen the window if one buyer places many orders in a day.
+- The slot is taken when the rule starts for an order, so a delayed action that crosses midnight still counts for the day it started. If that order fails to send, it retries itself; the slot does not move to another order.
+- If an event has no buyer ID, the limit cannot be applied and it is sent as usual.
 
 ## Exceptions and manual delivery
 
@@ -102,6 +113,21 @@ Protocol v1: the helper POSTs JSON to the configured address with an optional `A
 - The Test connection button sends a `ping` event with no buyer data.
 - Order stage (optional, off by default): after ticking “请求中携带买家订单阶段” in the tab, the `message` event gains an `order_context` field such as `{"orders":[{"stage":"paid","quantity":"1","spec_name":"颜色","spec_value":"红"}]}`, listing up to 3 of the buyer's most recent orders for the current item, newest first. `stage` is one of `created` (ordered, payment not yet confirmed), `paid` (paid, awaiting shipment), `shipped`, `completed`, `refunding` or `cancelled`; `quantity`, `spec_name` and `spec_value` are omitted when empty. An empty `orders` array means the lookup ran and found no order; an absent field means the option is off, the message has no associated item, or the stage could not be determined—it does not mean the buyer has no order. The data comes only from the helper's local order records, may lag behind the platform, and never includes order numbers, amounts or shipping details; `poll` and `ping` events never carry it. With the option off the request body is unchanged.
 
+### A separate Agent per product group
+
+If you sell several kinds of products, group them so each group calls its own Agent or knowledge base:
+
+1. On the Product Management page, create a group and add the selected products to it (see [Product Management](Product-Management#product-groups)).
+2. Back on the Agent reply tab, configure each group under **商品分组 Agent** (product group Agents): protocol, address, token and so on, with the same meaning as the account-level settings.
+
+Routing:
+
+- When the buyer's message refers to a product in a group and that group is **enabled and has an address**, the group configuration is used.
+- When the group is disabled or has no address, the product is ungrouped, or the message has no product, the account-level Agent configuration is used; if that is not enabled either, AI and default replies follow.
+- If the group Agent request fails or does not take the message, AI and default replies follow; the account-level Agent is not tried as well.
+- Groups are private to the signed-in user: that user's accounts can share a group, and other users can neither see nor change it.
+- Group tokens follow the account-level token rules: encrypted, never shown again, and re-entry required after changing protocol, host or port.
+
 ## Item first-reply (greeting)
 
 Rules page → **Item first reply** tab (button “Add first reply”). When a buyer first inquires about a selected item, the system sends one preset text (with an optional image: an image URL or a resource-library image) automatically.
@@ -117,4 +143,5 @@ Rules page → **Rule log** tab is an append-only audit of automation behaviour,
 - Filter by status (success, failed, queued, running, skipped, pending manual, cancelled), trigger type and order ID; open an order's **run timeline**.
 - Events cover skipping, queueing, run start, action success/failure, final state, free-group result and dead-lettered deferred tasks. Only summaries are stored, never card or message bodies; delivered cards are masked and loaded only on demand.
 - Events older than 90 days are cleaned daily.
+- When an account hits risk control or its login expires while running a deferred task, all of its deferred tasks, failed-run recovery and pending-shipment catch-up are paused without using up retries and one manual-intervention notification is sent. After a login expiry they resume once you log in again or renewal succeeds; after risk control they resume once credentials change and at least 30 minutes have passed, or after you run an account task manually and the platform does not block it again. If they stay paused after you update the credentials, run an account task manually. Ship urgent orders by hand. Tasks that run out of retries, or whose last attempt was interrupted, move to manual handling and send a notification.
 - Runs that need manual attention are listed in the "automation tasks needing manual handling" panel and trigger the separate **Manual intervention required** notification category; enable it in the channel's event filter (existing automation categories keep working).

@@ -20,13 +20,13 @@ English headers are also supported; avoid mixing Chinese and English headers. He
 
 - Title is required and price must be greater than 0 (at most two decimals). Inventory is a positive integer; blank defaults to 1.
 - Shipping mode defaults to free when blank. Accepted values: `free`/`包邮`/`free_shipping`, `fixed`/`固定邮费`/`一口价邮费` (enter the fee; it must not be negative — preflight only checks the format and non-negativity, and a blank fee is submitted as 0), `distance`/`按距离计费`/`distance_fee`, `none`/`无需邮寄`/`不需要邮寄`/`no_shipping`.
-- Each product has 1–9 images. Separate multiple values with the English semicolon `;`. Use publicly accessible `http(s)://` URLs (preflight only checks the prefix; the download happens when that row is published, and a failed download fails the row) or relative paths inside the ZIP (preflight checks that the file exists).
+- Each product has 1–9 images. Separate multiple values with the English semicolon `;`. Use publicly accessible `http(s)://` URLs (preflight only checks the prefix; the download happens when that row is published, and a failed download fails the row; the download follows the "restrict user-configured outbound HTTP to public addresses" switch, so with it off (the default) a LAN image host works and with it on only public addresses are allowed) or relative paths inside the ZIP (preflight checks that the file exists).
 - The upload-page default category may be blank. To specify one, select an account, enter a keyword, and use Xianyu’s category recommendation response. A row’s Category ID + Category Name + Channel Category ID overrides the current row; all three must be supplied together.
 - Fill Taobao Category ID from the Xianyu recommendation response. Leave the value empty for Electronic Materials.
 - Review-reminder wait hours default to 72 when blank; 0 sends about one minute after shipment (useful as a "please confirm receipt" reminder). The value must be a whole number ≥ 0; decimals, negative values and text fail preflight for that row.
 - Review-reminder delay is optional and should be an integer ≥ 0 (preflight does not validate this column); blank means send immediately.
 - The local-image ZIP is limited to 200 MiB (at most 500 files and 500 MiB after extraction), each image to 10 MiB, and the table to 20 MiB.
-- CSV files must use UTF-8; BOM is recommended.
+- UTF-8 CSV (with or without BOM) is recommended. GBK CSV exported by Excel on Chinese Windows and ZIP packages with GBK file names are also recognised.
 
 ### Automation columns
 
@@ -51,6 +51,8 @@ To send different content per product (for example a cloud-drive link), referenc
 7. Review successful, failed, waiting, and in-progress rows in task details. Click “取消任务” (Cancel Task) when needed; a single product already being submitted may still finish, and the button then reads “正在保存远端结果并安全取消…”.
 8. Use “重试失败项” (Retry Failed) for retryable rows (rows whose remote result is uncertain are marked “禁止自动重试，请人工核对闲鱼商品列表” and are not retried), and click “下载结果” (Download Result) after the task ends to get the result CSV for records.
 
+An image upload failure occurs before the product publish request. Fix the reported upload problem, then use Retry Failed. If the image service requires sign-in or verification, the batch stops and later batches for the same account are held without contacting the platform. After a login expiry the hold ends once you log in again or renewal succeeds; after a security verification it ends once the account credentials change and at least 30 minutes have passed. Automatic token rotation does not count as logging in again. Restarting the service also clears the hold.
+
 ### Category priority
 
 Category priority is: row-specified category > upload-page default category fetched by keyword > automatic recognition from title, description, and images > Electronic Materials fallback. A user-specified category is never overwritten by automatic recognition. Timeouts, authentication failures, risk controls, and similar errors are reported rather than hidden by the final fallback.
@@ -63,4 +65,4 @@ Bulk listing targets virtual products: the optional "批次发货地" (batch loc
 - **Category not recognized:** the system uses Electronic Materials as the final fallback; timeout, authentication, and risk-control errors are still shown.
 - **Where to get category IDs:** enter a keyword in the upload page and fetch the category; manual lookup of low-level IDs is unnecessary.
 - **Automation has no effect:** check card-group ID, account ownership, enabled fields, and inventory. After publishing, confirm that the automation rule was created.
-- **Task interrupted:** click Bulk Listing / Continue Batch Task or Latest Batch Result and confirm its status before creating another batch; retry failed rows only.
+- **Task interrupted:** click Bulk Listing / Continue Batch Task or Latest Batch Result and confirm its status before creating another batch; retry failed rows only. A batch stopped by security verification or an expired login never resumes on its own; fix the account, then click Retry Failed.

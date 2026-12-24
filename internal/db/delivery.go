@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"xianyu-go/internal/textenc"
 )
 
 // ItemInfo 对应 item_info 表。
@@ -147,7 +149,7 @@ func (i *Items) MultiSpecFlags(ctx context.Context, cookieID string, itemIDs []s
 	return flags, nil
 }
 
-// MultiQuantityDelivery 是否开启多数量发货。
+// MultiQuantityDelivery 读取历史多数量发货标记；发货始终按购买数量执行，不读取它，仅为兼容保留。
 func (i *Items) MultiQuantityDelivery(ctx context.Context, cookieID, itemID string) bool {
 	// v 用于本次流程后续判断的v
 	var v int
@@ -165,6 +167,15 @@ type Cards struct {
 	Dialect Dialect
 	// codec 负责 API 卡请求模板的静态加密与解密；只有完整卡券读取和写入路径使用它。
 	codec *secretCodec
+}
+
+// exactText 返回把 expr 与一个占位符按原文逐字符比较的 SQL 条件，用于库存快照 CAS。
+// MySQL 默认排序规则不区分大小写和重音，会把内容不同的快照视为相同，因此固定使用 utf8mb4_bin；expr 只能是代码内常量。
+func (c *Cards) exactText(expr string) string {
+	if c.Dialect == DialectMySQL {
+		return "CONVERT(" + expr + " USING utf8mb4) COLLATE utf8mb4_bin=?"
+	}
+	return expr + "=?"
 }
 
 // ConsumeBatchData 原子预留一条批量数据卡券（data 类型），返回内容。
@@ -199,7 +210,7 @@ func (c *Cards) ConsumeBatchData(ctx context.Context, cardID int64) (string, err
 		}
 		// res、err 用于本次流程后续判断的res、err
 		res, err := c.DB.ExecContext(ctx,
-			`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND data_content=?`,
+			`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND `+c.exactText("data_content"),
 			remaining, cardID, dataContent.String)
 		if err != nil {
 			return "", err
@@ -239,7 +250,7 @@ func (c *Cards) RestoreBatchData(ctx context.Context, cardID int64, content stri
 		}
 		// res、err 用于本次流程后续判断的res、err
 		res, err := c.DB.ExecContext(ctx,
-			`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND COALESCE(data_content,'')=?`,
+			`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND `+c.exactText("COALESCE(data_content,'')"),
 			merged, cardID, current.String)
 		if err != nil {
 			return err
@@ -291,7 +302,7 @@ func (c *Cards) CommitFirstBatchData(ctx context.Context, cardID int64, snapshot
 		remaining = joinLines(lines[1:])
 	}
 	// res、err 用于本次流程后续判断的res、err
-	res, err := c.DB.ExecContext(ctx, `UPDATE cards SET data_content=? WHERE id=? AND data_content=?`, remaining, cardID, snapshot)
+	res, err := c.DB.ExecContext(ctx, `UPDATE cards SET data_content=? WHERE id=? AND `+c.exactText("data_content"), remaining, cardID, snapshot)
 	if err != nil {
 		return err
 	}
@@ -303,53 +314,118 @@ func (c *Cards) CommitFirstBatchData(ctx context.Context, cardID int64, snapshot
 	return nil
 }
 
-// AppendBatchData 往 data 类型卡密组追加卡密号（按行）。返回新增的有效（非空）行数。
-// 已有 data_content 非空时在末尾换行追加，否则直接写入。
-// AppendBatchData 封装Append批次数据业务协调。
+// AppendBatchData 往 data 类型卡密组 cardID 追加卡密号（按行），返回实际追加的行数；ctx 控制取消。
+// 追加前按去除首尾空白后的内容去重：同一次提交里的重复行只保留第一条，已在当前库存或该组售出台账
+// （待核对与已售）中出现的行直接跳过，避免同一卡密被卖给两个买家，也让网络失败后的重复提交不再多加库存。
+// 全部被跳过时返回 0 且不报错，调用方用提交行数减去返回值得到跳过的重复条数。
 func (c *Cards) AppendBatchData(ctx context.Context, cardID int64, content string) (int, error) {
-	// lines 用于本次流程后续判断的lines
-	lines := splitLines(content)
-	// valid 用于本次流程后续判断的有效
-	valid := 0
-	// l 表示当前遍历过程中的l
-	for _, l := range lines {
-		if strings.TrimSpace(l) != "" {
-			valid++
-		}
-	}
-	if valid == 0 {
+	// candidates 保存去掉空行、按出现顺序去重后的待追加卡密。
+	candidates := uniqueTrimmedLines(splitLines(content))
+	if len(candidates) == 0 {
 		return 0, errors.New("无有效卡密行")
 	}
-	for // attempts 用于本次流程后续判断的尝试次数
-	attempts := 0; attempts < 20; attempts++ {
-		// existing 用于本次流程后续判断的existing
-		var existing sql.NullString
-		// err 用于本次流程后续判断的err
-		err := c.DB.QueryRowContext(ctx, `SELECT data_content FROM cards WHERE id=?`, cardID).Scan(&existing)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return 0, ErrNotFound
-			}
-			return 0, err
+	// tx、beginErr 保存读取库存、核对台账与写回共用的事务及开启错误。
+	tx, beginErr := c.DB.BeginTx(ctx, nil)
+	if beginErr != nil {
+		return 0, beginErr
+	}
+	defer func() { _ = tx.Rollback() }()
+	// lockErr 保存锁定卡密组行的错误。手动补录可能只写台账而不改库存，仅靠库存快照发现不了，
+	// 因此必须先取得行锁再读库存与台账，否则刚补录为已售的卡密会被重新放进库存。
+	if _, lockErr := tx.ExecContext(ctx, `UPDATE cards SET updated_at=updated_at WHERE id=?`, cardID); lockErr != nil {
+		return 0, lockErr
+	}
+	// existing 保存加锁后的库存正文。
+	var existing sql.NullString
+	// scanErr 保存库存读取错误，无行时映射为 ErrNotFound。
+	if scanErr := tx.QueryRowContext(ctx, `SELECT data_content FROM cards WHERE id=?`, cardID).Scan(&existing); scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return 0, ErrNotFound
 		}
-		// merged 用于本次流程后续判断的merged
-		merged := content
-		if existing.Valid && existing.String != "" {
-			merged = existing.String + "\n" + content
-		}
-		// res、err 用于本次流程后续判断的res、err
-		res, err := c.DB.ExecContext(ctx,
-			`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND COALESCE(data_content,'')=?`,
-			merged, cardID, existing.String)
-		if err != nil {
-			return 0, err
-		}
-		if // affected、err 用于本次流程后续判断的affected、err
-		affected, err := res.RowsAffected(); err == nil && affected == 1 {
-			return valid, nil
+		return 0, scanErr
+	}
+	// known 保存库存与售出台账中已出现的卡密；knownErr 保存台账读取错误。
+	known, knownErr := knownBatchDataLines(ctx, tx, cardID, existing.String)
+	if knownErr != nil {
+		return 0, knownErr
+	}
+	// fresh 保存本次真正需要追加的卡密行。
+	fresh := make([]string, 0, len(candidates))
+	// line 表示当前待判断的卡密行。
+	for _, line := range candidates {
+		if /* seen 表示该卡密已在库存或售出台账中出现。 */ _, seen := known[line]; !seen {
+			fresh = append(fresh, line)
 		}
 	}
-	return 0, errors.New("追加卡密时库存并发修改过于频繁")
+	if len(fresh) == 0 {
+		return 0, nil
+	}
+	// merged 保存追加后的完整库存文本。
+	merged := joinLines(fresh)
+	if existing.Valid && existing.String != "" {
+		merged = existing.String + "\n" + merged
+	}
+	// updateErr 保存写回库存的错误；行锁保证库存与上方读取一致。
+	if _, updateErr := tx.ExecContext(ctx, `UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, merged, cardID); updateErr != nil {
+		return 0, updateErr
+	}
+	// commitErr 保存事务提交错误。
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, commitErr
+	}
+	return len(fresh), nil
+}
+
+// uniqueTrimmedLines 去除 lines 每行首尾空白和空行，并按首次出现顺序去重。
+func uniqueTrimmedLines(lines []string) []string {
+	// seen 保存已经保留的卡密内容。
+	seen := make(map[string]struct{}, len(lines))
+	// out 保存去重后的卡密行。
+	out := make([]string, 0, len(lines))
+	// line 表示当前原始行。
+	for _, line := range lines {
+		// trimmed 是去除首尾空白后的卡密内容。
+		trimmed := textenc.TrimLine(line)
+		if trimmed == "" {
+			continue
+		}
+		if /* duplicate 表示该卡密在本次提交中已经出现过。 */ _, duplicate := seen[trimmed]; duplicate {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// knownBatchDataLines 返回卡密组 cardID 当前库存 stock 与售出台账中已出现过的卡密集合（去除首尾空白）。
+// 台账包含待核对与已售记录；卡密明文只在内存中比较，不写日志。
+func knownBatchDataLines(ctx context.Context, querier rowQuerier, cardID int64, stock string) (map[string]struct{}, error) {
+	// known 保存已出现的卡密内容。
+	known := map[string]struct{}{}
+	// line 表示当前库存行。
+	for _, line := range splitLines(stock) {
+		if /* trimmed 是去除首尾空白后的库存卡密。 */ trimmed := textenc.TrimLine(line); trimmed != "" {
+			known[trimmed] = struct{}{}
+		}
+	}
+	// rows、err 保存该卡密组售出台账的卡密内容查询结果。
+	rows, err := querier.QueryContext(ctx, `SELECT content FROM card_sale_records WHERE card_id=?`, cardID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		// sold 保存一条台账记录的卡密内容。
+		var sold string
+		if /* scanErr 保存台账内容读取错误。 */ scanErr := rows.Scan(&sold); scanErr != nil {
+			return nil, scanErr
+		}
+		if /* trimmed 是去除首尾空白后的台账卡密。 */ trimmed := textenc.TrimLine(sold); trimmed != "" {
+			known[trimmed] = struct{}{}
+		}
+	}
+	return known, rows.Err()
 }
 
 // splitLines / joinLines 统一处理多行库存内容。
@@ -386,16 +462,8 @@ func splitLines(s string) []string {
 	return res
 }
 
-// joinLines 封装joinLines业务协调。
+// joinLines 用换行连接库存行，空列表返回空串。调用方多在持有写锁的事务内，耗时必须随正文长度线性增长，
+// 不得逐行累加字符串，否则大库存会让 SQLite 的其他写入等待超时。
 func joinLines(lines []string) string {
-	if len(lines) == 0 {
-		return ""
-	}
-	// out 用于本次流程后续判断的out
-	out := lines[0]
-	// l 表示当前遍历过程中的l
-	for _, l := range lines[1:] {
-		out += "\n" + l
-	}
-	return out
+	return strings.Join(lines, "\n")
 }

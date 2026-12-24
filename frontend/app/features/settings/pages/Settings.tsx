@@ -13,14 +13,14 @@ Zap
 } from 'lucide-react';
 import React from 'react';
 import { DEFAULT_AI_API_URL,DEFAULT_ANTHROPIC_API_URL,LOG_LEVELS } from '../constants';
-import { aiProtocolOf,aiVisionEnabledOf } from '../state';
+import { aiDisableThinkingOf,aiProtocolOf,aiVisionEnabledOf } from '../state';
 import { useNotificationSoundPreference } from '../../../../shared/browser/notificationSound';
 import { useSettings } from '../hooks';
 import { NetworkAccessSection } from '../components/NetworkAccessSection';
 import { AIBackupSection } from '../components/AIBackupSection';
 import { PageHeader } from '../../../../shared/ui/PageHeader';
 // Settings 展示系统配置、AI 模型和登录凭据编辑页面。
-const Settings: React.FC = () => {
+const Settings: React.FC<{ /** globalAgentPanel 由应用壳注入本用户个人 Agent，与规则入口共用配置；不赋予普通用户系统设置权限。 */ globalAgentPanel?: React.ReactNode }> = ({ globalAgentPanel }) => {
   // featureState 是 Settings Hook 提供的状态与动作集合。
   const {
     settings, loading, loadError, saving, saveError, aiModels, modelsLoading, modelError, modelDropdownOpen,
@@ -154,7 +154,9 @@ const Settings: React.FC = () => {
                 </div>
                 AI 智能回复配置
             </h3>
-
+            {globalAgentPanel}
+            <details>
+              <summary className="cursor-pointer text-sm font-bold text-gray-600">旧模型兼容配置</summary>
             <div className="ios-card rounded-xl p-6 bg-white space-y-6">
               <div className="space-y-3">
                 <label htmlFor="ai-protocol" className="block text-sm font-bold text-gray-800">接口协议</label>
@@ -297,16 +299,43 @@ const Settings: React.FC = () => {
                 )}
               </div>
 
+              <div className="space-y-3">
+                <label htmlFor="ai-temperature" className="block text-sm font-bold text-gray-800">采样温度（可选）</label>
+                <input
+                  id="ai-temperature"
+                  type="text"
+                  inputMode="decimal"
+                  value={settings.ai_temperature || ''}
+                  onChange={/* 当前回调更新可选的采样温度文本，留空表示沿用协议默认行为。 */ e => setSettings({ ...settings, ai_temperature: e.target.value })}
+                  className="w-full ios-input px-4 py-3 rounded-xl text-sm"
+                  placeholder={aiProtocol === 'anthropic' ? '留空默认不发送采样参数（支持 0–1）' : '留空默认 0.7（支持 0–2）'}
+                />
+                <p className="text-xs text-gray-500">
+                  留空时 OpenAI 兼容协议固定使用 0.7，Anthropic 协议不发送采样参数；填写后按配置下发（OpenAI 允许 0–2，Anthropic 允许 0–1，值越低回复越稳定）。
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2 text-sm font-bold text-gray-800">
+                <input
+                  id="ai-disable-thinking"
+                  type="checkbox"
+                  checked={aiDisableThinkingOf(settings)}
+                  onChange={/* 当前回调切换按厂商协议显式关闭思考模式的开关。 */ e => setSettings({ ...settings, ai_disable_thinking: e.target.checked })}
+                  className="mt-1"
+                />
+                <span>
+                  关闭思考模式（默认关闭）
+                  <span className="block text-xs font-normal text-gray-500">
+                    仅对已知支持的模型按厂商协议显式下发（DeepSeek / GLM / 豆包下发 thinking=disabled，Qwen3 / QwQ 下发 enable_thinking=false，Anthropic 下发 thinking.type=disabled）；其他 OpenAI 兼容模型不附加额外字段，避免严格端点返回 400。
+                  </span>
+                </span>
+              </label>
+
               <AIBackupSection settings={settings} onChange={setSettings} />
 
-              <div className="p-3 bg-blue-50 rounded-xl text-xs text-blue-700">
-                <strong>常见 AI 服务:</strong>
-                <ul className="list-disc list-inside mt-1 space-y-0.5">
-                  <li>阿里云通义千问: https://dashscope.aliyuncs.com/compatible-mode/v1</li>
-                  <li>OpenAI: https://api.openai.com/v1</li>
-                </ul>
-              </div>
+              <p className="text-xs text-gray-500">旧模型仍供原有 AI 与砍价功能使用，不会启用个人全局 Agent。</p>
             </div>
+            </details>
           </section>
         </div>
 
@@ -465,14 +494,13 @@ const Settings: React.FC = () => {
         </div>
       </div>
 
-      {/* Save Button */}
-      <div className="fixed bottom-10 right-10 z-30">
+      <div className="lg:fixed lg:bottom-10 lg:right-10 lg:z-30">
         <button
             onClick={handleSave}
             disabled={saving}
-            className="ios-btn-primary px-10 py-5 rounded-xl text-lg shadow-2xl shadow-blue-200 flex items-center gap-3 transform hover:scale-105 active:scale-95 transition-all disabled:opacity-70"
+            className="ios-btn-primary flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm disabled:opacity-70 lg:px-10 lg:py-5 lg:text-lg lg:shadow-2xl"
         >
-            <Save className="w-6 h-6" />
+            <Save className="size-5 lg:size-6" />
             {saving ? '保存中...' : '保存所有配置'}
         </button>
       </div>

@@ -19,9 +19,10 @@ The active application contains:
 - `internal/xianyu/` — MTOP, WebSocket, QR login, and protocol code. `internal/xianyu/mtop/mtopsim` is a test-only in-process platform simulator that replaces only the HTTP transport (the code under test is still the real `mtop.ClientImpl`); it never touches the network and uses fabricated accounts, order numbers and Cookies.
 - `internal/composition/` — the single production composition root; `internal/application/` — use-case services (ownership, transactions, compensation); `internal/renewal/` — credential-renewal scheduling; `internal/reconciliation/` — recovery of orders whose external action succeeded but local state did not complete.
 - `internal/agentclient/` — HTTP protocol v1 between the helper and a user-hosted external Agent (Agent replies); `internal/deliverytemplate/` — delivery-message template parsing and rendering; `internal/keywordmatch/`, `internal/orderspec/`, `internal/money/` — keyword-regex compilation, order/rule spec normalization and float-free money parsing.
-- `internal/auth/` — HttpOnly-cookie admin session; `internal/notify/` — notification channels and outbox; `internal/netguard/` — outbound-connection trust levels and DNS-rebinding protection; `internal/logging/` and `internal/logsafe/` — structured logging (see `docs/architecture/logging-standard.md`) and identifier-safe logging helpers; `internal/uploadroot/` — upload root shared by bulk-listing batches and the resource-library images; `internal/httpapi/`, `internal/chat/`, `internal/version/` — shared HTTP response contract, chat payload display normalization and build metadata.
+- `internal/auth/` — HttpOnly-cookie admin session; `internal/notify/` — notification channels and outbox; `internal/netguard/` — outbound-connection trust levels and DNS-rebinding protection; `internal/logging/` and `internal/logsafe/` — structured logging (see `docs/architecture/logging-standard.md`) and identifier-safe logging helpers; `internal/uploadroot/` — upload root shared by bulk-listing batches and the resource-library images; `internal/textenc/` — GBK/GB18030 detection for uploaded tables and ZIP entry names; `internal/httpapi/`, `internal/chat/`, `internal/version/` — shared HTTP response contract, chat payload display normalization and build metadata.
+- `internal/llmclient/` — OpenAI-compatible and Anthropic chat client; `internal/agentplatform/` — Dify and FastGPT protocol; `internal/agentevent/` — signed Agent event protocol (v1); `internal/feishu/` — Feishu/Lark app registration and message sending; `internal/webui/` — embedded frontend assets.
 - `api/openapi.yaml` — the only contract source for `/api/v1/**` and `/health`; `tools/` — `architecturecheck`, `apicheck`, `commentlint`, `docscheck`, `smoke`, `release` and `iconconv`.
-- `docs/wiki/` — the single source of the operator Wiki (English pages plus `.zh-CN` pages); `manual/` is a VitePress site generated from it by `manual/scripts/prepare.mjs`. Never edit generated `manual/*.md` content by hand; `make docs-check` verifies flags, environment variables, numeric limits and EN/ZH alignment against the code.
+- `docs/wiki/` — the single source of the operator Wiki (English pages plus `.zh-CN` pages); `make docs-check` verifies flags, environment variables, numeric limits and EN/ZH alignment against the code.
 - `internal/browser/` — in-process Chromium automation through playwright-go.
 - `internal/db/` — multi-database access (SQLite/MySQL/Postgres) with embedded Goose migrations per dialect.
 - `frontend/` — active React/Vite source.
@@ -198,20 +199,17 @@ Agents MUST:
 - explain business meaning, input/output semantics, units, lifecycle, ownership, cancellation, concurrency,
   sensitivity or compatibility constraints instead of translating the identifier or restating syntax;
 - update comments in the same change whenever behavior or ownership changes;
-- clear historical comment-baseline entries for every file or logical unit materially refactored;
 - keep generated code, third-party code and `internal/webui/static` out of manual comment backfills.
 
 Automated checks can prove only presence and Chinese text. Reviewers and agents remain responsible for semantic
 accuracy. Placeholder comments such as “err 表示错误” or “count 表示数量” are forbidden. Comments must never
 contain real Cookie, Token, password, SMTP credential or production secret values.
 
-Until the historical baseline is removed, untouched legacy declarations may remain exempt, but no task may add
-new debt or use the baseline to exempt newly created or semantically modified declarations.
+The comment gate has no baseline or exemption list: every declaration in scope must pass, including untouched
+legacy ones.
 
-Run `make comments` (or `go run ./tools/commentlint -mode check -root . -baseline .commentlint/go-baseline.json`
-and `npm --prefix frontend run comments:check`) for the mandatory AST presence gate. Baseline regeneration is a
-reviewed maintenance operation only: use `make comments-baseline` after clearing the affected file's historical
-debt and record the scope in `docs/architecture/refactoring-master-plan.md`.
+Run `make comments` (`go run ./tools/commentlint -mode check -root .` and
+`npm --prefix frontend run comments:check`) for the mandatory AST presence gate.
 
 ## Mandatory coverage policy
 
@@ -263,8 +261,8 @@ until their recorded phase is completed; agents MUST NOT add new violations.
 - Do not hold credential locks across slow external I/O unless an authoritative protocol invariant explicitly
   requires it and the lock order is documented and tested.
 - **Sole documented exception (API card editor):** `GET /api/v1/cards/{card_id}/api-editor` may return the
-  owner's saved API-card request template (headers, query parameters and body, including third-party API keys) so
-  the owner can review and edit it. This exception was explicitly approved by the project owner and is limited to
+  owner's saved API-card request template (headers, query parameters and body, including third-party API keys, and the
+  same fields of the card's optional refund-API template) so the owner can review and edit it. This exception was explicitly approved by the project owner and is limited to
   that one endpoint. It requires: login plus card-ownership and `type=api` checks, `Cache-Control: no-store`,
   no values in ordinary card lists/details, logs, notifications or error messages, secret-bearing inputs masked by
   default in the UI, and the draft cleared when the dialog closes or the card switches. It is not a precedent: any

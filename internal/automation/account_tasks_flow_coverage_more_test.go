@@ -43,6 +43,20 @@ type accountTaskFlowRepository struct {
 	// runtimeData、runtimeDataErr 保存凭证指纹读取结果和错误。
 	runtimeData    db.CookieRuntimeData
 	runtimeDataErr error
+	// pausedAfter 大于 0 时，从第 pausedAfter+1 次状态检查起报告账号已暂停；statusChecks 统计检查次数。
+	pausedAfter  int
+	statusChecks int
+}
+
+// IsPaused 按预置次数模拟任务执行期间账号被用户暂停。
+func (repository *accountTaskFlowRepository) IsPaused(context.Context, string) (bool, int64, error) {
+	repository.statusChecks++
+	return repository.pausedAfter > 0 && repository.statusChecks > repository.pausedAfter, 0, nil
+}
+
+// Status 固定返回账号已启用。
+func (repository *accountTaskFlowRepository) Status(context.Context, string) (bool, error) {
+	return true, nil
 }
 
 // GetValue 返回测试预置的 Cookie。
@@ -58,6 +72,11 @@ func (repository *accountTaskFlowRepository) DueAutoRateOrderIDs(context.Context
 // DueAutoFlowerOrderIDs 返回测试预置的本地求小红花候选订单。
 func (repository *accountTaskFlowRepository) DueAutoFlowerOrderIDs(context.Context, string, int, time.Time) ([]string, error) {
 	return repository.dueFlowerIDs, repository.dueFlowerErr
+}
+
+// OrderBuyerReviewed 返回读取错误，覆盖诊断日志中买家评价状态未知的分支。
+func (repository *accountTaskFlowRepository) OrderBuyerReviewed(context.Context, string) (bool, error) {
+	return false, repository.valueErr
 }
 
 // UpdateValueExisting 返回测试预置的 Cookie 持久化错误。

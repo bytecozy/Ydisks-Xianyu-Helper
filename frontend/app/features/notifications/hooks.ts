@@ -1,7 +1,8 @@
 import { useCallback,useEffect,useRef,useState } from 'react';
+import type React from 'react';
 import type { NotificationAccountOption,NotificationChannel,SystemSettings } from './api';
 import { createNotificationChannel,deleteNotificationChannel,getMessageNotifications,getNotificationAccountOptions,getNotificationChannel,getNotificationChannels,getSystemSettings,setChannelAccounts,testNotificationChannel,updateNotificationChannel,updateSystemSettings } from './api';
-import { buildNotificationPayload,emptyNotificationForm,isCurrentNotificationRequest,normalizeNotificationForm,notificationErrorMessage,validateNotificationForm } from './state';
+import { buildNotificationPayload,emptyNotificationForm,isCurrentNotificationRequest,normalizeNotificationForm,notificationErrorMessage,validateNotificationForm,validateSmtpSettings } from './state';
 import type { NotificationForm,NotificationState } from './types';
 
 // useNotifications 统一管理通知渠道、事件订阅和系统 SMTP 的异步状态。
@@ -30,6 +31,20 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
   const [showChannelSmtpPassword, setShowChannelSmtpPassword] = useState(false);
   // form 保存渠道编辑弹窗的当前表单。
   const [form, setForm] = useState<NotificationForm>(emptyNotificationForm);
+  // formError 保存渠道表单的校验提示，供弹窗内展示。
+  const [formError, setFormError] = useState('');
+  // smtpError 保存系统 SMTP 的校验提示，供配置区内展示。
+  const [smtpError, setSmtpError] = useState('');
+  // updateForm 接收用户对渠道表单的修改并清除过时的校验提示。
+  const updateForm = useCallback(/* 写入表单。 */ (action: React.SetStateAction<NotificationForm>) => {
+    setFormError('');
+    setForm(action);
+  }, []);
+  // updateSmtp 接收用户对 SMTP 配置的修改并清除过时的校验提示。
+  const updateSmtp = useCallback(/* 写入配置。 */ (action: React.SetStateAction<SystemSettings>) => {
+    setSmtpError('');
+    setSmtp(action);
+  }, []);
   // accountOptions 保存可供渠道绑定的账号选项。
   const [accountOptions, setAccountOptions] = useState<NotificationAccountOption[]>([]);
   // accountsStatus 表示账号选项与当前绑定是否加载完成；失败时保存不会改动任何绑定，避免用空选择误清空。
@@ -48,7 +63,11 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
   const smtpGeneration = useRef(0);
   // smtpAbort 保存当前 SMTP 设置请求的取消控制器。
   const smtpAbort = useRef<AbortController | null>(null);
-  // actionGeneration 隔离保存、删除和测试动作的旧响应。
+  // smtpLoaded 表示系统 SMTP 配置已成功读取；未读取成功时表单是空的，保存会清空服务端现有配置。
+  const smtpLoaded = useRef(false);
+  // mounted 表示通知页仍在显示；启停和删除各自独立完成，只在页面卸载后停止更新界面。
+  const mounted = useRef(true);
+  // actionGeneration 隔离保存和测试动作的旧响应。
   const actionGeneration = useRef(0);
   // actionAbort 保存当前渠道变更动作的取消控制器。
   const actionAbort = useRef<AbortController | null>(null);
@@ -117,10 +136,14 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
     try {
       // settings 是系统 SMTP 配置快照。
       const settings = await getSystemSettings({ signal: controller.signal });
-      if (isCurrentNotificationRequest(generation, smtpGeneration.current)) setSmtp(settings || {});
+      if (isCurrentNotificationRequest(generation, smtpGeneration.current)) {
+        smtpLoaded.current = true;
+        setSmtp(settings || {});
+      }
     } catch (error: unknown /* SMTP 加载异常 */) {
       if (isCurrentNotificationRequest(generation, smtpGeneration.current) && !controller.signal.aborted) {
         console.error('加载 SMTP 配置失败', error);
+        setSmtpError('读取 SMTP 配置失败，请刷新后再修改');
       }
     }
     },
@@ -136,6 +159,7 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
       } else {
         smtpGeneration.current += 1;
         smtpAbort.current?.abort();
+        smtpLoaded.current = false;
         setSmtp({});
       }
       return (
@@ -157,14 +181,15 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
 
   useEffect(
     // 卸载清理负责终止渠道动作的展示生命周期并释放提示定时器。
-    () => (
-      // toastCleanup 在页面卸载时取消渠道动作、使旧结果失效并释放定时器。
-      () => {
+    () => {
+      mounted.current = true;
+      return /* 页面卸载时取消渠道动作、使旧结果失效并释放定时器。 */ () => {
+        mounted.current = false;
         actionGeneration.current += 1;
         actionAbort.current?.abort();
         if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-      }
-    ),
+      };
+    },
     [],
   );
 
@@ -219,6 +244,7 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
     editorAbort.current?.abort();
     setEditing(null);
     setForm(emptyNotificationForm());
+    setFormError('');
     setShowChannelSmtpPassword(false);
     setShowModal(true);
     void loadAccounts('');
@@ -244,6 +270,7 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
         // initialForm 是读取完成后一次性建立的表单，之后不再由该请求回填。
         const initialForm = normalizeNotificationForm(channel, smtp);
         setEditing(channel);
+        setFormError('');
         setForm(channel.type === 'email' ? {
           ...initialForm, preserveSMTP: true,
           config: { to_email: editor.to_email || '', use_custom_smtp: editor.use_custom_smtp === true },
@@ -281,6 +308,7 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
     async () => {
     // validationError 是渠道表单预检失败时的用户提示。
     const validationError = validateNotificationForm(form);
+    setFormError(validationError);
     if (validationError) {
       showToast('error', validationError);
       return;
@@ -338,24 +366,13 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
     // 删除回调执行渠道删除请求并刷新列表。
     async (channel: NotificationChannel) => {
     if (!confirm(`确认删除渠道「${channel.name}」吗？已绑定该渠道的账号会自动解绑。`)) return;
-    // generation 标记当前删除动作的代次。
-    const generation = ++actionGeneration.current;
-    // 替换动作时主动清理被取消测试的忙碌状态；旧 finally 已没有当前代次。
-    setTestingId('');
-    actionAbort.current?.abort();
-    // controller 允许刷新页面时取消删除请求。
-    const controller = new AbortController();
-    actionAbort.current = controller;
     try {
-      await deleteNotificationChannel(channel.id, { signal: controller.signal });
-      if (!isCurrentNotificationRequest(generation, actionGeneration.current)) return;
+      await deleteNotificationChannel(channel.id);
+      if (!mounted.current) return;
       await loadChannels();
-      if (!isCurrentNotificationRequest(generation, actionGeneration.current)) return;
-      showToast('success', '已删除');
+      if (mounted.current) showToast('success', '已删除');
     } catch (error: unknown /* 渠道删除异常 */) {
-      if (isCurrentNotificationRequest(generation, actionGeneration.current) && !controller.signal.aborted) {
-        showToast('error', notificationErrorMessage(error, '删除失败'));
-      }
+      if (mounted.current) showToast('error', notificationErrorMessage(error, '删除失败'));
     }
     },
     [loadChannels, showToast],
@@ -365,28 +382,20 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
   const handleToggleEnabled = useCallback(
     // 启用切换回调更新渠道状态并保留最新响应。
     async (channel: NotificationChannel) => {
-    // generation 标记当前启用状态动作的代次。
-    const generation = ++actionGeneration.current;
-    // 替换动作时主动清理被取消测试的忙碌状态；旧 finally 已没有当前代次。
-    setTestingId('');
-    actionAbort.current?.abort();
-    // controller 允许新的渠道动作取消旧请求。
-    const controller = new AbortController();
-    actionAbort.current = controller;
+    // enabled 是本次提交的目标状态；成功后按目标写入，重复点击不会把界面翻回相反状态。
+    const enabled = !channel.enabled;
     try {
-      await updateNotificationChannel(channel.id, { enabled: !channel.enabled }, { signal: controller.signal });
-      if (!isCurrentNotificationRequest(generation, actionGeneration.current)) return;
+      await updateNotificationChannel(channel.id, { enabled });
+      if (!mounted.current) return;
       setChannels(
         // nextChannelsUpdater 使用函数式更新渠道列表。
         current => current.map(
           // item 是当前待更新的渠道项。
-          item => item.id === channel.id ? { ...item, enabled: !item.enabled } : item,
+          item => item.id === channel.id ? { ...item, enabled } : item,
         ),
       );
     } catch (error: unknown /* 渠道状态异常 */) {
-      if (isCurrentNotificationRequest(generation, actionGeneration.current) && !controller.signal.aborted) {
-        showToast('error', notificationErrorMessage(error, '切换失败'));
-      }
+      if (mounted.current) showToast('error', notificationErrorMessage(error, '切换失败'));
     }
     },
     [showToast],
@@ -421,6 +430,18 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
   const handleSaveSmtp = useCallback(
     // SMTP 保存回调提交系统邮件配置。
     async () => {
+    if (!smtpLoaded.current) {
+      showToast('error', '尚未读取到现有 SMTP 配置，已重新读取，请核对后再保存');
+      await loadSmtp();
+      return;
+    }
+    // validationError 是系统 SMTP 预检失败时的用户提示。
+    const validationError = validateSmtpSettings(smtp);
+    setSmtpError(validationError);
+    if (validationError) {
+      showToast('error', validationError);
+      return;
+    }
     // generation 标记当前 SMTP 保存动作的代次。
     const generation = ++smtpGeneration.current;
     smtpAbort.current?.abort();
@@ -449,12 +470,12 @@ export const useNotifications = (isAdmin: boolean): NotificationState => {
       if (isCurrentNotificationRequest(generation, smtpGeneration.current)) setSmtpSaving(false);
     }
     },
-    [showToast, smtp],
+    [loadSmtp, showToast, smtp],
   );
 
   return {
     channels, loading, showModal, editing, saving, testingId, toast, smtp, smtpSaving,
-    showSmtpPassword, showChannelSmtpPassword, form, accountOptions, accountsStatus, reloadAccounts, setForm, setSmtp, setShowSmtpPassword,
+    showSmtpPassword, showChannelSmtpPassword, form, accountOptions, accountsStatus, reloadAccounts, formError, smtpError, setForm: updateForm, setSmtp: updateSmtp, setShowSmtpPassword,
     setShowChannelSmtpPassword, loadChannels, openCreate, openEdit, closeModal, showToast,
     handleSave, handleDelete, handleToggleEnabled, handleTest, handleSaveSmtp,
   };

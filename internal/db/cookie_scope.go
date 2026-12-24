@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+
+	"xianyu-go/internal/logsafe"
 )
 
 // ErrInvalidUserID 表示调用方没有提供可用于所有权过滤的正数用户 ID。
@@ -31,6 +34,8 @@ func (c *Cookies) ListEnabledRuntimeCredentials(ctx context.Context) ([]RuntimeC
 		return nil, err
 	}
 	defer rows.Close()
+	// firstDecryptErr 是首个解密失败；单个账号密文损坏只跳过该账号，全部失败说明数据密钥不可用，必须整体报错。
+	var firstDecryptErr error
 	// credentials 保存供账号 supervisor 启动运行实例的最小明文凭证集合。
 	credentials := make([]RuntimeCookieCredential, 0)
 	for rows.Next() {
@@ -46,11 +51,25 @@ func (c *Cookies) ListEnabledRuntimeCredentials(ctx context.Context) ([]RuntimeC
 		var decryptErr error
 		credential.Value, decryptErr = c.codec.decrypt("cookie", credential.ID, encryptedValue)
 		if decryptErr != nil {
-			return nil, fmt.Errorf("解密账号 %s Cookie: %w", credential.ID, decryptErr)
+			firstDecryptErr = skipUndecryptable(firstDecryptErr, "账号 Cookie", credential.ID, decryptErr)
+			continue
 		}
 		credentials = append(credentials, credential)
 	}
+	if len(credentials) == 0 && firstDecryptErr != nil {
+		return nil, firstDecryptErr
+	}
 	return credentials, rows.Err()
+}
+
+// skipUndecryptable 记录被跳过的损坏密文并返回首个解密错误；first 是此前已记录的首个错误，
+// kind 与 id 标识记录类别和编号（日志中脱敏），不输出密文或明文。
+func skipUndecryptable(first error, kind, id string, cause error) error {
+	slog.Default().Error("密文解密失败，已跳过该记录", "kind", kind, "id", logsafe.ID(id), "err", cause)
+	if first != nil {
+		return first
+	}
+	return fmt.Errorf("解密%s: %w", kind, cause)
 }
 
 // CookieSummary 表示不包含 Cookie、密码和加密 metadata 的账号摘要。
@@ -388,4 +407,32 @@ func (c *Cookies) GetCookieMetadata(ctx context.Context, cookieID string) (strin
 		return "", fmt.Errorf("解密账号 %s Cookie metadata: %w", cookieID, decryptErr)
 	}
 	return metadata, nil
+}
+
+// ListOwnedEnabledIDs 返回指定用户拥有的、当前启用中的账号标识。
+// 没有 cookie_status 记录的账号按启用处理，与 Cookies.GetStatus 语义一致。
+// 停用账号不应参与批量订单同步，避免向平台发起多余请求。
+func (c *Cookies) ListOwnedEnabledIDs(ctx context.Context, userID int64) ([]string, error) {
+	// ownerErr 表示用户 ID 未通过正数所有权校验的原因。
+	if ownerErr := validateCookieOwnerID(userID); ownerErr != nil {
+		return nil, ownerErr
+	}
+	// rows 保存只返回启用账号 ID 的所有权查询结果集。
+	rows, err := c.DB.QueryContext(ctx, `SELECT c.id FROM cookies c LEFT JOIN cookie_status s ON s.cookie_id=c.id WHERE c.user_id=? AND COALESCE(s.enabled,1)=1 ORDER BY c.id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// cookieIDs 保存当前用户已启用账号的标识列表。
+	cookieIDs := make([]string, 0)
+	for rows.Next() {
+		// cookieID 是当前结果行的账号标识。
+		var cookieID string
+		// scanErr 表示当前账号 ID 无法从数据库行读取的原因。
+		if scanErr := rows.Scan(&cookieID); scanErr != nil {
+			return nil, scanErr
+		}
+		cookieIDs = append(cookieIDs, cookieID)
+	}
+	return cookieIDs, rows.Err()
 }

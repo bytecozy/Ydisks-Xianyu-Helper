@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -74,6 +75,7 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("::/128"), netip.MustParsePrefix("::1/128"),
 	netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"), netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
 
 // PublicHTTPClient 返回只允许连接公网 IP 的客户端。DNS 与每次重定向都会重新校验。
@@ -197,6 +199,22 @@ func policyHTTPClient(policy *OutboundPolicy, timeout, responseHeaderTimeout, tl
 	return newPolicyHTTPClient(policy, timeout, responseHeaderTimeout, tlsHandshakeTimeout, false)
 }
 
+// errReservedTarget 表示目标是任何模式下都不允许访问的保留地址。
+var errReservedTarget = errors.New("目标地址不被允许（链路本地等保留地址始终拒绝）")
+
+// rejectReservedTarget 在套接字连接前拒绝链路本地、云元数据等保留地址；address 是已解析的“IP:端口”。
+func rejectReservedTarget(_, address string, _ syscall.RawConn) error {
+	// target、err 是解析后的目标地址。
+	target, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return err
+	}
+	if isReservedAddress(target.Addr().WithZone("")) {
+		return errReservedTarget
+	}
+	return nil
+}
+
 // newPolicyHTTPClient 创建遵循公网策略的 HTTP 客户端；keepAlive 为 false 时禁用连接复用，
 // 为 true 时只保留 1 条空闲连接并在 sessionIdleConnTimeout 后过期，仅供 policySessionHTTPClient 使用。
 func newPolicyHTTPClient(policy *OutboundPolicy, timeout, responseHeaderTimeout, tlsHandshakeTimeout time.Duration, keepAlive bool) *http.Client {
@@ -206,7 +224,14 @@ func newPolicyHTTPClient(policy *OutboundPolicy, timeout, responseHeaderTimeout,
 			if policy.PublicOnly() {
 				return nil, nil
 			}
-			return http.ProxyFromEnvironment(request)
+			// proxyURL、err 是环境变量指定的代理；经代理访问时本机不再连接目标，须先检查以地址形式填写的目标。
+			proxyURL, err := http.ProxyFromEnvironment(request)
+			if proxyURL != nil {
+				if ip, parseErr := netip.ParseAddr(request.URL.Hostname()); parseErr == nil && isReservedAddress(ip.WithZone("")) { // ip、parseErr 是以地址形式填写的目标。
+					return nil, errReservedTarget
+				}
+			}
+			return proxyURL, err
 		},
 		// 默认禁用连接复用，确保公网开关切换后每个新请求都重新解析并校验目标地址；
 		// 会话客户端开启复用时由 policyChangeTransport 在开关变化后丢弃空闲连接。
@@ -219,8 +244,8 @@ func newPolicyHTTPClient(policy *OutboundPolicy, timeout, responseHeaderTimeout,
 			if policy.PublicOnly() {
 				return DialPublicContext(ctx, network, address, 10*time.Second)
 			}
-			// dialer 保存允许内网模式下的普通 TCP 拨号器。
-			dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+			// dialer 保存允许内网模式下的 TCP 拨号器；在真正连接前校验解析后的地址，既防 DNS rebinding 又保留双栈竞速。
+			dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: rejectReservedTarget}
 			return dialer.DialContext(ctx, network, address)
 		},
 	}
@@ -240,6 +265,10 @@ func newPolicyHTTPClient(policy *OutboundPolicy, timeout, responseHeaderTimeout,
 			}
 			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
 				return fmt.Errorf("不允许跨主机重定向")
+			}
+			// 一旦使用过 https 就不允许降级，否则鉴权请求头会以明文重发。
+			if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("不允许从 https 重定向到 http")
 			}
 			return nil
 		},
@@ -323,6 +352,27 @@ func TrustedEndpointHTTPClient(rawBaseURL string, timeout time.Duration) (*http.
 	}, nil
 }
 
+// nat64Prefix 是公共 NAT64 前缀，末 32 位内嵌真实 IPv4 目标。
+var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
+// sixToFourPrefix 是 6to4 前缀，第 17 至 48 位内嵌真实 IPv4 目标。
+var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+
+// embeddedIPv4 把 NAT64 与 6to4 地址还原为实际到达的 IPv4，使网段规则按真实目标判断；其他地址原样返回。
+// 不直接拒绝整个前缀，因为纯 IPv6 网络会用 NAT64 访问正常的公网 IPv4 服务。
+func embeddedIPv4(addr netip.Addr) netip.Addr {
+	// raw 是地址的 16 字节形式，仅在命中 IPv6 前缀后使用。
+	raw := addr.As16()
+	switch {
+	case nat64Prefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(raw[12:16]))
+	case sixToFourPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(raw[2:6]))
+	default:
+		return addr
+	}
+}
+
 // IsPublicIP 封装IsPublicIP业务协调。
 func IsPublicIP(ip net.IP) bool {
 	// addr、ok 用于本次流程后续判断的addr、ok
@@ -330,7 +380,7 @@ func IsPublicIP(ip net.IP) bool {
 	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = embeddedIPv4(addr.Unmap())
 	if !addr.IsGlobalUnicast() {
 		return false
 	}
@@ -393,6 +443,8 @@ var proxyAlwaysDeniedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/128"), netip.MustParsePrefix("fe80::/10"), netip.MustParsePrefix("ff00::/8"),
+	// 本地 NAT64 前缀的内嵌位置由网络自定，无法可靠还原真实 IPv4，可能通向云元数据，一律拒绝。
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
 
 // ProxyHostAlwaysDenied 报告 IP 是否落在代理主机始终不允许的网段（链路本地含云元数据、未指定、组播、保留段）。
@@ -403,7 +455,7 @@ func ProxyHostAlwaysDenied(ip net.IP) bool {
 	if !ok {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = embeddedIPv4(addr.Unmap())
 	// prefix 是遍历始终拒绝网段时的当前元素。
 	for _, prefix := range proxyAlwaysDeniedPrefixes {
 		if prefix.Contains(addr) {
@@ -420,14 +472,26 @@ func ProxyHostAllowed(ip net.IP) bool {
 	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
+	return !isReservedAddress(addr) && (!DefaultPublicOnly() || IsPublicIP(ip))
+}
+
+// isReservedAddress 判断 addr（含内嵌 IPv4 的 IPv6 形式）是否属于始终拒绝的保留网段，与公网限制开关无关。
+func isReservedAddress(addr netip.Addr) bool {
+	addr = embeddedIPv4(addr.Unmap())
 	// prefix 是遍历始终拒绝网段时的当前元素。
 	for _, prefix := range proxyAlwaysDeniedPrefixes {
 		if prefix.Contains(addr) {
-			return false
+			return true
 		}
 	}
-	return !DefaultPublicOnly() || IsPublicIP(ip)
+	return false
+}
+
+// DialConfiguredContext 连接用户配置的非 HTTP 服务（如 SMTP）：只解析一次 DNS 并直接连接已校验的 IP；
+// 始终拒绝链路本地与云元数据等网段，公网限制开启时只允许公网地址。
+func DialConfiguredContext(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+	return dialContextWithPolicy(ctx, network, address, timeout, ProxyHostAllowed,
+		"目标地址不被允许（链路本地等保留地址始终拒绝，开启公网限制后仅允许公网）", "连接服务器失败")
 }
 
 // DialProxyContext 连接用户配置的代理主机：只解析一次 DNS 并直接连接已校验的 IP，避免 DNS rebinding，

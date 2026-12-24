@@ -224,7 +224,8 @@ func NewWithDependencies(store *db.Store, senders SenderProvider, logger *slog.L
 		current: func() Notifier {
 			return center.dependencies.notifier
 		},
-		logger: center.logger,
+		itemTitle: center.itemTitleSummary,
+		logger:    center.logger,
 	}
 	center.taskRunner = accountTaskCoordinator{
 		repository: newStoreAccountTaskRepository(store),
@@ -298,6 +299,13 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 	if task.TriggerType == "" || task.AccountID == "" {
 		return false, nil
 	}
+	// reviewErr 在事实回写和暂停入队前核对求评价订单，防止旧快照覆盖收件身份或已退款任务再次排队。
+	if reviewErr := c.runs.validateReviewRequestOrder(ctx, task); reviewErr != nil {
+		if settled, settleErr := c.runs.settleReviewedRequest(ctx, task, reviewErr); settled { // settled、settleErr 是买家已评价时的收口结果。
+			return false, settleErr
+		}
+		return false, reviewErr
+	}
 	// 简化付款消息只有会话标识，先从本账号待发货订单回填订单事实，再记录事件和匹配规则。
 	if // resolveErr 保存简化消息订单事实回填错误
 	resolvedTask, resolveErr := c.resolvePaidTaskOrder(ctx, task); resolveErr != nil {
@@ -313,6 +321,7 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 		return false, roleErr
 	}
 	if !sellerVerified {
+		logReviewGiftBlocked(ctx, c.logger, task, "seller_role", rejectReason)
 		if roleVerificationRetryable(rejectReason) {
 			if isDeferredReplay(task) {
 				// 未知角色延期任务再次没有本地证据时交给统一退避；达到上限后由调度器发送人工处理通知。
@@ -344,8 +353,10 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 		if errors.Is(err, db.ErrForbidden) {
 			// 同一平台交易卡片可能同时送到卖家和买家登录账号；订单已归属其他账号时，绝不能覆盖或执行该副本。
 			c.logger.Debug("跨账号重复订单事件，忽略", "account", task.AccountID, "trigger", task.TriggerType, "order_id", task.OrderID)
+			logReviewGiftBlocked(ctx, c.logger, task, "order_facts", "order_owned_by_other_account")
 			return false, nil
 		}
+		logReviewGiftBlocked(ctx, c.logger, task, "order_facts", "record_failed")
 		return false, err
 	}
 	if task.OrderID != "" {
@@ -353,6 +364,7 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 		order, orderErr := c.store.Orders.Get(ctx, task.OrderID); orderErr == nil && order != nil {
 			task = mergeOrderIntoTask(task, order)
 		} else if orderErr != nil && !errors.Is(orderErr, db.ErrNotFound) {
+			logReviewGiftBlocked(ctx, c.logger, task, "order_facts", "read_failed")
 			return false, fmt.Errorf("读取自动化事件订单事实: %w", orderErr)
 		}
 	}
@@ -367,6 +379,7 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 			return false, err
 		}
 		c.logger.Info("账号已暂停，自动化事件已持久化等待恢复", "account", task.AccountID, "trigger", task.TriggerType, "due_at", until)
+		logReviewGiftBlocked(ctx, c.logger, task, "account", "account_paused")
 		c.audit.queued(ctx, task, 0, 0, "账号已暂停，恢复后继续执行")
 		return true, nil
 	}
@@ -377,6 +390,7 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 	}
 	if !enabled {
 		c.logger.Info("账号已停用，记录事件事实但不执行自动化", "account", task.AccountID, "trigger", task.TriggerType)
+		logReviewGiftBlocked(ctx, c.logger, task, "account", "account_disabled")
 		c.audit.skipped(ctx, task, "账号已停用")
 		return false, nil
 	}
@@ -401,6 +415,9 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 	}
 	// aiPricingActive 表示订单创建事件已由互斥的 AI 议价模式接管；aiPricingErr 是报价执行或状态收口错误。
 	if aiPricingActive, aiPricingErr := c.handleAIPricingMode(ctx, task); aiPricingActive || aiPricingErr != nil {
+		if errors.Is(aiPricingErr, errAIPricingDeferred) {
+			return true, nil
+		}
 		return false, aiPricingErr
 	}
 	// rules、err 用于本次流程后续判断的rules、err
@@ -410,9 +427,12 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 	}
 	if len(rules) == 0 {
 		c.logger.Warn("未匹配商品规则或已确认的账号通用规则，未执行自动化", "trigger", task.TriggerType, "order_id", task.OrderID, "item_id", task.ItemID)
+		c.logReviewGiftNoRule(ctx, task)
 		c.audit.skipped(ctx, task, "未匹配到启用的商品规则或已确认的账号通用规则")
 		return false, nil
 	}
+	// loginBefore 是执行规则前的登录态指纹，仅在平台阻断时用于判断账号后来是否重新登录。
+	loginBefore := c.taskRunner.loginCredentialFingerprint(ctx, task.AccountID)
 	// firstErr 用于本次流程后续判断的firstErr
 	var firstErr error
 	// rule 表示当前遍历过程中的规则
@@ -422,6 +442,9 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 			// prepErr 用于本次流程后续判断的prepErr
 			var prepErr *preparationError
 			if errors.As(err, &prepErr) && !isDeferredReplay(task) {
+				// 前置失败会转为延期任务并向调用方返回成功，风控、登录失效与 Token 耗尽必须在此登记，
+				// 否则同一账号的其余扫描任务会继续请求平台；其他错误原样返回，由调用方自行判断。
+				c.taskRunner.noteDeferredPlatformBlock(ctx, task.AccountID, loginBefore, err)
 				// dueAt 用于本次流程后续判断的dueAt
 				dueAt := time.Now().UTC().Add(time.Minute).Unix()
 				if // deferErr 用于本次流程后续判断的deferErr

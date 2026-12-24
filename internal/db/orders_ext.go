@@ -148,32 +148,6 @@ func (o *Orders) ListForUser(ctx context.Context, f OrderListFilter) ([]OrderRow
 	return out, total, rows.Err()
 }
 
-// normalizedStatusCandidates 封装normalized状态Candidates业务协调。
-func normalizedStatusCandidates(status string) []string {
-	status = strings.TrimSpace(status)
-	if status == "" || status == "all" {
-		return nil
-	}
-	switch NormalizeOrderStatus(status) {
-	case "processing":
-		return []string{"processing", "1"}
-	case "pending_ship":
-		return append([]string(nil), pendingShipStatuses...)
-	case "shipped":
-		return []string{"shipped", "3"}
-	case "completed":
-		return []string{"completed", "4"}
-	case "refunding":
-		return []string{"refunding", "5", "7", "8", "9", "10", "11"}
-	case "cancelled":
-		return []string{"cancelled", "6", "12"}
-	case "unknown":
-		return []string{status}
-	default:
-		return []string{status}
-	}
-}
-
 // ByCookie 取某账号的订单（limit 上限）。
 func (o *Orders) ByCookie(ctx context.Context, cookieID string, limit int) ([]OrderRow, error) {
 	if limit <= 0 {
@@ -439,18 +413,19 @@ func scanOrderRows(rows *sql.Rows, cookieID string) ([]OrderRow, error) {
 	return out, rows.Err()
 }
 
-// SoftDeleteMissingForCookie 将本次完整卖家订单同步中未出现的本地订单逻辑删除。
+// SoftDeleteMissingForCookie 将本次完整卖家订单同步中未出现、且下单时间在 [createdSince, createdBefore) 内的本地订单逻辑删除。
+// createdBefore 应取同步开始时刻：分页读取期间新到的订单不在本次快照里，不能当成平台已删除。
 // activeIDs 为空表示线上已确认没有任何卖家订单；调用方必须确保同步完整成功后再调用。
 // SoftDeleteMissingForCookie 封装SoftDeleteMissingFor登录凭证业务协调。
-func (o *Orders) SoftDeleteMissingForCookie(ctx context.Context, cookieID string, activeIDs map[string]struct{}) (int, error) {
+func (o *Orders) SoftDeleteMissingForCookie(ctx context.Context, cookieID string, activeIDs map[string]struct{}, createdSince, createdBefore time.Time) (int, error) {
 	if strings.TrimSpace(cookieID) == "" {
 		return 0, errors.New("cookie_id 不能为空")
 	}
-	// args 保存批量 UPDATE 的参数，首个参数是账号 ID。
-	args := []any{cookieID}
+	// args 保存批量 UPDATE 的参数：账号 ID 与清理范围的起止下单时间（UTC 数据库文本）。
+	args := []any{cookieID, createdSince.UTC().Format(time.DateTime), createdBefore.UTC().Format(time.DateTime)}
 	// query 保存批量逻辑删除 SQL。
 	query := `UPDATE orders SET deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
-		WHERE cookie_id=? AND deleted_at IS NULL`
+		WHERE cookie_id=? AND deleted_at IS NULL AND created_at>=? AND created_at<?`
 	if len(activeIDs) > 0 {
 		// activeOrderIDs 按稳定顺序保存线上仍存在的订单 ID，便于日志和测试复现。
 		activeOrderIDs := make([]string, 0, len(activeIDs))
@@ -697,7 +672,7 @@ func (c *Cards) Update(ctx context.Context, cf *CardFull) error {
 // 防止旧快照把已发出的卡密写回库存造成重复发货。
 func (c *Cards) UpdateIfDataUnchanged(ctx context.Context, cf *CardFull, expectedData string) (bool, error) {
 	// guard 保存附加在 WHERE 中的库存快照比较条件，NULL 与空库存视为相同。
-	guard := " AND type='data' AND COALESCE(data_content,'')=?"
+	guard := " AND type='data' AND " + c.exactText("COALESCE(data_content,'')")
 	return c.updateCard(ctx, cf, guard, expectedData)
 }
 

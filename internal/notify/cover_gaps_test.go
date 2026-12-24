@@ -317,8 +317,8 @@ func serveScriptedSMTP(t *testing.T, script smtpScript) string {
 	return listener.Addr().String()
 }
 
-// TestSendPublicSMTPProtocolFailures 逐阶段覆盖 SMTP 会话失败：问候、STARTTLS、认证、发件人、收件人、DATA、正文提交与退出。
-func TestSendPublicSMTPProtocolFailures(t *testing.T) {
+// TestSendGuardedSMTPProtocolFailures 逐阶段覆盖 SMTP 会话失败：问候、STARTTLS、认证、发件人、收件人、DATA、正文提交与退出。
+func TestSendGuardedSMTPProtocolFailures(t *testing.T) {
 	// ctx 是本地调用上下文。
 	ctx := context.Background()
 	// auth 是允许在回环地址上明文使用的标准认证器。
@@ -337,25 +337,29 @@ func TestSendPublicSMTPProtocolFailures(t *testing.T) {
 		{"rcpt", smtpScript{replies: map[string]string{"RCPT": "550 no\r\n"}}, smtpTransportOptions{}, nil},
 		{"data", smtpScript{replies: map[string]string{"DATA": "554 no\r\n"}}, smtpTransportOptions{}, nil},
 		{"dataend", smtpScript{replies: map[string]string{"DATAEND": "554 rejected\r\n"}}, smtpTransportOptions{}, nil},
-		{"quit", smtpScript{replies: map[string]string{"QUIT": "421 bye\r\n"}}, smtpTransportOptions{}, nil},
 	}
 	// tc 是当前失败阶段。
 	for _, tc := range cases {
 		// addr 是本阶段脚本服务地址。
 		addr := serveScriptedSMTP(t, tc.script)
 		// err 保存被测调用返回的错误，用于断言失败路径或成功路径是否符合预期。
-		if err := sendPublicSMTP(ctx, addr, "127.0.0.1", tc.auth, "a@e.com", "b@e.com", []byte("hi"), tc.options); err == nil {
+		if err := sendGuardedSMTP(ctx, addr, "127.0.0.1", tc.auth, "a@e.com", "b@e.com", []byte("hi"), tc.options); err == nil {
 			t.Fatalf("%s 阶段必须失败", tc.name)
 		}
+	}
+	// quitAddr 是接收邮件后在 QUIT 阶段报错的服务；邮件已投递，不能返回失败引发重复发信。
+	quitAddr := serveScriptedSMTP(t, smtpScript{replies: map[string]string{"QUIT": "421 bye\r\n"}})
+	if err := sendGuardedSMTP(ctx, quitAddr, "127.0.0.1", nil, "a@e.com", "b@e.com", []byte("hi"), smtpTransportOptions{}); err != nil { // err 应为空。
+		t.Fatalf("邮件已接收时不应报错: %v", err)
 	}
 	// 隐式 TLS：服务器返回明文问候导致握手失败。
 	addr := serveScriptedSMTP(t, smtpScript{})
 	// err 保存被测调用返回的错误，用于断言失败路径或成功路径是否符合预期。
-	if err := sendPublicSMTP(ctx, addr, "127.0.0.1", nil, "a@e.com", "b@e.com", []byte("hi"), smtpTransportOptions{UseImplicitTLS: true}); err == nil || !strings.Contains(err.Error(), "SSL 握手失败") {
+	if err := sendGuardedSMTP(ctx, addr, "127.0.0.1", nil, "a@e.com", "b@e.com", []byte("hi"), smtpTransportOptions{UseImplicitTLS: true}); err == nil || !strings.Contains(err.Error(), "SSL 握手失败") {
 		t.Fatalf("err=%v", err)
 	}
 	// 非法地址：缺少端口。
-	if err := sendPublicSMTP(ctx, "noport", "x", nil, "a@e.com", "b@e.com", nil); err == nil {
+	if err := sendGuardedSMTP(ctx, "noport", "x", nil, "a@e.com", "b@e.com", nil); err == nil {
 		t.Fatal("缺少端口必须失败")
 	}
 }

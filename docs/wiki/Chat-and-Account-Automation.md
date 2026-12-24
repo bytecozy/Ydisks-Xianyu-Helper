@@ -4,7 +4,13 @@
 
 ## Online chat
 
+To install a Home Screen app, open the management console over HTTPS in a supported mobile browser and choose **Install app** or **Add to Home Screen**. The icon launches Chat in a standalone window where supported. Sign in as usual if prompted.
+
 Open Chat to see an account tab at the top. Each account has an isolated conversation list and message state. The lower area uses a standard two-column layout: conversations on the left and the current message window on the right.
+
+The **All Accounts** tab combines the local conversation caches of all accounts authorized to the current user, including disabled accounts. Each row identifies its account. Conversations sort by most recent activity, with stable account/conversation tie-breakers; identical conversation IDs from different accounts remain separate. Selection, unread receipts and sends always use the conversation's actual account. Disabled accounts remain read-only until enabled and connected.
+
+In All Accounts, loading more contacts reads one account's next local cache page per click and never refreshes Xianyu accounts in a batch. For a platform refresh, switch to the relevant individual account tab. Live events update the combined list without changing the selected conversation.
 
 Chat supports:
 
@@ -22,6 +28,14 @@ Chat supports:
 - The search box ("搜索用户、商品或消息") finds users, items or message text, and a toggle switches between all conversations and unread only; paste or choose images to send (up to 10 MB).
 - During contact refresh, conversations whose pair does not include this account’s platform user ID are not written to this shop, and any existing same-`chat_id` dirty row under this shop is soft-hidden (so another managed shop’s customer threads are not imported into the current tab).
 - Live messages and history pulls block the dirty pattern where a shop rewrites a sibling’s customer thread as “peer = sibling shop”. Normal customer chats on the owning shop, and mutual buy/sell (peer is the other managed shop), are unaffected.
+
+### Item card and order summary
+
+The top of a conversation shows the linked item card (image, title, listed price) and an order summary: order status, amount paid, quantity and specification. The listed price and the amount paid are shown separately. "订单详情" expands the order number, item, order and payment times, and the synced receiver name, phone and address; phone and address stay collapsed until you reveal them.
+
+- Orders are matched by the current seller account and the other party; orders whose recorded conversation or item matches come first. When a buyer has several orders you can switch between them, and their amounts and quantities are never combined.
+- Only data already synced locally is shown; no extra Xianyu request is made. Unsynced fields show "待同步", a missing quantity shows "未知", and the quantity never defaults to 1.
+- A buyer's refund request is highlighted. If the order was delivered by an API card with a refund API, the notice shows the refund API result (refundable, not refundable, cannot decide) and the message it returned. The "去鱼小铺退货" button appears only for a clear refundable answer and opens the order in Yu Xiaopu, where the seller completes the refund by hand. The refund message carries no order number, so the notice always shows it; results are matched to the refund message that triggered the call, falling back to callback time, and an older refund message never borrows a newer result. A refund message shows up in an open chat as soon as it arrives.
 
 ### Official-message recognition
 
@@ -43,7 +57,7 @@ If a nickname or avatar is missing, click refresh in the conversation list. The 
 Go to Account Management → Automatic Reviews and Daily Refresh. This is an account-level switch, not separate copy per buyer:
 
 1. Enable Automatic Reviews (the dialog is titled "账号自动任务").
-2. Enter one uniform positive-review message, up to 500 characters (the default text is "不错的买家，交易愉快"; it cannot be saved with an empty message while enabled).
+2. Enter one uniform positive-review message, up to 500 characters (the default text is "不错的买家，交易愉快"; it cannot be saved with an empty message while enabled). Save results appear above the Save button, the buttons stay disabled until the settings have loaded, and when daily polishing is off an empty run time is saved as `03:00`.
 3. After saving, the backend continuously scans pending-review orders.
 4. Each order is processed idempotently by transaction order ID; handled orders are not reviewed twice.
 5. Each scan (including "Review Now") reviews at most 10 orders per account, one platform request per order with background pacing; the rest wait for the next scan. Automatic reviews run in their own loop, so a long review backlog never delays review gifts, delayed card or template actions, or review requests.
@@ -98,7 +112,7 @@ The "review request" rule is scanned once a minute. Each account sends at most 2
 
 Each message can be enabled separately and at least one must be on. Enabling only the lead-in behaves exactly like earlier versions, so existing rules need no change. Consecutive messages wait a random "min–max seconds" (default 5–10, at most 600); the first message is sent as soon as the order is due.
 
-**Timing basis** is either "after shipment" (default) or "after the buyer confirms receipt", which uses the recorded confirmation time; orders not yet confirmed are not requested. The first-wait hours, repeat interval, maximum attempts and lookback window apply to both bases.
+**Timing basis** is either "after shipment" (default) or "after the buyer confirms receipt", which uses the recorded confirmation time; orders not yet confirmed are not requested. The first-wait hours, repeat interval, maximum attempts and lookback window apply to both bases. A lookback window that is not longer than the first wait is treated as the first wait plus 24 hours.
 
 The first-wait hours can be **0**, which sends on the next scan (about one minute) after the timing start. With "after shipment" and a lead-in such as "Your order has been delivered, please confirm receipt when convenient", this works as an automatic "please confirm receipt" reminder right after automatic delivery. It is an ordinary chat message, not the platform's own receipt-reminder button, and it still stops once the buyer reviews or the maximum number of reminders is reached.
 

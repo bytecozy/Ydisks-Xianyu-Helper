@@ -1,6 +1,9 @@
 package orders
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Repository 定义订单用例所需的持久化、凭证锁和平台运行视图能力。
 // 实现由基础设施适配器提供，本包不依赖数据库、HTTP 或 Server。
@@ -31,8 +34,8 @@ type Repository interface {
 	LoadCookiePlatformDetail(ctx context.Context, cookieID string) (*PlatformRuntimeData, error)
 	// UpdateRenewalCookie 更新账号续期 Cookie 和 metadata。
 	UpdateRenewalCookie(ctx context.Context, cookieID, value, metadata string, at int64) error
-	// SoftDeleteMissingOrders 删除账号下远端已不存在的订单。
-	SoftDeleteMissingOrders(ctx context.Context, cookieID string, activeIDs map[string]struct{}) (int, error)
+	// SoftDeleteMissingOrders 删除账号下远端已不存在、且下单时间在 [createdSince, createdBefore) 内的订单。
+	SoftDeleteMissingOrders(ctx context.Context, cookieID string, activeIDs map[string]struct{}, createdSince, createdBefore time.Time) (int, error)
 	// ListOrdersByCookieCursor 使用复合游标读取账号订单，避免大 OFFSET 扫描。
 	ListOrdersByCookieCursor(ctx context.Context, cookieID string, limit int, afterCreatedAt, afterOrderID string) ([]OrderRow, error)
 }

@@ -167,8 +167,8 @@ func (n *Notifier) sendFeishuApp(cfg map[string]any, message string) error {
 // ---- Bark ----
 // sendBark 封装sendBark业务协调。
 func (n *Notifier) sendBark(cfg map[string]any, message string) error {
-	// server 用于本次流程后续判断的server
-	server := strings.TrimRight(strOr(cfg, "server_url", "https://api.day.app"), "/")
+	// server 是 Bark 服务端根地址；该项选填，缺失、空串或纯空白都回退到官方服务。
+	server := strings.TrimRight(fallback(strings.TrimSpace(strOr(cfg, "server_url", "")), "https://api.day.app"), "/")
 	// deviceKey 用于本次流程后续判断的deviceKey
 	deviceKey := strOr(cfg, "device_key", "")
 	if deviceKey == "" {
@@ -348,17 +348,33 @@ func (n *Notifier) sendEmailWithUser(cfg map[string]any, message string, channel
 	addr := server + ":" + port
 	// auth 在单次 SMTP 会话内协商认证机制，保留 TLS 与服务器身份校验。
 	auth := newSMTPAuth(user, pass, server)
-	// msg 用于本次流程后续判断的msg
+	// messageToken、err 保存 Message-ID 的随机部分和生成错误。
+	messageToken, err := notificationWorkerToken()
+	if err != nil {
+		return fmt.Errorf("生成邮件标识失败: %w", err)
+	}
+	// domain 是发件地址的域名部分，用于构造全局唯一的 Message-ID。
+	domain := from.Address[strings.LastIndex(from.Address, "@")+1:]
+	// 非 ASCII（国际化）域名不能直接写入 Message-ID，改用固定的 ASCII 域名。
+	for _, r := range domain {
+		if r > 127 {
+			domain = "xianyu-helper.invalid"
+			break
+		}
+	}
+	// msg 是完整的 RFC 5322 邮件内容。
 	msg := strings.Join([]string{
 		"From: " + fromHeader,
 		"To: " + toHeader,
+		"Date: " + time.Now().Format(time.RFC1123Z),
+		"Message-ID: <" + messageToken + "@" + domain + ">",
 		"Subject: =?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte("闲鱼自动发货通知")) + "?=",
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=UTF-8",
 		"",
 		message,
 	}, "\r\n")
-	return sendPublicSMTP(ctx, addr, server, auth, from.Address, recipient.Address, []byte(msg), smtpTransportOptions{
+	return sendGuardedSMTP(ctx, addr, server, auth, from.Address, recipient.Address, []byte(msg), smtpTransportOptions{
 		UseSTARTTLS:    useTLS && !useSSL,
 		UseImplicitTLS: useSSL,
 	})
@@ -370,8 +386,8 @@ type smtpTransportOptions struct {
 	UseImplicitTLS bool
 }
 
-// sendPublicSMTP 封装sendPublicSMTP业务协调。
-func sendPublicSMTP(ctx context.Context, addr, server string, auth smtp.Auth, from, to string, message []byte, options ...smtpTransportOptions) error {
+// sendGuardedSMTP 通过受统一出站策略约束的连接完成一次 SMTP 投递；ctx 限制连接与会话时长，错误不包含认证信息。
+func sendGuardedSMTP(ctx context.Context, addr, server string, auth smtp.Auth, from, to string, message []byte, options ...smtpTransportOptions) error {
 	// rawPort、err 用于本次流程后续判断的原始Port、err
 	_, rawPort, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -383,7 +399,7 @@ func sendPublicSMTP(ctx context.Context, addr, server string, auth smtp.Auth, fr
 		return fmt.Errorf("SMTP 端口无效")
 	}
 	// conn、err 用于本次流程后续判断的conn、err
-	conn, err := dialPublicSMTP(ctx, "tcp", addr, 10*time.Second)
+	conn, err := dialSMTP(ctx, "tcp", addr, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("连接 SMTP 服务器失败: %w", err)
 	}
@@ -447,7 +463,9 @@ func sendPublicSMTP(ctx context.Context, addr, server string, auth smtp.Auth, fr
 	err := w.Close(); err != nil {
 		return err
 	}
-	return client.Quit()
+	// 服务器确认 DATA 后邮件已经投递，告别失败不能再当成发送失败，否则重试会重复发信。
+	_ = client.Quit()
+	return nil
 }
 
 // parseConfigBool 封装parse配置Bool业务协调。

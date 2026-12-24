@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 
@@ -62,8 +63,10 @@ func (r *ItemBatchRepository) CreateBatch(ctx context.Context, batch itemapp.Bat
 		if specsErr != nil {
 			return specsErr
 		}
+		// raw 是要落库的原始行副本；模板发布行的目标分组以 item_group_id 并入，worker 读回明细时据此还原归组目标。
+		raw := withItemGroupID(row.Raw, row.ItemGroupID)
 		// rawJSON 和 rawErr 分别保存原始行 JSON 与序列化错误。
-		rawJSON, rawErr := json.Marshal(row.Raw)
+		rawJSON, rawErr := json.Marshal(raw)
 		if rawErr != nil {
 			return rawErr
 		}
@@ -359,12 +362,12 @@ func (r *ItemBatchRepository) FinalizeCanceled(ctx context.Context, batchID, wor
 }
 
 // FinalizeInterrupted 收口被取消或租约中断的批次。
-func (r *ItemBatchRepository) FinalizeInterrupted(ctx context.Context, batchID, workerToken, message string) (string, bool, error) {
+func (r *ItemBatchRepository) FinalizeInterrupted(ctx context.Context, batchID, workerToken, message, failureKind string) (string, bool, error) {
 	// err 表示适配器依赖校验错误。
 	if err := r.validate(); err != nil {
 		return "", false, err
 	}
-	return r.store.PublishBatches.FinalizeInterrupted(ctx, batchID, workerToken, message)
+	return r.store.PublishBatches.FinalizeInterrupted(ctx, batchID, workerToken, message, failureKind)
 }
 
 // DeleteUpload 删除批次上传目录并清除数据库中的目录记录。
@@ -386,6 +389,77 @@ func (r *ItemBatchRepository) DeleteUpload(ctx context.Context, batchID, uploadD
 	return clearErr
 }
 
+// AssignItemGroup 把发布成功的新商品写入目标分组；分组已被删除时返回错误，
+// 由本地收口按后置错误处理并提示人工核对，不静默跳过归组。
+func (r *ItemBatchRepository) AssignItemGroup(ctx context.Context, userID int64, cookieID, itemID, groupID string) error {
+	// err 表示适配器依赖校验错误。
+	if err := r.validate(); err != nil {
+		return err
+	}
+	if r.store.ItemGroups == nil {
+		return errors.New("商品分组数据库适配器未初始化")
+	}
+	return r.store.ItemGroups.AssignItem(ctx, userID, cookieID, itemID, groupID)
+}
+
+// ItemGroupAssignmentState 判断重试时的归组状态；商品已归入任意分组时两个结果均为 false。
+func (r *ItemBatchRepository) ItemGroupAssignmentState(ctx context.Context, userID int64, cookieID, itemID, groupID string) (pending, missing bool, err error) {
+	// err 表示适配器依赖校验错误。
+	if err := r.validate(); err != nil {
+		return false, false, err
+	}
+	if r.store.ItemGroups == nil {
+		return false, false, errors.New("商品分组数据库适配器未初始化")
+	}
+	// groups、err 是该用户的全部分组及成员，仅读取本地数据库。
+	groups, err := r.store.ItemGroups.List(ctx, userID)
+	if err != nil {
+		return false, false, err
+	}
+	// exists 表示目标分组是否仍存在。
+	exists := false
+	// group 是当前遍历的分组。
+	for _, group := range groups {
+		exists = exists || group.ID == groupID
+		// member 是当前分组的一个成员商品。
+		for _, member := range group.Items {
+			if member.CookieID == cookieID && member.ItemID == itemID {
+				return false, false, nil
+			}
+		}
+	}
+	return exists, !exists, nil
+}
+
+// DropItemGroupTarget 从该行远端检查点移除目标分组，其余检查点内容保持不变；租约失效时返回错误。
+func (r *ItemBatchRepository) DropItemGroupTarget(ctx context.Context, row itemapp.BatchRow, workerToken string) error {
+	// err 表示适配器依赖校验错误。
+	if err := r.validate(); err != nil {
+		return err
+	}
+	// raw 是现有检查点字段表。
+	raw := map[string]any{}
+	// err 表示检查点解析错误。
+	if err := json.Unmarshal([]byte(row.RawJSON), &raw); err != nil {
+		return fmt.Errorf("解析远端发布检查点: %w", err)
+	}
+	delete(raw, "item_group_id")
+	// rawJSON、err 是移除目标分组后的检查点文本。
+	rawJSON, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	// saved、err 是检查点写回结果。
+	saved, err := r.store.PublishBatches.SaveClaimedRemoteResult(ctx, row.ID, workerToken, row.ItemID, row.ItemURL, string(rawJSON))
+	if err != nil {
+		return err
+	}
+	if !saved {
+		return itemapp.ErrBatchLeaseLost
+	}
+	return nil
+}
+
 // validate 检查批量发布数据库适配器的必需依赖。
 func (r *ItemBatchRepository) validate() error {
 	if r == nil || r.store == nil || r.store.PublishBatches == nil {
@@ -394,10 +468,45 @@ func (r *ItemBatchRepository) validate() error {
 	return nil
 }
 
+// withItemGroupID 返回并入目标分组标识的 raw_json 字段副本，不改动调用方持有的原始值；分组为空时原样返回。
+// raw_json 在远端检查点时会改写为平台结果，写入方必须经此保留分组，否则重试时无法归组。
+func withItemGroupID(raw map[string]any, groupID string) map[string]any {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return raw
+	}
+	// merged 是并入分组标识的字段副本。
+	merged := make(map[string]any, len(raw)+1)
+	// key、value 是原字段名与字段值。
+	for key, value := range raw {
+		merged[key] = value
+	}
+	merged["item_group_id"] = groupID
+	return merged
+}
+
+// itemGroupIDFromRawJSON 从批次明细 raw_json 还原模板发布行的目标分组标识；
+// 解析失败或字段缺失时返回空串（不分组），与表格导入行的历史数据兼容。
+func itemGroupIDFromRawJSON(rawJSON string) string {
+	// raw 保存 raw_json 的字段表；成功落库后它只含平台结果，其中没有该字段。
+	var raw map[string]any
+	// err 表示 raw_json 解析错误，损坏时按不分组处理，不阻断批次读取。
+	if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
+		return ""
+	}
+	// groupID、ok 保存 item_group_id 的字符串值及类型是否相符。
+	groupID, ok := raw["item_group_id"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(groupID)
+}
+
 // batchRowApplicationModel 将数据库明细完整转换为应用层批量明细。
 func batchRowApplicationModel(row db.ItemPublishBatchRow) itemapp.BatchRow {
 	return itemapp.BatchRow{
-		ID: row.ID, BatchID: row.BatchID, RowNo: row.RowNo, CookieID: row.CookieID,
+		ItemGroupID: itemGroupIDFromRawJSON(row.RawJSON),
+		ID:          row.ID, BatchID: row.BatchID, RowNo: row.RowNo, CookieID: row.CookieID,
 		Title: row.Title, Description: row.Description, Price: row.Price, OriginalPrice: row.OriginalPrice,
 		Quantity: row.Quantity, PostageMode: row.PostageMode, Postage: row.Postage,
 		ImagesJSON: row.ImagesJSON, CategoryJSON: row.CategoryJSON, AutomationJSON: row.AutomationJSON, SpecsJSON: row.SpecsJSON,

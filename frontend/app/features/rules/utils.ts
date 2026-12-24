@@ -106,7 +106,7 @@ export const reviewWaitHours = (raw: unknown) => {
 };
 
 // reviewLookbackHours 返回求评价规则实际生效的回溯窗口小时数，口径与后端 effectiveLookbackHours 一致：
-// 未显式配置时为「走完全部求评流程所需时长 + 24 小时」，显式值不得小于首次等待时长。
+// 未显式配置时为「走完全部求评流程所需时长 + 24 小时」，显式值不大于首次等待时长时按首次等待时长加 24 小时计算。
 export const reviewLookbackHours = (raw?: string) => {
   // current 是求评价配置的已有字段。
   const current = parseJSONObject(raw);
@@ -119,7 +119,7 @@ export const reviewLookbackHours = (raw?: string) => {
   // explicit 是用户显式配置的回溯窗口小时数，非正值视为未配置。
   const explicit = Number(current.max_lookback_hours);
   if (!(explicit > 0)) return afterShipped + (attempts - 1) * repeat + 24;
-  return Math.max(explicit, afterShipped);
+  return explicit > afterShipped ? explicit : afterShipped + 24;
 };
 
 // buildReviewConfig 规范化求评价规则的时间参数，并应用编辑器的局部修改。
@@ -130,12 +130,16 @@ export const buildReviewConfig = (raw?: string, patch: Record<string, number | s
   const lookback = Number(current.max_lookback_hours) > 0 ? { max_lookback_hours: Number(current.max_lookback_hours) } : {};
   // basis 是首次等待的计时起点：completed 为买家确认收货，其余按发货计时（缺省，兼容历史规则）。
   const basis = current.basis === 'completed' ? { basis: 'completed' } : {};
+  // dailyOnce 保留“同一买家每天只发一次”开关，未开启时不写入。
+  const dailyOnce = current.buyer_daily_once === true ? { buyer_daily_once: true } : {};
   return JSON.stringify({
     after_shipped_hours: reviewWaitHours(current.after_shipped_hours),
     repeat_interval_hours: Number(current.repeat_interval_hours || 24),
     max_attempts: Number(current.max_attempts || 1),
     ...lookback,
     ...basis,
+    ...dailyOnce,
+    ...(current.product_match_mode === 'name' ? { product_match_mode: 'name', product_name: current.product_name, product_spec: current.product_spec } : {}),
     ...patch,
   });
 };
@@ -258,13 +262,24 @@ export const accountLabel = (account?: AccountDetail) => account?.nickname || ac
 // boolFlag 兼容后端可能返回的布尔、数字和字符串标志值。
 export const boolFlag = (value: unknown): boolean => value === true || value === 1 || value === '1';
 
+/** productMatchConfig 只保留规则 JSON 中的商品名称匹配条件，切换触发类型时使用；丢掉条件会让规则扩大到全部商品。 */
+export const productMatchConfig = (raw: string | undefined): string => {
+  // current 是切换前的规则配置。
+  const current = parseJSONObject(raw);
+  return JSON.stringify(current.product_match_mode === 'name' ? { product_match_mode: 'name', product_name: current.product_name, product_spec: current.product_spec } : {});
+};
+
 /** withAllItemsConfirmation 将用户对全部商品发货的确认写入规则 JSON，保留其他配置；raw 为旧配置，confirmed 为明确勾选状态。 */
 export const withAllItemsConfirmation = (raw: string | undefined, confirmed: boolean): string =>
   JSON.stringify({ ...parseJSONObject(raw), allow_all_items: confirmed });
 
+/** withBuyerDailyOnce 写入或清除“同一买家每天只发一次”开关并保留其他配置；raw 为旧配置，enabled 为勾选状态。 */
+export const withBuyerDailyOnce = (raw: string | undefined, enabled: boolean): string =>
+  JSON.stringify({ ...parseJSONObject(raw), buyer_daily_once: enabled || undefined });
+
 /** needsAllItemsConfirmation 判断 rule 是否为尚未确认的账号级付款发货规则，用于列表提示和避免误认已启用。 */
 export const needsAllItemsConfirmation = (rule: Partial<ShippingRule>): boolean =>
-  (rule.trigger_type || 'order_paid') === 'order_paid' && !rule.item_id && parseJSONObject(rule.config_json).allow_all_items !== true;
+  (rule.trigger_type || 'order_paid') === 'order_paid' && !rule.item_id && parseJSONObject(rule.config_json).product_match_mode !== 'name' && parseJSONObject(rule.config_json).allow_all_items !== true;
 
 // variantPatchForCreatedCard 生成把新建卡密回填到发货规格的字段补丁；variableKey 非空时回填模板变量绑定，否则回填卡密库存。
 export const variantPatchForCreatedCard = (variant: ShippingVariant, cardId: number, variableKey?: string): Partial<ShippingVariant> => {

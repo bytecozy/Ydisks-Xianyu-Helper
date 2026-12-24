@@ -9,7 +9,8 @@ import (
 	"time"
 )
 
-// agentTokenScope 是 Agent 访问令牌加密时使用的用途域，owner 固定为账号标识，防止密文被挪用到其他字段或账号。
+// agentTokenScope 是 Agent 访问令牌加密时使用的用途域，账号级配置 owner 为账号标识、
+// 商品分组配置 owner 为分组标识，防止密文被挪用到其他字段、账号或分组。
 const agentTokenScope = "agent-reply-token"
 
 // 以下常量是 Agent 访问令牌写入命令，与系统敏感设置的 retain/replace/clear 三态保持一致。
@@ -81,6 +82,8 @@ type AgentReplyWrite struct {
 
 // AgentReplyRuntime 是仅供引擎和测试连接使用的运行时配置，携带已解密令牌，不得序列化到 HTTP 响应或日志。
 type AgentReplyRuntime struct {
+	// SessionScope 仅供个人 Agent 隔离外部平台会话；账号和分组历史配置为空，保持原有会话行为。
+	SessionScope string
 	// Enabled 表示是否启用 Agent 回复。
 	Enabled bool
 	// EndpointURL 是外部 Agent 地址。

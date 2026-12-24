@@ -15,7 +15,7 @@
 [Docker 部署](#docker-部署) · [开发指南](#开发指南) · [贡献指南](CONTRIBUTING.md) ·
 [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [开源协议](#开源协议)
 
-操作手册见 [在线使用手册](https://xianyu.ydisks.com/manual/)（源文件为仓库内的 [Wiki 文档](docs/wiki/Home.zh-CN.md)）：包含数据库选择、账号接入、
+操作手册见仓库内的 [Wiki 文档](docs/wiki/Home.zh-CN.md)：包含数据库选择、账号接入、
 在线聊天、账号自动任务、批量铺货、自动化发货、AI、通知和运维流程。第一次使用请先看[新手入门](docs/wiki/新手入门.zh-CN.md)（傻瓜式分步手册）。
 
 > [!IMPORTANT]
@@ -76,13 +76,14 @@ Ydisks 支持管理渠道、推广账号、原始链接、推广短链与域名�
 | 即时消息 | 按账号隔离的在线聊天、会话列表与历史消息、闲鱼表情、文本/图片收发、官方系统消息识别、关键词回复（多表达式、包含/正则匹配、多商品范围）、默认回复及仅回复一次；商品首次回复可在买家首次咨询所选商品时自动发送一条预设文字（可附图片） |
 | 自动化中心 | 拍下未付款自动改价、付款后自动发货、分阶段砍价免拼、评价后赠品、超时未评价提醒、失败任务恢复、人工处理通知与幂等检查点 |
 | 账号自动任务 | 基于本地记录的买家确认收货事实执行自动评价与每单一次的自动求小红花、按北京时间每日擦亮、手动立即执行、执行记录与幂等保护 |
-| 卡密库存 | 文本、批量卡密、图片和 API 四种交付类型，库存追加、批量导入、规格与延迟发送 |
+| 卡密库存 | 文本、批量卡密、图片和 API 四种交付类型，库存追加、批量导入、规格与延迟发送，售出记录、手动标记已售与成本修正 |
 | 商品管理 | 账号级“售出后自动上架”（仅限网页端可编辑类目，鱼小铺用户请勿开启）、商品库存调整（单规格/多规格，库存变化时拒绝覆盖）、商品同步、手工关联、单商品单规格/多规格发布、规格图片与商品图片排序、CSV/XLSX/TSV 与可选 ZIP 批量铺货、关键词获取默认类目、逐行类目优先、自动识别与“电子资料”最终兜底、任务恢复与结果导出；列表同步依据 `detailParams.isSKU` 判断多规格，字段缺失或为 `false` 均按非多规格处理，不再访问详情页 |
 | 发货模板 | 多条顺序消息、订单/买家/卡密/自定义变量和可复用的自动化发货内容 |
 | 资源库 | 可复用的图片库与商品模板，一次发布到多个账号；模板支持从 Excel 导入（单次最多 300 行），批量铺货表格可引用共享发货模板并逐行填写变量 |
 | 订单管理 | 订单同步、编辑、未付款订单改价、平台发货、补发卡密、仅确认发货及异常状态处理 |
 | AI 回复 | OpenAI 兼容或 Anthropic API、可选买家图片识别（全场景客服模式）、模型发现、完整连接链路测试、“仅砍价”与“全场景客服”模式、商品级启停与专属资料、自定义提示词、议价轮次和让价范围控制，可选向 AI 提供买家本地订单阶段 |
 | Agent 回复 | 把未命中关键词的买家消息转发给你自己的外部 HTTP Agent（协议 v1、可选 Bearer Token、支持轮询长耗时回复）并发送其文字/图片回复，可选携带买家订单阶段；Agent 不处理时回落到 AI 与默认回复；协议可选，除 v1 外可对接 Dify（云端或自建）与 FastGPT 工作流 Agent（域名自定义，会话记忆由平台维护），或直接调用 OpenAI 兼容、Anthropic 大模型接口（单次请求、附带买家图片）；买家分段发送的消息按可配置的等待时间合并成一次请求 |
+| 商品分组 | 按分组给商品配置独立的 Agent 回复，支持批量归组与模板发布后自动归组；未分组或分组未配置时使用账号级 Agent |
 | 人工介入暂停 | 你在闲鱼 App/网页版或本系统聊天页亲自回复买家后，该会话在设定时间内暂停自动回复（只暂停 AI 或全部）；关键词规则可在买家要求转人工时通知你 |
 | 销售统计 | 按时间范围统计营收，与数据看板互补 |
 | 浅色/深色主题 | 跟随系统、浅色、深色三种主题，可在侧边栏或移动端“更多”抽屉切换并按浏览器记忆；品牌蓝保持不变，深色大面积背景为纯灰 |
@@ -355,6 +356,7 @@ DATABASE_URL > -db-url > -db
 | `XIANYU_DATA_KEY` | 空 | 敏感字段加密主密钥；生产环境必须固定并备份 |
 | `XIANYU_ADMIN_PASSWORD` | 空 | Docker Compose 非交互初始化或重置管理员时使用；源码和桌面端可通过首次打开页面设置密码 |
 | `XIANYU_PUBLIC_URL` | 空 | 新消息通知中“打开网页查看”链接使用的对外访问地址，例如 `https://xianyu.example.com`；为空时通知不附加会话链接 |
+| `XIANYU_TRUSTED_PROXIES` | 空 | 可信反向代理的 IP 或 CIDR（逗号分隔），用于登录限流识别真实来源；为空时不读取 `X-Forwarded-For` |
 | `XIANYU_UPLOAD_DIR` | `data/uploads` | 批量铺货上传文件与临时资源目录 |
 | `LOG_LEVEL` | 系统设置或 `info` | `debug`、`info`、`warn`、`error` |
 | `LOG_FORMAT` | 系统设置或 `text` | `text` 或 `json` |
@@ -627,6 +629,7 @@ services:
 .
 ├── cmd/
 │   ├── server/           # 主服务与管理员初始化入口
+│   ├── ydxianyu-cli/     # 面向 AI Agent 与运维脚本的命令行客户端
 │   ├── browser-install/   # Playwright Chromium 安装辅助程序
 │   ├── tray/              # Windows 托盘/macOS 菜单栏控制器
 │   ├── init-admin/       # 交互式管理员初始化工具
@@ -635,6 +638,18 @@ services:
 ├── internal/
 │   ├── account/          # 多账号监督与生命周期
 │   ├── agentclient/      # 外部 Agent 回复的 HTTP 连接协议（v1）
+│   ├── agentevent/       # 推送给外部 Agent 的签名事件协议
+│   ├── agentplatform/    # Dify 与 FastGPT 协议
+│   ├── chat/             # 聊天载荷展示字段归一
+│   ├── feishu/           # 飞书扫码注册与消息发送
+│   ├── httpapi/          # HTTP 共享响应契约
+│   ├── keywordmatch/     # 关键词正则编译规则
+│   ├── llmclient/        # OpenAI 兼容与 Anthropic 大模型客户端
+│   ├── logging/、logsafe/ # 结构化日志与标识脱敏
+│   ├── money/、orderspec/ # 金额解析与规格归一
+│   ├── version/          # 构建版本信息
+│   ├── webui/            # 嵌入式前端产物
+│   ├── ydcli/            # ydxianyu-cli 实现
 │   ├── application/      # 用例编排、事务与补偿
 │   ├── adapter/          # 业务模块接线层
 │   ├── auth/             # 管理端 HttpOnly Cookie 会话认证
@@ -654,8 +669,8 @@ services:
 ├── api/                  # OpenAPI 契约（/api/v1 与 /health 的唯一契约源）
 ├── tools/                # 架构、API 契约、注释与文档一致性检查
 ├── frontend/             # React、TypeScript、Vite 前端
-├── manual/               # 由 docs/wiki 生成的 VitePress 在线手册
 ├── docs/                 # 专题文档和行为规范
+├── skills/               # 随版本发布的 Agent 运营 Skill
 ├── packaging/             # Linux systemd、Windows Inno Setup、macOS pkg
 ├── scripts/              # Docker 与回归测试脚本
 └── Dockerfile.debian13   # 多阶段生产镜像

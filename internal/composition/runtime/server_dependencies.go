@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"xianyu-go/internal/adapter"
 	"xianyu-go/internal/application/accountproxy"
+	agentreplyapp "xianyu-go/internal/application/agentreply"
 	orderapp "xianyu-go/internal/application/orders"
 	"xianyu-go/internal/auth"
 	composition "xianyu-go/internal/composition"
@@ -71,6 +73,14 @@ func (transport accountLoginTransport) CleanupQRSessions(now time.Time) []string
 
 // accountProxiesPort 仅在服务已装配时返回端口，避免把 nil 指针包进非空接口。
 func accountProxiesPort(service *accountproxy.Service) server.AccountProxiesPort {
+	if service == nil {
+		return nil
+	}
+	return service
+}
+
+// itemGroupsPort 仅在服务已装配时返回端口，避免把 nil 指针包进非空接口。
+func itemGroupsPort(service *agentreplyapp.GroupService) server.ItemGroupsPort {
 	if service == nil {
 		return nil
 	}
@@ -254,6 +264,11 @@ func (transport ordersTransport) SendReviewGift(ctx context.Context, userID int6
 	return transport.services.ReviewGift.SendReviewGift(ctx, userID, orderID)
 }
 
+// ConversationOrders 转发聊天页会话订单查询用例。
+func (transport ordersTransport) ConversationOrders(ctx context.Context, query orderapp.ConversationQuery) (orderapp.ConversationResult, error) {
+	return transport.services.Conversation.List(ctx, query)
+}
+
 // Recover 对确认会话失效的平台错误启动账号恢复。
 func (transport sessionRecoveryTransport) Recover(ctx context.Context, accountID string, err error) bool {
 	return transport.handler != nil && transport.handler(ctx, accountID, err)
@@ -271,6 +286,8 @@ type HTTPDependencies struct {
 	WebDir string
 	// Addr 是已经由 cmd 配置解析的 HTTP 监听地址。
 	Addr string
+	// TrustedProxies 是可信反向代理网段。
+	TrustedProxies []netip.Prefix
 	// Logger 是不记录敏感凭证的结构化日志器。
 	Logger *slog.Logger
 	// DatabaseHealth 是健康检查使用的窄数据库探测 Port。
@@ -288,7 +305,7 @@ func ServerDependencies(services *composition.Services, base HTTPDependencies, s
 		return server.Dependencies{}, fmt.Errorf("组合层 transport Port 未初始化")
 	}
 	return server.Dependencies{
-		Auth: base.Auth, WebDir: base.WebDir, Addr: base.Addr, Logger: base.Logger, DatabaseHealth: base.DatabaseHealth,
+		Auth: base.Auth, WebDir: base.WebDir, Addr: base.Addr, TrustedProxies: base.TrustedProxies, Logger: base.Logger, DatabaseHealth: base.DatabaseHealth,
 		Applications: server.NewApplicationPorts(server.ApplicationPortsInput{
 			Orders: ordersTransport{services: ports.Orders}, OrderRefreshJobs: orderRefreshJobsTransport{service: ports.OrderRefreshJobs, lifecycleContext: services.LifecycleContext},
 			ItemSinglePublish: ports.ItemSinglePublish, ItemBatchPreview: ports.ItemBatchPreview, GoofishItems: ports.GoofishItems,
@@ -305,7 +322,7 @@ func ServerDependencies(services *composition.Services, base HTTPDependencies, s
 			AccountSummaries: ports.AccountSummaries, AccountTasks: ports.AccountTasks, Chat: ports.Chat,
 			UncertainNotifications: ports.UncertainNotifications, NotificationChannels: ports.NotificationChannels,
 			Analytics: ports.Analytics, AutomationIssues: ports.AutomationIssues, AutomationAudit: ports.AutomationAudit, AutomationRules: ports.AutomationRules, DeliveryTemplates: ports.DeliveryTemplates,
-			Cards: ports.Cards, APIRequestTester: ports.APICardTester, PublishAutomationRules: ports.PublishAutomationRules, DefaultReplies: ports.DefaultReplies, ItemGreetings: ports.ItemGreetings, AgentReplies: ports.AgentReplies, Library: ports.Library,
+			Cards: ports.Cards, APIRequestTester: ports.APICardTester, PublishAutomationRules: ports.PublishAutomationRules, DefaultReplies: ports.DefaultReplies, ItemGreetings: ports.ItemGreetings, AgentReplies: ports.AgentReplies, ItemGroups: itemGroupsPort(ports.ItemGroups), Library: ports.Library,
 			Keywords: ports.Keywords, Settings: ports.Settings, Admin: ports.Admin, RuntimeLogs: ports.RuntimeLogs, APIAccessTokens: base.APIAccessTokens, NetworkAccess: base.NetworkAccess,
 		}),
 	}, nil

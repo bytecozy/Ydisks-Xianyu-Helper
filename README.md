@@ -9,7 +9,7 @@ An Xianyu multi-account management, messaging, and automated-delivery system bui
 
 <a href="https://trendshift.io/repositories/124130?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-124130" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/124130" alt="Christ9038%2FYdisks-Xianyu-Helper | Trendshift" width="250" height="55"/></a>
 
-English documentation · [Online Manual](https://xianyu.ydisks.com/manual/en/) · [中文 README](README.zh-CN.md) · [English Wiki](docs/wiki/Home.md) ·
+English documentation · [中文 README](README.zh-CN.md) · [English Wiki](docs/wiki/Home.md) ·
 [中文 Wiki](docs/wiki/Home.zh-CN.md) · [Contributing](CONTRIBUTING.md) ·
 [Security policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License](#license)
 
@@ -75,13 +75,14 @@ links and view data.
 | Instant messaging | Account-isolated chat, history, Xianyu emoji, text/images, official system-message recognition, keyword replies (multiple expressions, contains or regular-expression matching, multi-product scope), default replies, and one-reply limits. Per-item first replies send one preset message (text and optional image) the first time a buyer asks about selected items. |
 | Automation center | Unpaid-order price changes, paid delivery, staged bargain free shipping, review gifts, review reminders, failure recovery, manual-intervention notifications, and idempotency checkpoints. |
 | Account tasks | Event-driven automatic reviews and once-per-order red-flower requests based on locally recorded buyer-confirmed-receipt events, daily product refresh, manual execution, execution records, and idempotency protection. |
-| Card inventory | Text, batch cards, images, and API delivery, with batch import, quantity, and delay settings. |
+| Card inventory | Text, batch cards, images, and API delivery, with batch import, quantity, and delay settings, plus sales records, manual sold marking, and cost correction. |
 | Product management | Optional per-account auto relist after sale (web-editable categories only; not for shop accounts), per-item stock adjustment (single- and multi-variant, optimistic concurrency), synchronization, manual association, list-card `isSKU`-based single- or multi-variant detection (missing or `false` means single-variant), publishing, image ordering, category lookup, and bulk listing. |
 | Delivery templates | Ordered multi-message delivery and order, buyer, card, and custom variables. |
 | Resource library | Reusable image library and product templates published to several accounts at once; templates can be imported from Excel (up to 300 rows per import) and bulk-listing sheets can reference shared delivery templates with per-row variables. |
 | Orders | Synchronization, editing, unpaid-order price changes, platform delivery, card resending, and exception handling. |
 | AI replies | OpenAI-compatible or Anthropic APIs, optional buyer-image recognition (Full Service mode), model discovery, end-to-end connection testing, Bargaining Only or Full Service modes, per-product enable/disable and product-specific reference material, custom prompts, bargaining rounds, and discount limits. Optionally gives the AI the buyer's local order stage. |
 | Agent replies | Forwards buyer messages that match no keyword to your own external HTTP agent (protocol v1, optional Bearer token, polling for long-running replies) and sends its text or image replies; it can also receive the buyer's order stage. Falls back to AI and default replies when the agent does not handle the message. The protocol is selectable: besides v1 it connects Dify (cloud or self-hosted) and FastGPT workflow agents with a user-defined address (the platform keeps conversation memory), or calls an OpenAI-compatible or Anthropic model API directly (single request, buyer images attached). Buyer messages split across several chats are merged into one request per configurable wait. |
+| Product groups | Group products and give each group its own Agent reply configuration, with bulk assignment and automatic grouping of template-published items; ungrouped products and unconfigured groups use the account-level Agent. |
 | Manual takeover | After you reply to a buyer yourself, automatic replies (AI only, or all) pause in that conversation for a configurable time; keyword rules can notify you when a buyer asks for a human. |
 | Light and dark themes | Follow-system, light and dark themes switchable from the sidebar or mobile “More” drawer and remembered per browser; the brand blue stays the same and dark backgrounds are neutral gray. |
 | Dashboard and sales | Active accounts, orders, revenue, and card inventory, plus sales statistics by period. |
@@ -339,7 +340,7 @@ internal/account, agentclient (external Agent protocol), application, adapter, a
 composition, db, deliverytemplate, engine, httpapi, keywordmatch, logging, netguard, notify, orderspec,
 reconciliation, renewal, server, uploadroot, webui, and xianyu (including the test-only MTOP platform simulator
 internal/xianyu/mtop/mtopsim); api (the OpenAPI contract); tools (architecture, API, comment, and documentation
-checks); frontend; docs; manual (online manual built from docs/wiki); packaging; and scripts.
+checks); frontend; docs; packaging; and scripts.
 
 Local commands:
 

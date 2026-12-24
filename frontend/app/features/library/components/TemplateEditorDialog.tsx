@@ -27,6 +27,8 @@ export interface TemplateEditorDialogProps {
   libraryImageChooser?: LibraryImageChooserComponent;
   /** onReloadCards 在新建卡密成功后刷新卡密组选项，让下拉出现新卡密。 */
   onReloadCards?: () => Promise<void>;
+  /** saveError 是父级最近一次保存失败原因；弹窗遮住页面提示，必须在弹窗内展示。 */
+  saveError?: string;
   /** onSave 提交请求体，成功后由父级关闭弹窗。 */
   onSave: (body: TemplateRequestTransport) => Promise<void>;
   /** onClose 关闭弹窗并丢弃草稿。 */
@@ -46,7 +48,7 @@ const valueToCategory = (value: LibraryCategoryValue): TemplateDraft['category']
 const fieldClass = 'ios-input w-full rounded-xl px-4 py-3';
 
 /** TemplateEditorDialog 编辑商品模板；草稿只存在于弹窗内，关闭即丢弃。 */
-export const TemplateEditorDialog = ({ template, busy, options, categoryField: CategoryField, cardCreateDialog: CardCreateDialog, libraryImageChooser, onReloadCards, onSave, onClose }: TemplateEditorDialogProps) => {
+export const TemplateEditorDialog = ({ template, busy, options, categoryField: CategoryField, cardCreateDialog: CardCreateDialog, libraryImageChooser, onReloadCards, saveError = '', onSave, onClose }: TemplateEditorDialogProps) => {
   // draft 是表单草稿，初始值来自模板或空白。
   const [draft, setDraft] = useState<TemplateDraft>(() => template ? draftFromTemplate(template) : emptyDraft());
   // recommendAccount 是用户为类目推荐显式选择的账号；未选择时由第一个可用账号推导，不另存默认值。
@@ -93,7 +95,7 @@ export const TemplateEditorDialog = ({ template, busy, options, categoryField: C
           <button type="button" onClick={onClose} aria-label="关闭编辑器" className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gray-100 hover:bg-gray-200"><X className="h-5 w-5 text-gray-600" /></button>
         </div>
         <div className="modal-body space-y-6">
-          {error && <div role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+          {(error || saveError) && <div role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{error || saveError}</div>}
           <section className="grid gap-4 md:grid-cols-2">
             <label className="text-sm font-bold text-gray-800">模板名称<input className={`${fieldClass} mt-1`} value={draft.name} onChange={/* 修改模板名称。 */ event => patch({ name: event.target.value })} placeholder="仅用于识别模板" /></label>
             <label className="text-sm font-bold text-gray-800">商品标题<input className={`${fieldClass} mt-1`} value={draft.title} onChange={/* 修改商品标题。 */ event => patch({ title: event.target.value })} /></label>
@@ -124,6 +126,20 @@ export const TemplateEditorDialog = ({ template, busy, options, categoryField: C
                   {!draft.category.catId && <p className="text-xs text-gray-500">未选择类目：发布时由平台根据标题和图片自动识别，识别失败的行会在发布结果中报错。</p>}
                 </>
               ) : <p className="text-xs text-gray-500">类目：{draft.category.catName || '发布时自动识别'}</p>}
+            </div>
+            <div className="space-y-2 md:col-span-2">
+              <label className="block text-sm font-bold text-gray-800">发布后商品分组
+                <select aria-label="发布后商品分组" className={`${fieldClass} mt-1`} value={draft.itemGroupId} onChange={/* 选择发布后要写入的商品分组，空串表示不分组。 */ event => patch({ itemGroupId: event.target.value })}>
+                  <option value="">不分组</option>
+                  {draft.itemGroupId && !options.itemGroups.some(/* group 判断已绑定分组是否仍在可选列表中。 */ group => group.id === draft.itemGroupId) && (
+                    <option value={draft.itemGroupId}>{options.itemGroupsLoaded ? '已绑定的分组（不存在，发布时该行会报错）' : '已绑定的分组（分组列表未读取到）'}</option>
+                  )}
+                  {options.itemGroups.map(/* group 是一个可选的分组。 */ group => (
+                    <option key={group.id} value={group.id}>{group.name || '未命名分组'}</option>
+                  ))}
+                </select>
+              </label>
+              <p className="text-xs text-gray-500">发布成功后新商品自动加入该分组并使用分组的 AI 客服配置。分组对你的所有账号通用，发布到任一账号都可加入。</p>
             </div>
           </section>
 

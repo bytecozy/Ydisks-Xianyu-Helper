@@ -77,6 +77,19 @@ func (d *AutomationDependencies) NewAgentReplyRepository() *AgentReplyRepository
 	return NewAgentReplyRepository(d.store)
 }
 
+// NewGlobalAgentReplyRepository 创建独立个人配置适配器，不与账号仓储共用配置键空间。
+func (d *AutomationDependencies) NewGlobalAgentReplyRepository() *GlobalAgentReplyRepository {
+	return &GlobalAgentReplyRepository{store: d.store}
+}
+
+// NewItemGroupRepository 创建商品分组（每组独立 Agent 配置）适配器。
+func (d *AutomationDependencies) NewItemGroupRepository() *ItemGroupRepository {
+	if d == nil {
+		return nil
+	}
+	return NewItemGroupRepository(d.store)
+}
+
 // NewKeywordRepository 创建关键词和指定商品回复适配器。
 func (d *AutomationDependencies) NewKeywordRepository() *KeywordRepository {
 	if d == nil {

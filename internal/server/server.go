@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,8 @@ type Dependencies struct {
 	Logger *slog.Logger
 	// DatabaseHealth 是数据库健康检查应用 Port。
 	DatabaseHealth DatabaseHealthPort
+	// TrustedProxies 是允许提供 X-Forwarded-For 的反向代理网段；为空时始终使用 TCP 对端地址。
+	TrustedProxies []netip.Prefix
 	// Applications 是完整的 transport 应用 Port 快照；缺失时构造必须失败。
 	Applications *ApplicationPorts
 }
@@ -76,9 +79,15 @@ type Server struct {
 	httpErr  error
 	started  bool
 	stopped  bool
+	// stopDone 在首次 Stop 完整返回时关闭，重复的 Stop 据此等待在途请求处理完毕；由 lifecycleMu 保护赋值。
+	stopDone chan struct{}
 
-	loginLimiter     *loginFailureLimiter
-	initializationMu sync.Mutex
+	// trustedProxies 是构造后只读的可信代理网段，用于登录限流识别真实来源。
+	trustedProxies []netip.Prefix
+	loginLimiter   *loginFailureLimiter
+	// passwordCheckLimiter 只按账号限制“校验当前密码”的失败次数，与登录限流完全隔离。
+	passwordCheckLimiter *loginFailureLimiter
+	initializationMu     sync.Mutex
 }
 
 // New 构造纯 HTTP transport Server；所有应用服务、平台客户端和生命周期组件必须已由组合根创建。
@@ -104,15 +113,17 @@ func New(dependencies Dependencies) (*Server, error) {
 		logger = logging.NewLogger(os.Stdout, "text")
 	}
 	return &Server{
-		Auth:           dependencies.Auth,
-		Logger:         logger,
-		WebDir:         dependencies.WebDir,
-		Addr:           dependencies.Addr,
-		applications:   &copiedApplications,
-		databaseHealth: dependencies.DatabaseHealth,
-		loginLimiter:   newLoginFailureLimiter(),
-		taskRegistry:   newTaskRegistry(),
-		backgroundDone: closedSignal(),
+		Auth:                 dependencies.Auth,
+		Logger:               logger,
+		WebDir:               dependencies.WebDir,
+		Addr:                 dependencies.Addr,
+		applications:         &copiedApplications,
+		databaseHealth:       dependencies.DatabaseHealth,
+		trustedProxies:       append([]netip.Prefix(nil), dependencies.TrustedProxies...),
+		loginLimiter:         newLoginFailureLimiter(),
+		passwordCheckLimiter: newLoginFailureLimiter(),
+		taskRegistry:         newTaskRegistry(),
+		backgroundDone:       closedSignal(),
 	}, nil
 }
 
@@ -125,12 +136,31 @@ func (s *Server) recoverExpiredSession(ctx context.Context, cookieID string, err
 	return s.applications.sessionRecovery.Recover(ctx, cookieID, err)
 }
 
+// decodeEscapedPath 让路由使用解码后的路径：浏览器会把账号标识中的冒号等字符编码，chi 按编码路径匹配时参数不会解码，
+// 导致按标识查询一律“不存在”。路径含编码斜杠时保留原样，避免参数被拆成多段。
+func decodeEscapedPath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawPath != "" && !strings.Contains(strings.ToLower(r.URL.RawPath), "%2f") {
+			// decoded 是请求与地址的浅拷贝，不修改上层持有的原请求。
+			decoded := new(http.Request)
+			*decoded = *r
+			// location 是清除编码路径后的地址。
+			location := *r.URL
+			location.RawPath = ""
+			decoded.URL = &location
+			r = decoded
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Router 构建完整路由树。
 func (s *Server) Router() chi.Router {
 	// r 用于本次流程后续判断的r
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
+	r.Use(decodeEscapedPath)
 	// legacyAPITelemetry 为保留的历史 API 写入弃用元数据并提供结构化观测，不参与版本化入口或 SPA 路由。
 	r.Use(s.legacyAPITelemetry)
 	// 请求日志（精简）。
@@ -305,7 +335,7 @@ func (s *Server) mountDirSPA(r chi.Router) {
 	// /static/* 直接作为静态文件服务（assets/、favicon.svg 等）。
 	// StripPrefix("/static/") 后，URL /static/assets/x.js → WebDir/assets/x.js。
 	// staticFiles 用于本次流程后续判断的static文件列表
-	staticFiles := http.StripPrefix("/static/", http.FileServer(http.Dir(s.WebDir)))
+	staticFiles := http.StripPrefix("/static/", http.FileServer(noListingFS{base: http.Dir(s.WebDir)}))
 	r.Handle("/static/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/static/" || r.URL.Path == "/static/index.html" {
 			setNoStore(w)
@@ -332,7 +362,7 @@ func (s *Server) mountDirSPA(r chi.Router) {
 // mountFSSPA 封装mountFSSPA业务协调。
 func (s *Server) mountFSSPA(r chi.Router, staticFS fs.FS) {
 	// staticFiles 用于本次流程后续判断的static文件列表
-	staticFiles := http.StripPrefix("/static/", http.FileServer(http.FS(staticFS)))
+	staticFiles := http.StripPrefix("/static/", http.FileServer(noListingFS{base: http.FS(staticFS)}))
 	r.Handle("/static/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/static/" || r.URL.Path == "/static/index.html" {
 			setNoStore(w)
@@ -431,8 +461,9 @@ func (s *Server) Bind() error {
 		Handler:           s.Router(),
 		ReadHeaderTimeout: 10 * time.Second,
 		// 批量发布允许上传约 200 MiB；请求头仍由 10 秒限制防慢连接，正文给足上传时间。
+		// 写超时从请求头读完开始计时，必须覆盖完整上传和其后的全量同步，否则成功的操作会以断开连接告终。
 		ReadTimeout:  10 * time.Minute,
-		WriteTimeout: 2 * time.Minute,
+		WriteTimeout: 15 * time.Minute,
 		IdleTimeout:  2 * time.Minute,
 	}
 	// listener 是在启动应用 worker 前同步绑定的 TCP 端口；失败时 Server 保持未启动状态。
@@ -548,7 +579,12 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.stopped {
 		// httpDone 是已进入停止流程的 HTTP 监听完成信号。
 		httpDone := s.httpDone
+		// stopDone 是首次停止流程的完成信号；监听退出不代表在途请求已经处理完。
+		stopDone := s.stopDone
 		s.lifecycleMu.Unlock()
+		if stopDone != nil && !waitForSignal(ctx, stopDone) {
+			return ctx.Err()
+		}
 		if httpDone != nil && !waitForSignal(ctx, httpDone) {
 			return ctx.Err()
 		}
@@ -558,6 +594,10 @@ func (s *Server) Stop(ctx context.Context) error {
 		return nil
 	}
 	s.stopped = true
+	// stopDone 由本次调用独占关闭。
+	stopDone := make(chan struct{})
+	s.stopDone = stopDone
+	defer close(stopDone)
 	// httpServer 是需要执行优雅关闭的标准库 HTTP 服务。
 	httpServer := s.httpServer
 	// listener 是已绑定但可能尚未进入 Serve 的监听器；绑定失败回滚由当前调用关闭它。

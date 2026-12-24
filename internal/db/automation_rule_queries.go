@@ -28,7 +28,7 @@ SELECT COUNT(*)
 	}
 	// rows 保存规则基础字段游标；动作在游标关闭后分阶段加载，避免小连接池嵌套查询死锁。
 	rows, err := a.DB.QueryContext(ctx, `
-SELECT r.id,r.user_id,r.cookie_id,r.item_id,COALESCE(i.item_title,''),r.name,r.trigger_type,r.enabled,
+SELECT r.id,r.user_id,COALESCE(r.cookie_id,''),r.item_id,COALESCE(i.item_title,''),r.name,r.trigger_type,r.enabled,
        r.priority,r.config_json,r.sku_migration_status,r.created_at,r.updated_at
   FROM automation_rules r
 	  LEFT JOIN item_info i ON i.cookie_id=r.cookie_id AND i.item_id=r.item_id AND i.deleted_at IS NULL
@@ -47,6 +47,7 @@ SELECT r.id,r.user_id,r.cookie_id,r.item_id,COALESCE(i.item_title,''),r.name,r.t
 		// err 保存当前规则基础字段扫描错误。
 		if err := rows.Scan(&r.ID, &r.UserID, &r.CookieID, &r.ItemID, &r.ItemTitle, &r.Name, &r.TriggerType,
 			&enabled, &r.Priority, &r.ConfigJSON, &r.SKUMigrationStatus, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			_ = rows.Close()
 			return nil, 0, err
 		}
 		r.Enabled = enabled != 0
@@ -71,4 +72,15 @@ SELECT r.id,r.user_id,r.cookie_id,r.item_id,COALESCE(i.item_title,''),r.name,r.t
 		out[index].Actions = acts
 	}
 	return out, total, nil
+}
+
+// CountEnabledRulesByTrigger 返回账号 cookieID 下启用且未删除的 triggerType 规则数，仅用于解释“为何没有匹配到规则”。
+func (a *AutomationRules) CountEnabledRulesByTrigger(ctx context.Context, cookieID, triggerType string) (int, error) {
+	// count 是符合条件的规则数量。
+	var count int
+	// err 是统计查询错误。
+	err := a.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM automation_rules
+		WHERE (cookie_id=? OR cookie_id IS NULL) AND trigger_type=? AND enabled=1 AND deleted_at IS NULL
+		  AND EXISTS (SELECT 1 FROM cookies owner WHERE owner.id=? AND owner.user_id=automation_rules.user_id)`, cookieID, triggerType, cookieID).Scan(&count)
+	return count, err
 }

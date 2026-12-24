@@ -35,7 +35,16 @@ type accountTaskRiskBlock struct {
 	fingerprint string
 	// blockedAt 是进入阻断的时间，用于计算最短保持时长。
 	blockedAt time.Time
+	// minHold 是解除前必须保持的最短时长；风控为 accountTaskRiskMinHold，会话类失效为零，只等待凭证变化。
+	minHold time.Duration
+	// loginOnly 表示 fingerprint 只覆盖登录态 Cookie；会话失效时忽略签名令牌等自动轮换值，避免失败响应的写回被当成重新登录。
+	loginOnly bool
+	// notified 表示本次阻断已发送过暂停通知，仅延期任务使用。
+	notified bool
 }
+
+// errAccountTaskSessionInvalid 表示凭证仍是已确认失效的会话，本次没有请求平台。
+var errAccountTaskSessionInvalid = errors.New("账号 Session 已失效，已停止自动化 API 请求，等待续期或重新登录")
 
 // errAccountTaskCredentialRenewed 表示本轮任务因凭证已续期而提前结束，等待后续扫描使用新凭证重试。
 var errAccountTaskCredentialRenewed = errors.New("账号任务凭证已续期，等待下一轮重试")
@@ -102,6 +111,9 @@ type accountTaskCoordinator struct {
 	// riskBlocked 保存遇到平台风控验证的账号（accountID → accountTaskRiskBlock），阻止调度扫描继续为该账号发起评价、擦亮请求。
 	// 该表只在内存中维护，由 sync.Map 自身保证并发安全；进程重启后清空，届时最多再探测一次。
 	riskBlocked sync.Map
+	// deferredBlocked 保存延期任务重放时遇到平台阻断的账号，登记与解除方式同 riskBlocked；
+	// 两者分开登记，避免擦亮等后台任务触发风控时连带暂停付款发货的续跑。
+	deferredBlocked sync.Map
 }
 
 // noteAccountTaskRisk 在账号任务返回平台风控验证错误时登记账号级阻断；其他错误不做任何处理。
@@ -116,32 +128,38 @@ func (c *accountTaskCoordinator) noteAccountTaskRisk(ctx context.Context, accoun
 	if fingerprintErr != nil {
 		fingerprint = ""
 	}
-	c.riskBlocked.Store(accountID, accountTaskRiskBlock{fingerprint: fingerprint, blockedAt: time.Now()})
+	c.riskBlocked.Store(accountID, accountTaskRiskBlock{fingerprint: fingerprint, blockedAt: time.Now(), minHold: accountTaskRiskMinHold})
 	c.logger.Warn("账号任务命中平台风控验证，已暂停该账号的自动评价与擦亮；请通过验证并更新 Cookie，或在确认恢复后手动执行任务", "account", accountID)
 }
 
 // accountTaskRiskBlocked 判断账号是否仍因平台风控验证被暂停后台批量任务。
 // 只有同时满足“凭证已变化”和“超过最短保持时长”才解除阻断；读取凭证失败时保持阻断并返回错误。
 func (c *accountTaskCoordinator) accountTaskRiskBlocked(ctx context.Context, accountID string) (bool, error) {
-	// stored、found 是该账号登记的风控阻断事实；未登记表示没有阻断。
-	stored, found := c.riskBlocked.Load(accountID)
+	return c.platformHoldActive(ctx, &c.riskBlocked, accountID)
+}
+
+// platformHoldActive 判断 holds 中登记的账号阻断是否仍有效；满足最短时长且凭证已变化时删除登记并放行。
+// holds 只能是本协调器持有的阻断表；凭证指纹不可读时保持阻断。
+func (c *accountTaskCoordinator) platformHoldActive(ctx context.Context, holds *sync.Map, accountID string) (bool, error) {
+	// stored、found 是该账号登记的阻断事实；未登记表示没有阻断。
+	stored, found := holds.Load(accountID)
 	if !found {
 		return false, nil
 	}
 	// block 是登记时保存的凭证指纹与阻断时间。
 	block := stored.(accountTaskRiskBlock)
-	if block.fingerprint == "" || time.Since(block.blockedAt) < accountTaskRiskMinHold {
+	if block.fingerprint == "" || time.Since(block.blockedAt) < block.minHold {
 		return true, nil
 	}
 	// current、fingerprintErr 是当前凭证指纹及读取错误；无法确认凭证变化时不得放行。
-	current, fingerprintErr := c.accountCredentialFingerprint(ctx, accountID)
+	current, fingerprintErr := c.holdFingerprint(ctx, accountID, block.loginOnly)
 	if fingerprintErr != nil {
 		return true, fingerprintErr
 	}
 	if current == block.fingerprint {
 		return true, nil
 	}
-	c.riskBlocked.Delete(accountID)
+	holds.Delete(accountID)
 	return false, nil
 }
 
@@ -179,12 +197,17 @@ func (c *accountTaskCoordinator) runAccountTask(ctx context.Context, accountID, 
 	}
 	// 手动执行是用户明确发起的单次操作，视为用户已确认风控解除；若平台仍要求验证，本次执行会重新登记阻断。
 	c.riskBlocked.Delete(accountID)
+	// loginBefore 是执行前的登录态指纹；延期任务的暂停要等本次执行证明平台可用后才解除。
+	loginBefore := c.loginCredentialFingerprint(ctx, accountID)
 	// settings、err 用于本次流程后续判断的settings、err
 	settings, err := c.repository.Get(ctx, accountID)
 	if err != nil {
 		return AccountTaskSummary{TaskType: taskType}, err
 	}
-	return c.runConfiguredAccountTask(ctx, settings, taskType)
+	// summary、runErr 是本次手动执行结果。
+	summary, runErr := c.runConfiguredAccountTask(ctx, settings, taskType)
+	c.settleDeferredHoldAfterManualRun(ctx, accountID, loginBefore, runErr)
+	return summary, runErr
 }
 
 // runConfiguredAccountTask 封装运行Configured账号任务业务协调。
@@ -194,7 +217,7 @@ func (c *accountTaskCoordinator) runConfiguredAccountTask(ctx context.Context, s
 		return AccountTaskSummary{TaskType: taskType}, err
 	} else if blocked {
 		return AccountTaskSummary{TaskType: taskType, Skipped: 1, Message: "Session 已失效，等待续期或重新登录"},
-			fmt.Errorf("账号 Session 已失效，已停止自动化 API 请求，等待续期或重新登录")
+			errAccountTaskSessionInvalid
 	}
 	// summary 用于本次流程后续判断的summary
 	var (
@@ -457,115 +480,6 @@ func newAccountTaskCompensationContext(parent context.Context) (context.Context,
 	return context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 }
 
-// runAutoRate 只消费 WebSocket 已确认收货的本地完成订单；它不会以远端 MTOP 列表扫描发现候选订单。
-func (c *accountTaskCoordinator) runAutoRate(ctx context.Context, settings db.AccountTaskSettings) (AccountTaskSummary, error) {
-	// summary 用于本次流程后续判断的summary
-	summary := AccountTaskSummary{TaskType: TaskAutoRate}
-	if c.repository == nil {
-		return summary, fmt.Errorf("账号任务存储未初始化")
-	}
-	// orderIDs、err 保存本地买家已确认收货候选订单及读取错误；该读取不触达闲鱼平台。
-	orderIDs, err := c.repository.DueAutoRateOrderIDs(ctx, settings.CookieID, autoRateBatchLimit)
-	if err != nil {
-		return summary, fmt.Errorf("读取本地已评价订单: %w", err)
-	}
-	summary.Found = len(orderIDs)
-	if len(orderIDs) == 0 {
-		// err 保存本地候选为空时写入扫描时间的错误。
-		if err := c.repository.MarkRateScan(ctx, settings.CookieID, time.Now().UTC().Unix()); err != nil {
-			return summary, fmt.Errorf("保存自动评价本地扫描时间: %w", err)
-		}
-		return summary, nil
-	}
-	if c.client() == nil {
-		return summary, fmt.Errorf("自动评价客户端未初始化")
-	}
-	// credential、err 保存仅在存在本地候选订单时才读取的 Cookie 会话及其读取错误。
-	credential, err := c.openAccountTaskCredentialSession(ctx, settings.CookieID)
-	if err != nil {
-		return summary, err
-	}
-	// current 保存本轮任务当前可继续使用的扁平 Cookie。
-	current := credential.cookieValue
-	// orderID 表示当前由买家确认收货 WebSocket 确认、可执行评价动作的订单。
-	for _, orderID := range orderIDs {
-		// runKey 用于本次流程后续判断的运行Key
-		runKey := "rate:" + settings.CookieID + ":" + orderID
-		// claimed、err 用于本次流程后续判断的claimed、err
-		claimed, err := c.repository.ClaimRun(ctx, db.AccountTaskRun{RunKey: runKey, CookieID: settings.CookieID,
-			TaskType: TaskAutoRate, TargetID: orderID}, time.Now().UTC().Unix())
-		if err != nil {
-			return summary, err
-		}
-		if !claimed {
-			summary.Skipped++
-			continue
-		}
-		// result、rateErr 用于本次流程后续判断的result、rateErr
-		result, rateErr := c.client().RateBuyer(credential.requestContext, current, orderID, settings.RateContent)
-		// alreadyRated 表示平台明确回答订单已评价；评价目标已达成，按成功收口，不再重试也不计为失败。
-		alreadyRated := rateErr != nil && mtop.IsRateAlreadyRatedErr(rateErr)
-		if !alreadyRated && (rateErr != nil || result == nil || !result.Success) {
-			// persistErr 保存动作失败前已收到的响应 Cookie，避免平台已轮换凭证却被错误路径丢弃。
-			_, persistErr := c.persistTaskCookieSession(ctx, settings.CookieID, current, "", &credential)
-			// message 用于本次流程后续判断的消息
-			message := errorString(rateErr)
-			if result != nil && result.Message != "" {
-				message = result.Message
-			}
-			// retryAt 保存失败运行记录的下一次自动执行时间；超过评价期限的订单属于永久失败，必须保持为零并排除后续抢占。
-			retryAt := time.Now().UTC().Add(10 * time.Minute).Unix()
-			if mtop.IsRateOrderExpiredErr(rateErr) || mtop.IsRateOrderNotRateableErr(rateErr) {
-				message = db.NoRetryErrorPrefix + ": " + message
-				retryAt = 0
-			}
-			// finishErr 保存失败结果的落库错误；失败时隔离运行记录，避免错误状态不明导致重放。
-			finishErr := c.finishAccountTaskRun(ctx, runKey, "failed", 0, 1, message, retryAt)
-			if finishErr != nil {
-				return summary, errors.Join(rateErr, persistErr, finishErr)
-			}
-			summary.Failed++
-			if persistErr != nil {
-				return summary, errors.Join(rateErr, persistErr)
-			}
-			// Token 内部刷新耗尽后停止当前批次，避免继续用失效签名请求其它订单；不触发账号续期。
-			if mtop.IsSessionExpiredErr(rateErr) || mtop.IsMTopTokenExpiredErr(rateErr) || mtop.IsRiskVerificationErr(rateErr) {
-				return summary, rateErr
-			}
-			continue
-		}
-		// updatedCookies 保存评价接口返回的最新 Cookie；cookieErr 表示动作成功后同步 Cookie 的落库错误。
-		// responseCookies 是评价响应携带的最新 Cookie；已评价错误可能没有结果对象，此时为空。
-		responseCookies := ""
-		if result != nil {
-			responseCookies = result.UpdatedCookies
-		}
-		// updatedCookies、cookieErr 分别保存合并后的最新 Cookie 及其落库错误。
-		updatedCookies, cookieErr := c.persistTaskCookieSession(ctx, settings.CookieID, current, responseCookies, &credential)
-		if cookieErr != nil {
-			return summary, c.quarantineAccountTaskRun(ctx, runKey, summary.Success+1, summary.Failed, cookieErr)
-		}
-		current = updatedCookies
-		// successMessage 仅在平台提示已评价时记录原因，便于运行记录区分真实评价与历史已评价。
-		successMessage := ""
-		if alreadyRated {
-			successMessage = "平台显示订单已评价，无需重复评价"
-		}
-		// finishErr 保存评价成功结果的落库错误；失败时会把运行记录隔离为人工核对。
-		finishErr := c.finishAccountTaskRun(ctx, runKey, "success", 1, 0, successMessage, 0)
-		if finishErr != nil {
-			return summary, finishErr
-		}
-		summary.Success++
-	}
-	// markErr 表示自动评价扫描时间写入失败；不能静默忽略，否则调度状态会永久滞后。
-	markErr := c.repository.MarkRateScan(ctx, settings.CookieID, time.Now().UTC().Unix())
-	if markErr != nil {
-		return summary, fmt.Errorf("保存自动评价扫描时间: %w", markErr)
-	}
-	return summary, nil
-}
-
 // runAutoPolish 封装运行AutoPolish业务协调。
 func (c *accountTaskCoordinator) runAutoPolish(ctx context.Context, settings db.AccountTaskSettings, now time.Time, manual bool) (AccountTaskSummary, error) {
 	// summary 用于本次流程后续判断的summary
@@ -639,6 +553,16 @@ func (c *accountTaskCoordinator) runAutoPolish(ctx context.Context, settings db.
 	var lastError string
 	// item 表示当前遍历过程中的商品
 	for _, item := range items.Items {
+		// allowed、allowedErr 是当前账号是否仍可执行自动化及读取错误；整批擦亮可能持续很久，停用或暂停必须立即生效。
+		allowed, allowedErr := c.accountAutomationAllowed(ctx, settings.CookieID)
+		if allowedErr != nil || !allowed {
+			// stopErr 说明批次提前结束的原因。
+			stopErr := allowedErr
+			if stopErr == nil {
+				stopErr = errors.New("账号已暂停或停用，擦亮已停止")
+			}
+			return summary, errors.Join(stopErr, c.finishAccountTaskRun(ctx, runKey, "failed", summary.Success, summary.Failed, stopErr.Error(), time.Now().UTC().Add(10*time.Minute).Unix()))
+		}
 		// result、polishErr 用于本次流程后续判断的result、polishErr
 		result, polishErr := c.client().PolishItem(credential.requestContext, current, item.ID)
 		if polishErr != nil || result == nil || !result.Success {

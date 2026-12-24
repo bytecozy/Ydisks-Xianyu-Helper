@@ -258,6 +258,8 @@ func (n *Notifications) AccountChannels(ctx context.Context, cookieID string) ([
 		return nil, err
 	}
 	defer rows.Close()
+	// firstDecryptErr 是首个解密失败；单个渠道配置损坏不影响其他渠道投递，全部失败才整体报错。
+	var firstDecryptErr error
 	// out 用于本次流程后续判断的out
 	var out []NotificationChannel
 	for rows.Next() {
@@ -272,9 +274,13 @@ func (n *Notifications) AccountChannels(ctx context.Context, cookieID string) ([
 		c.UserID = userID
 		c.Config, err = n.codec.decrypt("notification-config", strconv.FormatInt(userID, 10), c.Config)
 		if err != nil {
-			return nil, err
+			firstDecryptErr = skipUndecryptable(firstDecryptErr, "通知渠道配置", strconv.FormatInt(c.ID, 10), err)
+			continue
 		}
 		out = append(out, c)
+	}
+	if len(out) == 0 && firstDecryptErr != nil {
+		return nil, firstDecryptErr
 	}
 	return out, rows.Err()
 }
@@ -329,20 +335,56 @@ func nullableOutboxIdempotencyKey(key string) any {
 	return trimmedKey
 }
 
+// DueOutboxChannels 返回当前有到期消息（含租约过期消息）的渠道 ID。
+func (n *Notifications) DueOutboxChannels(ctx context.Context, now time.Time) ([]int64, error) {
+	// rows、err 保存渠道结果集和查询错误。
+	rows, err := n.DB.QueryContext(ctx, `SELECT DISTINCT channel_id FROM notification_outbox
+		WHERE (status='pending' AND next_attempt_at<=?) OR (status='running' AND lease_expires_at<?)`, now.Unix(), now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// channelIDs 收集到期渠道。
+	var channelIDs []int64
+	for rows.Next() {
+		// channelID 是当前行的渠道 ID。
+		var channelID int64
+		// scanErr 保存行解析错误。
+		if scanErr := rows.Scan(&channelID); scanErr != nil {
+			return nil, scanErr
+		}
+		channelIDs = append(channelIDs, channelID)
+	}
+	// iterErr 是逐行读取中途的数据库错误。
+	if iterErr := rows.Err(); iterErr != nil {
+		return nil, iterErr
+	}
+	return channelIDs, nil
+}
+
 // ClaimOutbox 原子领取到期投递。过期 running 任务可以被重新接管，worker token
 // 用于隔离迟到的旧 worker。
-// ClaimOutbox 封装ClaimOutbox业务协调。
-func (n *Notifications) ClaimOutbox(ctx context.Context, workerToken string, now time.Time, limit int) ([]NotificationOutboxMessage, error) {
+// 领取顺序按 id，保证同一渠道内旧通知先于新通知，到期重试不会被持续到达的新消息饿死。
+// channelIDs 非空时只领取这些渠道的消息。
+func (n *Notifications) ClaimOutbox(ctx context.Context, workerToken string, now time.Time, limit int, channelIDs ...int64) ([]NotificationOutboxMessage, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
 	// nowUnix 用于本次流程后续判断的nowUnix
 	nowUnix := now.Unix()
-	// rows、err 用于本次流程后续判断的rows、err
-	rows, err := n.DB.QueryContext(ctx, `SELECT id,channel_id,event_type,body,attempt_count
+	// query 是按到期条件筛选的领取语句；args 是与占位符一一对应的参数。
+	query, args := `SELECT id,channel_id,event_type,body,attempt_count
 		FROM notification_outbox
-		WHERE (status='pending' AND next_attempt_at<=?) OR (status='running' AND lease_expires_at<?)
-		ORDER BY id LIMIT ?`, nowUnix, nowUnix, limit)
+		WHERE ((status='pending' AND next_attempt_at<=?) OR (status='running' AND lease_expires_at<?))`, []any{nowUnix, nowUnix}
+	if len(channelIDs) > 0 {
+		query += ` AND channel_id IN (?` + strings.Repeat(",?", len(channelIDs)-1) + `)`
+		// channelID 是当前追加为查询参数的渠道。
+		for _, channelID := range channelIDs {
+			args = append(args, channelID)
+		}
+	}
+	// rows、err 保存候选消息结果集和查询错误。
+	rows, err := n.DB.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

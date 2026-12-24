@@ -10,11 +10,16 @@ import (
 )
 
 // normalizeRuleSKUConfigs 统一规则规格文本，并阻止多 SKU 规则保存不完整元组。
-func normalizeRuleSKUConfigs(ctx context.Context, ownership RuleOwnership, userID int64, cookieID, itemID string, actions []ActionInput) error {
+func normalizeRuleSKUConfigs(ctx context.Context, ownership RuleOwnership, userID int64, cookieID, itemID string, actions []ActionInput, conditions ...orderspec.ProductMatch) error {
 	// isMultiSpec 表示当前商品是否按多规格规则处理。
 	isMultiSpec := false
 	// profileKnown 表示是否已读取商品的权威多规格标志；已读取时不能被动作文本反向覆盖。
 	profileKnown := false
+	// conditions 是名称模式显式指定的规格条件；旧调用省略时保留已有商品规格判定。
+	if len(conditions) > 0 && conditions[0].Mode == "name" {
+		profileKnown = true
+		isMultiSpec = conditions[0].Spec == "multi"
+	}
 	if itemID != "" {
 		// provider、ok 保存商品规格事实读取能力及接口是否装配。
 		if provider, ok := ownership.(interface {
@@ -52,7 +57,9 @@ func normalizeRuleSKUConfigs(ctx context.Context, ownership RuleOwnership, userI
 		if !isMultiSpec && !profileKnown && strings.TrimSpace(name) != "" && strings.ContainsAny(name, ";；") {
 			isMultiSpec = true
 		}
-		if !isMultiSpec {
+		// 商品规格未知时（例如适用于全部商品的规则）保留用户明确填写的规格，静默清空会让动作对所有规格都发货。
+		explicitSpec := !profileKnown && strings.TrimSpace(name) != "" && strings.TrimSpace(value) != ""
+		if !isMultiSpec && !explicitSpec {
 			config["spec_name"], config["spec_value"] = "", ""
 		} else {
 			// normalized、err 保存规范化规格及校验错误。

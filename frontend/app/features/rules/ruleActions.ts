@@ -18,7 +18,7 @@ import { precheckRegexpExpression } from './regexpPrecheck';
 import { finishRuleSubmission,idleRuleSubmitState,startRuleSubmission,type RuleSubmitState } from './interactionState';
 import type { AutomationTriggerType,Card,DefaultReplyForm,DeliveryTemplate,Item,ReplyRule,RulesProps,RulesTab,ShippingRule,ShippingVariant } from './types';
 import { buildReviewActions,parseReviewPlan,validateReviewPlan } from './reviewPlan';
-import { adjustPriceTarget,boolFlag,buildAdjustPriceConfig,buildReviewConfig,cardActionsForTrigger,defaultRuleName,emptyVariant,hasCompleteTemplateBindings,isValidAdjustPrice,parseJSONObject,shouldReplaceGeneratedName,triggerMeta,withAllItemsConfirmation } from './utils';
+import { adjustPriceTarget,boolFlag,buildAdjustPriceConfig,buildReviewConfig,cardActionsForTrigger,defaultRuleName,emptyVariant,hasCompleteTemplateBindings,isValidAdjustPrice,parseJSONObject,shouldReplaceGeneratedName,triggerMeta,productMatchConfig,withAllItemsConfirmation } from './utils';
 import type { ToastValue } from './components/Toast';
 
 // RULE_TOAST_DURATION_MS 是关键词回复操作轻提示的展示时长（毫秒）。
@@ -213,7 +213,9 @@ export const useRuleActions = ({
     [editingAutomationRule?.cookie_id, editingAutomationRule?.item_id, items],
   );
   // isMultiSpecRule 表示当前商品是否需要填写规格名称和值。
-  const isMultiSpecRule = boolFlag(selectedRuleItem?.is_multi_spec);
+  const isMultiSpecRule = parseJSONObject(editingAutomationRule?.config_json).product_match_mode === 'name'
+    ? parseJSONObject(editingAutomationRule?.config_json).product_spec === 'multi'
+    : boolFlag(selectedRuleItem?.is_multi_spec);
   // currentTrigger 保存当前规则草稿的触发类型。
   const currentTrigger = (editingAutomationRule?.trigger_type || 'order_paid') as AutomationTriggerType;
   // currentMeta 保存当前触发类型的页面展示元数据。
@@ -303,13 +305,9 @@ export const useRuleActions = ({
 
   // openNewAutomationRule 创建指定类型的规则草稿并打开弹窗。
   const openNewAutomationRule = useCallback(/* openNewAction 创建新规则草稿。 */ (trigger: AutomationTriggerType = 'order_paid') => {
-    if (!selectedAccountId) {
-      alert('请先选择账号');
-      return;
-    }
     setEditingAutomationRule(buildAutomationDraft(trigger));
     setShowAutomationModal(true);
-  }, [buildAutomationDraft, selectedAccountId]);
+  }, [buildAutomationDraft]);
 
   // handleTriggerChange 切换规则触发类型并保留当前卡密组。
   const handleTriggerChange = useCallback(/* triggerAction 切换规则触发类型。 */ (trigger: AutomationTriggerType) => {
@@ -321,7 +319,7 @@ export const useRuleActions = ({
     setEditingAutomationRule({
       ...editingAutomationRule, trigger_type: trigger,
       name: shouldReplaceGeneratedName(editingAutomationRule.name) ? defaultRuleName(trigger, itemLabel) : editingAutomationRule.name,
-      card_group_id: currentCardID, config_json: trigger === 'review_missing_timeout' ? buildReviewConfig(editingAutomationRule.config_json) : '{}',
+      card_group_id: currentCardID, config_json: trigger === 'review_missing_timeout' ? buildReviewConfig(editingAutomationRule.config_json) : productMatchConfig(editingAutomationRule.config_json),
       actions: cardActionsForTrigger(trigger, currentCardID),
       variants: trigger === 'review_missing_timeout' || trigger === 'order_created' ? [] : (editingAutomationRule.variants?.length ? editingAutomationRule.variants : [{ ...emptyVariant(), card_id: currentCardID }]),
     });
@@ -331,11 +329,11 @@ export const useRuleActions = ({
   const handleAutomationItemChange = useCallback(/* itemAction 切换规则绑定商品。 */ (itemID: string) => {
     if (!editingAutomationRule) return;
     // item 保存当前账号下选择的商品。
-    const item = items.find(/* 当前回调查找切换后的商品。 */ candidate => candidate.cookie_id === (editingAutomationRule.cookie_id || selectedAccountId) && candidate.item_id === itemID);
+    const item = items.find(/* 当前回调以双键定位选择项；旧内部调用仅在草稿明确账号时接受裸商品 ID。 */ candidate => JSON.stringify([candidate.cookie_id, candidate.item_id]) === itemID || (!!editingAutomationRule.cookie_id && candidate.cookie_id === editingAutomationRule.cookie_id && candidate.item_id === itemID));
     // itemLabel 保存商品名称或商品 ID。
-    const itemLabel = item?.item_title || itemID;
+    const itemLabel = item?.item_title || item?.item_id || '';
     setEditingAutomationRule({
-      ...editingAutomationRule, item_id: itemID, item_title: item?.item_title || '', item_keyword: itemLabel,
+      ...editingAutomationRule, cookie_id: item?.cookie_id || editingAutomationRule.cookie_id || '', item_id: item?.item_id || '', item_title: item?.item_title || '', item_keyword: itemLabel,
       config_json: withAllItemsConfirmation(editingAutomationRule.config_json, false),
       name: shouldReplaceGeneratedName(editingAutomationRule.name) ? defaultRuleName(currentTrigger, itemLabel) : editingAutomationRule.name,
     });
@@ -394,7 +392,7 @@ export const useRuleActions = ({
     if (!editingAutomationRule || automationSubmitState.submitting) return;
     // trigger 保存当前规则触发类型。
     const trigger = (editingAutomationRule.trigger_type || 'order_paid') as AutomationTriggerType;
-    if (!editingAutomationRule.cookie_id) return alert('请选择账号');
+    if (parseJSONObject(editingAutomationRule.config_json).product_match_mode === 'name' && !String(parseJSONObject(editingAutomationRule.config_json).product_name || '').trim()) return alert('请填写商品名称');
     // variants 保存当前规格列表。
     const variants = editingAutomationRule.variants?.length ? editingAutomationRule.variants : [];
     if (trigger !== 'review_missing_timeout' && trigger !== 'order_created') {
@@ -433,9 +431,10 @@ export const useRuleActions = ({
     try {
       await updateShippingRule({ ...editingAutomationRule, trigger_type: trigger, name: (editingAutomationRule.name || '').trim() || defaultRuleName(trigger, selectedRuleItem?.item_title || editingAutomationRule.item_id || ''), config_json: trigger === 'review_missing_timeout' ? buildReviewConfig(editingAutomationRule.config_json) : (editingAutomationRule.config_json || '{}'), actions: trigger === 'review_missing_timeout' ? buildReviewActions(parseReviewPlan(editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger)), editingAutomationRule.actions, true) : trigger === 'order_created' ? saveActions : (editingAutomationRule.actions?.length ? editingAutomationRule.actions : cardActionsForTrigger(trigger, saveVariants[0]?.card_id || editingAutomationRule.card_group_id || 0)), variants: saveVariants });
       setShowAutomationModal(false);
-      await Promise.all([loadAutomationRules(), loadReferenceData()]);
-      alert('保存成功');
       succeeded = true;
+      // refreshed 表示保存后的列表刷新是否成功；规则已写入，刷新失败不能提示成保存失败，否则用户会重复创建。
+      const refreshed = await Promise.all([loadAutomationRules(), loadReferenceData()]).then(/* 刷新完成。 */ () => true, /* refreshError 是刷新失败原因。 */ refreshError => { console.error('刷新自动化规则失败:', refreshError); return false; });
+      alert(refreshed ? '保存成功' : '保存成功，但列表刷新失败，请手动刷新页面');
     } catch (/* error 表示自动化规则保存异常。 */ error) {
       console.error('保存自动化规则失败:', error);
       alert('保存失败：' + (error as Error).message);
@@ -522,15 +521,22 @@ export const useRuleActions = ({
     try { await deleteReplyRule(id, selectedAccountId); await loadReplyRules(); showReplyToast('success', '删除成功'); } catch (/* error 表示关键词回复删除异常。 */ error) { showReplyToast('error', '删除失败：' + (error as Error).message); }
   }, [loadReplyRules, selectedAccountId, showReplyToast]);
 
+  // defaultReplyRequest 是默认回复读取代次，只有最近一次选择的账号可以写入表单。
+  const defaultReplyRequest = useRef(0);
   // openDefaultReplyModal 加载指定账号的默认回复配置并打开弹窗。
   const openDefaultReplyModal = useCallback(/* openDefaultAction 加载默认回复草稿。 */ async (cookieID = selectedAccountId) => {
     if (!cookieID) return alert('请先选择账号');
+    // request 是本次读取的代次；读取期间改选其他账号后，旧结果不得写入新账号的表单。
+    const request = ++defaultReplyRequest.current;
     try {
       // data 保存服务端返回的默认回复配置。
       const data = await getDefaultReply(cookieID);
+      if (request !== defaultReplyRequest.current) return;
       setDefaultForm({ cookie_id: cookieID, enabled: data.enabled, reply_content: data.reply_content, reply_once: data.reply_once, reply_image_url: data.reply_image_url || '', reply_library_image_id: data.reply_library_image_id || 0 });
-    } catch {
-      setDefaultForm({ cookie_id: cookieID, enabled: false, reply_content: '', reply_once: false, reply_image_url: '', reply_library_image_id: 0 });
+    } catch (/* error 是默认回复读取失败原因。 */ error) {
+      // 读取失败时不打开空表单：保存它会清空该账号已有的默认回复。
+      if (request === defaultReplyRequest.current) alert('读取默认回复失败：' + (error as Error).message);
+      return;
     }
     setShowDefaultModal(true);
   }, [selectedAccountId]);

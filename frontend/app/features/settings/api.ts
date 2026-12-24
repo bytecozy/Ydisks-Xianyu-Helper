@@ -4,7 +4,7 @@ import { normalizeSystemSettingsUpdate,SENSITIVE_SYSTEM_SETTING_KEYS } from '../
 import { type RequestControlOptions } from '../../../shared/http/client';
 import type { SystemSettingsUpdate } from '../../../shared/api-contract/settings';
 export type * from './models';
-export { normalizeSystemSettingsUpdate } from '../../../shared/api-contract/settings';
+export { normalizeSystemSettingsUpdate,SENSITIVE_SYSTEM_SETTING_KEYS } from '../../../shared/api-contract/settings';
 export type { SensitiveSettingChange,SystemSettingsUpdate } from '../../../shared/api-contract/settings';
 
 /** 设置页面使用的会话状态传输契约，避免跨 feature 依赖。 */
@@ -45,11 +45,11 @@ const normalizeSettings = (settings: Record<string, unknown>): SystemSettings =>
 
 /** 修改当前管理员的密码。 */
 export const changePassword = async (currentPassword: string, newPassword: string): Promise<OperationResponse> =>
-  runContractRequest(/* signal 是本次管理员密码更新请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/session/password', { body: { current_password: currentPassword, new_password: newPassword }, signal }));
+  runContractRequest(/* signal 是本次管理员密码更新请求的超时与取消控制信号。 */ signal => contractClient.POST('/api/v1/session/password', { body: { current_password: currentPassword, new_password: newPassword }, signal }), { skipAuthLogout: true });
 
 /** 修改当前管理员的登录名称与可选密码。 */
 export const updateLoginCredentials = async (data: { /** 当前密码用于服务端重新验证身份。 */ current_password: string; /** 新的管理员名称。 */ new_username: string; /** 可选的新密码。 */ new_password?: string }, options?: RequestControlOptions): Promise<OperationResponse> =>
-  runContractRequest(/* signal 是本次管理员凭据更新请求的超时与取消控制信号。 */ signal => contractClient.PUT('/api/v1/session/credentials', { body: data, signal }), options);
+  runContractRequest(/* signal 是本次管理员凭据更新请求的超时与取消控制信号。 */ signal => contractClient.PUT('/api/v1/session/credentials', { body: data, signal }), { ...options, skipAuthLogout: true });
 
 /** 获取系统设置；仅保留敏感值是否已配置的状态，不接收敏感明文。 */
 export const getSystemSettings = async (options?: RequestControlOptions): Promise<SystemSettings> => {
@@ -117,7 +117,16 @@ export type APIAccessScope =
   | 'chat:takeover'
   | 'replies:manage'
   | 'automation:read'
-  | 'automation:manage';
+  | 'automation:manage'
+  | 'cards:read'
+  | 'cards:manage'
+  | 'library:read'
+  | 'library:manage'
+  | 'accounts:manage'
+  | 'items:manage'
+  | 'chat:manage'
+  | 'analytics:read'
+  | 'notifications:read';
 
 /** 外部 API 访问令牌的非敏感管理摘要。 */
 export interface APIAccessTokenSummary {
@@ -137,7 +146,7 @@ export interface APIAccessTokenSummary {
   last_used_at: number;
   /** 撤销时间；0 表示尚未撤销。 */
   revoked_at: number;
-  /** 每小时写请求上限；0 表示不限（仅升级前签发的令牌）。 */
+  /** 每小时写请求上限，0 表示不限。 */
   write_limit_per_hour: number;
 }
 
@@ -185,8 +194,10 @@ export const createAPIAccessToken = async (input: {
   scopes: APIAccessScope[];
   /** 有效期天数，0 由服务端使用默认值。 */
   expires_in_days: number;
-  /** 每小时写请求上限；省略时由服务端使用默认值 60。 */
+  /** 每小时写请求上限，未选择不限时默认每小时 60 次。 */
   write_limit_per_hour?: number;
+  /** 显式选择不限时设为 true，并省略有限的写请求上限。 */
+  unlimited_writes?: boolean;
 }): Promise<APIAccessTokenCreatedResponse> =>
   runContractRequest(signal => contractClient.POST('/api/v1/access-tokens', { body: input, signal }));
 

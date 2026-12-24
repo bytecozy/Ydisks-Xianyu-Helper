@@ -41,6 +41,8 @@ type RefreshSoldOrder struct {
 	BuyerID string
 	// CreatedAt 是平台记录的买家下单时间。
 	CreatedAt string
+	// CompletedAt 是平台记录的订单确认收货时间（RFC3339 UTC）。
+	CompletedAt string
 	// OrderStatus 是归一化后的订单状态。
 	OrderStatus string
 	// Quantity 是购买数量。
@@ -75,6 +77,8 @@ type RefreshSoldFetchResult struct {
 	Orders []RefreshSoldOrder
 	// CookieUpdate 是请求期间观察到的 Cookie 会话变化。
 	CookieUpdate RefreshCookieUpdate
+	// SkipMissingCleanup 表示本次同步来自非全量历史回退列表（如个人号 standard 接口），必须跳过缺失订单软删除。
+	SkipMissingCleanup bool
 }
 
 // RefreshCookieUpdate 描述平台请求观察到的 Cookie Jar 更新。
@@ -205,8 +209,8 @@ type RefreshRepository interface {
 	UpsertOrder(ctx context.Context, orderID string, options UpsertOptions) error
 	// BatchUpsertOrders 在单个事务中批量执行归属校验与版本 CAS；任一订单失败时整批回滚。
 	BatchUpsertOrders(ctx context.Context, rows []RefreshOrderWrite) error
-	// SoftDeleteMissingOrders 标记远端订单列表中缺失的本地订单。
-	SoftDeleteMissingOrders(ctx context.Context, cookieID string, activeIDs map[string]struct{}) (int, error)
+	// SoftDeleteMissingOrders 标记远端订单列表中缺失的本地订单，只处理下单时间在 [createdSince, createdBefore) 内的订单。
+	SoftDeleteMissingOrders(ctx context.Context, cookieID string, activeIDs map[string]struct{}, createdSince, createdBefore time.Time) (int, error)
 	// ListOrdersByCookieCursor 保留显式详情补全的兼容读取能力；批量订单列表同步不会调用它。
 	ListOrdersByCookieCursor(ctx context.Context, cookieID string, limit int, afterCreatedAt, afterOrderID string) ([]OrderRow, error)
 }
@@ -404,9 +408,21 @@ func (s *RefreshService) Refresh(ctx context.Context, userID int64, cookieID, st
 	summary := RefreshSummary{}
 	// results 保存逐账号或逐订单结果。
 	results := make([]RefreshOrderResult, 0)
+	// enabledIDs 保存当前启用中的账号集合；nil 表示仓储不支持或读取失败，保持原有全量尝试行为。
+	enabledIDs := s.enabledAccountSet(ctx, userID)
 	if s.runtime.SoldAvailable() {
 		// currentCookieID 是当前执行订单发现的账号标识。
 		for _, currentCookieID := range cookieIDs {
+			if enabledIDs != nil {
+				// enabled 表示当前账号是否处于启用状态；停用账号不向平台发起请求，也不计入失败。
+				if _, enabled := enabledIDs[currentCookieID]; !enabled {
+					results = append(results, RefreshOrderResult{
+						CookieID: currentCookieID, Stage: "discover", Success: true,
+						Message: "账号已停用，已跳过同步",
+					})
+					continue
+				}
+			}
 			// discovered、updated、discoveryResult、discoveryErr 保存账号发现结果。
 			discovered, updated, discoveryResult, discoveryErr := s.discoverAccount(ctx, userID, currentCookieID)
 			summary.Discovered += discovered
@@ -444,6 +460,34 @@ func (s *RefreshService) Refresh(ctx context.Context, userID int64, cookieID, st
 	return finishOrderRefresh(summary, results, fmt.Sprintf("订单列表同步完成，发现 %d 个新订单", summary.Discovered)), nil
 }
 
+// enabledAccountLister 是可选仓储端口：能直接列出已启用账号时，批量同步跳过停用账号。
+// 使用可选接口避免既有实现和测试替身全部改写。
+type enabledAccountLister interface {
+	// ListOwnedEnabledIDs 返回指定用户当前启用中的账号标识。
+	ListOwnedEnabledIDs(ctx context.Context, userID int64) ([]string, error)
+}
+
+// enabledAccountSet 读取用户已启用账号集合；仓储不支持或读取失败时返回 nil，保持原有行为。
+func (s *RefreshService) enabledAccountSet(ctx context.Context, userID int64) map[string]struct{} {
+	// lister、ok 表示仓储是否具备已启用账号列表查询能力。
+	lister, ok := s.repository.(enabledAccountLister)
+	if !ok {
+		return nil
+	}
+	// ids、err 保存已启用账号列表及查询错误。
+	ids, err := lister.ListOwnedEnabledIDs(ctx, userID)
+	if err != nil {
+		return nil
+	}
+	// set 是便于按账号标识常数时间判定的集合。
+	set := make(map[string]struct{}, len(ids))
+	// id 是当前已启用账号标识。
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set
+}
+
 // refreshDiscoveryResult 保存单账号发现阶段的内部结果。
 type refreshDiscoveryResult struct {
 	// Restored 和 Reassigned 分别统计同账号恢复与历史归属修正，避免冒充新订单。
@@ -467,6 +511,8 @@ func (s *RefreshService) discoverAccount(ctx context.Context, userID int64, cook
 	if ctx.Err() != nil {
 		return 0, 0, emptyResult, ctx.Err()
 	}
+	// startedAt 是本次列表读取开始时间；预留一分钟容纳本机与平台的时钟差，此后到达的订单不参与缺失清理。
+	startedAt := time.Now().UTC().Add(-time.Minute)
 	// generation 登记本次独立代次，成功、失败和取消返回时都只清理自身映射。
 	generation := s.beginDiscovery(ctx, cookieID)
 	defer s.finishDiscovery(cookieID, generation)
@@ -526,11 +572,11 @@ func (s *RefreshService) discoverAccount(ctx context.Context, userID int64, cook
 		}
 		return state.discovered, state.updated, result, discoveryErr
 	}
-	// writeErr 保存已隔离归属冲突；存在冲突时不得清理缺失订单。
+	// writeErr 保存已隔离归属冲突；存在冲突或本次同步走非全量回退路径时不得清理缺失订单。
 	writeErr := state.blockedErr
-	if writeErr == nil {
+	if writeErr == nil && !fetchResult.SkipMissingCleanup {
 		// deleted、deleteErr 保存完整快照成功处理后的缺失清理结果，有冲突或写入失败时不清理。
-		deleted, deleteErr := s.repository.SoftDeleteMissingOrders(ctx, cookieID, state.activeIDs)
+		deleted, deleteErr := s.repository.SoftDeleteMissingOrders(ctx, cookieID, state.activeIDs, time.Now().UTC().Add(-soldOrderCleanupMaxAge), startedAt)
 		result.SoftDeleted = deleted
 		if deleteErr != nil {
 			writeErr = fmt.Errorf("标记缺失订单失败: %w", deleteErr)

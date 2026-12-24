@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"time"
 	orderapp "xianyu-go/internal/application/orders"
 	"xianyu-go/internal/db"
 )
@@ -26,6 +27,11 @@ func (r OrderRepository) ExistsOwned(ctx context.Context, userID int64, cookieID
 // ListOwnedIDs 委托用户账号列表查询。
 func (r OrderRepository) ListOwnedIDs(ctx context.Context, userID int64) ([]string, error) {
 	return r.store.Cookies.ListOwnedIDs(ctx, userID)
+}
+
+// ListOwnedEnabledIDs 委托已启用账号列表查询；批量订单同步据此跳过停用账号。
+func (r OrderRepository) ListOwnedEnabledIDs(ctx context.Context, userID int64) ([]string, error) {
+	return r.store.Cookies.ListOwnedEnabledIDs(ctx, userID)
 }
 
 // ListOrdersForUser 委托用户订单列表查询。
@@ -204,7 +210,7 @@ func (w orderWriter) UpsertItemBasic(ctx context.Context, item orderapp.ItemWrit
 func (w orderWriter) UpsertOrder(ctx context.Context, orderID string, options orderapp.UpsertOptions) error {
 	return w.transaction.UpsertOrder(ctx, orderID, db.OrderUpsertOpts{
 		ItemID: options.ItemID, BuyerID: options.BuyerID, CookieID: options.CookieID,
-		CreatedAt:   options.CreatedAt,
+		CreatedAt: options.CreatedAt, CompletedAt: options.CompletedAt,
 		OrderStatus: options.OrderStatus, SpecName: options.SpecName, SpecValue: options.SpecValue,
 		Quantity: options.Quantity, Amount: options.Amount, ReceiverName: options.ReceiverName,
 		ReceiverPhone: options.ReceiverPhone, ReceiverAddr: options.ReceiverAddress,
@@ -218,7 +224,7 @@ func (w orderWriter) UpsertOrder(ctx context.Context, orderID string, options or
 func (r OrderRepository) UpsertOrder(ctx context.Context, orderID string, opts orderapp.UpsertOptions) error {
 	return NormalizeOrderError(r.store.Orders.Upsert(ctx, orderID, db.OrderUpsertOpts{
 		ItemID: opts.ItemID, BuyerID: opts.BuyerID, CookieID: opts.CookieID,
-		CreatedAt:   opts.CreatedAt,
+		CreatedAt: opts.CreatedAt, CompletedAt: opts.CompletedAt,
 		OrderStatus: opts.OrderStatus, SpecName: opts.SpecName, SpecValue: opts.SpecValue,
 		Quantity: opts.Quantity, Amount: opts.Amount, ReceiverName: opts.ReceiverName,
 		ReceiverPhone: opts.ReceiverPhone, ReceiverAddr: opts.ReceiverAddress,
@@ -237,7 +243,7 @@ func (r OrderRepository) BatchUpsertOrders(ctx context.Context, rows []orderapp.
 	converted := make([]db.BatchOrderUpsert, 0, len(rows))
 	// row 是当前待转换的应用层批量订单记录。
 	for _, row := range rows {
-		converted = append(converted, db.BatchOrderUpsert{OrderID: row.OrderID, Options: db.OrderUpsertOpts{ItemID: row.Options.ItemID, BuyerID: row.Options.BuyerID, CookieID: row.Options.CookieID, CreatedAt: row.Options.CreatedAt, OrderStatus: row.Options.OrderStatus, SpecName: row.Options.SpecName, SpecValue: row.Options.SpecValue, Quantity: row.Options.Quantity, Amount: row.Options.Amount, ReceiverName: row.Options.ReceiverName, ReceiverPhone: row.Options.ReceiverPhone, ReceiverAddr: row.Options.ReceiverAddress, ReceiverCity: row.Options.ReceiverCity, ChatID: row.Options.ChatID, IsBargain: row.Options.IsBargain, SystemShipped: row.Options.SystemShipped, PlatformSnapshot: row.Options.PlatformSnapshot}})
+		converted = append(converted, db.BatchOrderUpsert{OrderID: row.OrderID, Options: db.OrderUpsertOpts{ItemID: row.Options.ItemID, BuyerID: row.Options.BuyerID, CookieID: row.Options.CookieID, CreatedAt: row.Options.CreatedAt, CompletedAt: row.Options.CompletedAt, OrderStatus: row.Options.OrderStatus, SpecName: row.Options.SpecName, SpecValue: row.Options.SpecValue, Quantity: row.Options.Quantity, Amount: row.Options.Amount, ReceiverName: row.Options.ReceiverName, ReceiverPhone: row.Options.ReceiverPhone, ReceiverAddr: row.Options.ReceiverAddress, ReceiverCity: row.Options.ReceiverCity, ChatID: row.Options.ChatID, IsBargain: row.Options.IsBargain, SystemShipped: row.Options.SystemShipped, PlatformSnapshot: row.Options.PlatformSnapshot}})
 	}
 	if r.store == nil || r.store.OrderWrites == nil {
 		return errors.New("订单写入 Unit of Work 未初始化")
@@ -269,8 +275,8 @@ func (r OrderRepository) UpdateRenewalCookie(ctx context.Context, cookieID, valu
 }
 
 // SoftDeleteMissingOrders 委托账号远端缺失订单清理。
-func (r OrderRepository) SoftDeleteMissingOrders(ctx context.Context, cookieID string, activeIDs map[string]struct{}) (int, error) {
-	return r.store.Orders.SoftDeleteMissingForCookie(ctx, cookieID, activeIDs)
+func (r OrderRepository) SoftDeleteMissingOrders(ctx context.Context, cookieID string, activeIDs map[string]struct{}, createdSince, createdBefore time.Time) (int, error) {
+	return r.store.Orders.SoftDeleteMissingForCookie(ctx, cookieID, activeIDs, createdSince, createdBefore)
 }
 
 // ListOrdersByCookieCursor 委托订单复合游标查询并转换应用层模型。
@@ -381,3 +387,76 @@ var _ orderapp.Repository = OrderRepository{}
 var _ orderapp.UnitOfWork = OrderRepository{}
 var _ orderapp.Writer = orderWriter{}
 var _ orderapp.RefreshJobRepository = OrderRepository{}
+
+// ListConversationOrders 委托账号与买家维度的本地订单查询，最多返回 limit 条。
+func (r OrderRepository) ListConversationOrders(ctx context.Context, cookieID, buyerID string, limit int) ([]orderapp.Order, error) {
+	// rows 是数据库订单实体。
+	rows, err := r.store.Orders.ListByCookieBuyer(ctx, cookieID, buyerID, limit)
+	if err != nil {
+		return nil, err
+	}
+	// orders 是转换后的应用层订单。
+	orders := make([]orderapp.Order, 0, len(rows))
+	// index 是当前转换的订单下标。
+	for index := range rows {
+		orders = append(orders, *orderFromDB(&rows[index]))
+	}
+	return orders, nil
+}
+
+// ListRefundChecks 委托退款回调记录查询并按订单号分组。
+func (r OrderRepository) ListRefundChecks(ctx context.Context, userID int64, orderIDs []string) (map[string][]orderapp.RefundCheck, error) {
+	// rows 是数据库回调记录。
+	rows, err := r.store.RefundChecks.ListByOrders(ctx, userID, orderIDs)
+	if err != nil {
+		return nil, err
+	}
+	// grouped 按订单号保存转换后的结论。
+	grouped := make(map[string][]orderapp.RefundCheck, len(orderIDs))
+	// staleBefore 是 pending 记录被视为中断的时间点；进程崩溃后记录会一直停在 pending，界面不能永远显示“正在查询”。
+	staleBefore := time.Now().Unix() - db.RefundCheckStaleSeconds
+	// row 是当前转换的回调记录。
+	for _, row := range rows {
+		if row.Status == db.RefundCheckPending && row.UpdatedAt <= staleBefore {
+			row.Status, row.ErrorReason = db.RefundCheckFailed, "interrupted"
+		}
+		grouped[row.OrderID] = append(grouped[row.OrderID], orderapp.RefundCheck{CardID: row.CardID, EventKey: row.EventKey, Status: row.Status, Message: row.Message,
+			MessageStatus: row.MessageStatus, HTTPStatus: row.HTTPStatus, ErrorReason: row.ErrorReason, Attempts: row.Attempts, UpdatedAt: row.UpdatedAt})
+	}
+	return grouped, nil
+}
+
+// OrderRefundAPIStatus 读取订单在 cookieID 账号下的 API 售出记录，并用卡密组脱敏摘要判断是否配置了退款 API；不读取完整模板。
+func (r OrderRepository) OrderRefundAPIStatus(ctx context.Context, userID int64, cookieID, orderID string) (orderapp.RefundAPIStatus, error) {
+	// status 是待返回的状态。
+	status := orderapp.RefundAPIStatus{}
+	// records 是订单已发卡密台账。
+	records, err := r.store.Cards.ListSaleRecordsByOrder(ctx, userID, orderID)
+	if err != nil {
+		return status, err
+	}
+	// seen 记录已检查过的卡密组，避免同一卡密组重复读取。
+	seen := map[int64]bool{}
+	// record 是当前检查的台账。
+	for _, record := range records {
+		if record.CardType != "api" || record.CookieID != cookieID || seen[record.CardID] {
+			continue
+		}
+		seen[record.CardID] = true
+		status.APIDelivered = true
+		status.APIGroups++
+		// card、cardErr 是卡密组脱敏摘要；卡密组已删除时视为未配置。
+		card, cardErr := r.store.Cards.GetSummary(ctx, record.CardID)
+		if errors.Is(cardErr, db.ErrNotFound) {
+			continue
+		}
+		if cardErr != nil {
+			return status, cardErr
+		}
+		if card.UserID == userID && card.APIConfigSummary != nil && card.APIConfigSummary.RefundConfigured {
+			status.RefundConfigured = true
+			status.RefundConfiguredGroups++
+		}
+	}
+	return status, nil
+}

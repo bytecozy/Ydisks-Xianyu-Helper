@@ -52,6 +52,10 @@ type manualTakeoverTracker struct {
 	systemSent map[string][]systemSentRecord
 	// lastManualAt 按会话保存最近一次人工发送时间。
 	lastManualAt map[string]time.Time
+	// explicitHandoffs 保存显式转人工的截止时间；零时间表示手动恢复，受 mu 保护。
+	explicitHandoffs map[string]time.Time
+	// handoffVersions 保存有界会话代际；交回后仍保留，拒绝旧请求清除新接管。
+	handoffVersions map[string]int64
 	// lastNotifiedAt 按会话保存最近一次发送“请求人工客服”通知的时间，用于通知去重。
 	lastNotifiedAt map[string]time.Time
 	// seenEchoKeys 保存已经参与过人工判定的平台消息 ID，防止同一回显重复到达时被二次判定。
@@ -65,11 +69,13 @@ type manualTakeoverTracker struct {
 // newManualTakeoverTracker 创建账号级人工介入跟踪器。
 func newManualTakeoverTracker() *manualTakeoverTracker {
 	return &manualTakeoverTracker{
-		systemSent:     make(map[string][]systemSentRecord),
-		lastManualAt:   make(map[string]time.Time),
-		lastNotifiedAt: make(map[string]time.Time),
-		seenEchoKeys:   make(map[string]struct{}),
-		now:            time.Now,
+		systemSent:       make(map[string][]systemSentRecord),
+		lastManualAt:     make(map[string]time.Time),
+		explicitHandoffs: make(map[string]time.Time),
+		handoffVersions:  make(map[string]int64),
+		lastNotifiedAt:   make(map[string]time.Time),
+		seenEchoKeys:     make(map[string]struct{}),
+		now:              time.Now,
 	}
 }
 
@@ -96,6 +102,65 @@ func (t *manualTakeoverTracker) recordSystemSend(chatID, messageType, content st
 	}
 	t.systemSent[key] = append(records, systemSentRecord{messageType: normalizeOutgoingEchoType(messageType), content: strings.TrimSpace(content), at: now})
 	t.evictOldestSystemChatLocked()
+}
+
+// manualMark 描述一次网页人工发送对人工介入标记的替换：at 是新标记时间，previous 是旧标记时间（零值表示原本没有）。
+type manualMark struct {
+	// at 是本次写入的标记时间；零值表示没有写入。
+	at time.Time
+	// previous 是写入前仍有效的标记时间。
+	previous time.Time
+	// pendingSeq 是写入前已到达的买家消息最大登记序号，送达后只丢弃不超过它的等待消息。
+	pendingSeq uint64
+	// pendingEntry 是写入前被停止的合并计时，发送失败时按剩余时长恢复；没有计时则为 nil。
+	pendingEntry *debounceEntry
+}
+
+// forgetSystemSend 删除最近一条与类型和正文相同的系统发送记录，用于平台明确拒绝的发送。
+func (t *manualTakeoverTracker) forgetSystemSend(chatID, messageType, content string) {
+	if t == nil {
+		return
+	}
+	// key、wantType、wantContent 是归一化后的会话标识、消息类型与正文，与登记时保持一致。
+	key, wantType, wantContent := normalizeOutgoingIdentity(chatID), normalizeOutgoingEchoType(messageType), strings.TrimSpace(content)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// records 是该会话尚未被回显消费的系统发送记录。
+	records := t.systemSent[key]
+	for // index 从最新一条向前查找，避免删掉更早且仍等待回显的同文消息。
+	index := len(records) - 1; index >= 0; index-- {
+		if records[index].messageType != wantType || records[index].content != wantContent {
+			continue
+		}
+		records = append(records[:index], records[index+1:]...)
+		if len(records) == 0 {
+			delete(t.systemSent, key)
+		} else {
+			t.systemSent[key] = records
+		}
+		return
+	}
+}
+
+// restoreManual 撤销 mark 对应的人工介入标记；期间已有更新的人工回复时保持不变。
+func (t *manualTakeoverTracker) restoreManual(chatID string, mark manualMark) {
+	if t == nil || mark.at.IsZero() {
+		return
+	}
+	// key 是归一化后的会话标识。
+	key := normalizeOutgoingIdentity(chatID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// current、ok 是当前标记时间及其是否存在。
+	if current, ok := t.lastManualAt[key]; !ok || !current.Equal(mark.at) {
+		return
+	}
+	if mark.previous.IsZero() {
+		delete(t.lastManualAt, key)
+	} else {
+		t.lastManualAt[key] = mark.previous
+	}
+	t.advanceHandoffLocked(key)
 }
 
 // observeOwnEcho 判定一条自身 WebSocket 回显是否为人工发送；是则记录人工介入时间并返回 true。
@@ -131,6 +196,7 @@ func (t *manualTakeoverTracker) observeOwnEcho(echo OutgoingChatMessage, sentAt 
 		return false
 	}
 	t.lastManualAt[chatID] = now
+	t.advanceHandoffLocked(chatID)
 	t.evictOldestTimeLocked(t.lastManualAt)
 	return true
 }
@@ -148,6 +214,7 @@ func (t *manualTakeoverTracker) markManual(chatID string, at time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.lastManualAt[key] = at
+	t.advanceHandoffLocked(key)
 	t.evictOldestTimeLocked(t.lastManualAt)
 }
 
@@ -174,12 +241,32 @@ func (t *manualTakeoverTracker) manualSince(chatID string) (time.Time, bool) {
 
 // isPaused 判断会话在 window 时长的人工介入暂停窗口内；window 非正表示功能关闭。
 func (t *manualTakeoverTracker) isPaused(chatID string, window time.Duration) bool {
+	// paused 是显式操作门禁，不受自动检测零时长开关影响。
+	if paused, _ := t.explicitPause(chatID); paused {
+		return true
+	}
 	if t == nil || window <= 0 {
 		return false
 	}
 	// at、ok 是最近一次人工介入时间。
 	at, ok := t.manualSince(chatID)
 	return ok && t.now().Sub(at) < window
+}
+
+// explicitPause 返回 chatID 的显式接管状态与截止时间；到期仅删除自身记录，不改变自动人工介入记录。
+func (t *manualTakeoverTracker) explicitPause(chatID string) (bool, time.Time) {
+	if t == nil {
+		return false, time.Time{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// until、exists 是该规范会话的显式接管记录。
+	until, exists := t.explicitHandoffs[normalizeOutgoingIdentity(chatID)]
+	if exists && !until.IsZero() && !t.now().Before(until) {
+		delete(t.explicitHandoffs, normalizeOutgoingIdentity(chatID))
+		return false, time.Time{}
+	}
+	return exists, until
 }
 
 // claimManualNotification 领取会话的“请求人工客服”通知发送权；去重窗口内重复领取返回 false。

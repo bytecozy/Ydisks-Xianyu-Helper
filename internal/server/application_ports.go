@@ -72,6 +72,8 @@ type OrdersPort interface {
 	RevokeOwnership(ctx context.Context, userID int64, orderID string) error
 	// SendReviewGift 在评价卡片漏收时为订单补发一次评价赠品，与评价卡片共用防重。
 	SendReviewGift(ctx context.Context, userID int64, orderID string) (orderapp.ReviewGiftOutcome, error)
+	// ConversationOrders 只读返回聊天会话关联的本地订单及退款 API 结论，账号必须属于当前用户。
+	ConversationOrders(ctx context.Context, query orderapp.ConversationQuery) (orderapp.ConversationResult, error)
 }
 
 // OrderRefreshJobsPort 定义订单刷新任务 HTTP 接口所需的最小能力。
@@ -220,6 +222,8 @@ type AccountTasksPort interface {
 
 // ChatPort 定义聊天 HTTP 端点消费的会话、消息和平台投递能力。
 type ChatPort interface {
+	// chatHandoffPort 提供本地门禁读取与切换，不扩展聊天消息发送职责。
+	chatHandoffPort
 	SendingAvailable() bool
 	ImageUploadAvailable() bool
 	Subscribe(context.Context, int64) (<-chan chatapp.Event, func(), error)
@@ -331,15 +335,11 @@ type CardsPort interface {
 	Create(context.Context, int64, cardsapp.Draft) (int64, error)
 	Update(context.Context, int64, int64, cardsapp.Draft) error
 	Delete(context.Context, int64, int64) error
+	// DeleteRestricted 供访问令牌删除卡券组，拒绝 API 卡。
+	DeleteRestricted(context.Context, int64, int64) error
 	AppendData(context.Context, int64, int64, string) (int, error)
-	// ListSaleRecords 分页读取所属卡密组的售出记录。
-	ListSaleRecords(context.Context, int64, int64, cardsapp.SaleListInput) (cardsapp.SalePage, error)
-	// ExportUnsold 导出 data 卡密组当前未售库存。
-	ExportUnsold(context.Context, int64, int64) (cardsapp.Export, error)
-	// ExportSold 导出卡密组的售出记录 CSV。
-	ExportSold(context.Context, int64, int64) (cardsapp.Export, error)
-	// SaleRecordsByOrder 读取用户名下某订单已发出的卡密（不限发出账号）；调用方必须先确认订单归属。
-	SaleRecordsByOrder(context.Context, int64, string) ([]cardsapp.SaleRecord, error)
+	// CardSalesPort 提供售出台账的读取、导出、手动补录与成本修正能力。
+	CardSalesPort
 }
 
 // APIRequestTesterPort 定义卡券 API 测试请求所需的最小应用能力。
@@ -370,6 +370,10 @@ type AgentReplyPort interface {
 	Get(context.Context, int64, string) (agentreplyapp.Settings, error)
 	Update(context.Context, int64, string, agentreplyapp.Draft) (agentreplyapp.Settings, error)
 	Test(context.Context, int64, string, agentreplyapp.TestInput) (agentreplyapp.TestResult, error)
+	// GetGlobal、UpdateGlobal、TestGlobal 仅使用认证用户，不接收目标账号或目标用户标识。
+	GetGlobal(context.Context, int64) (agentreplyapp.Settings, error)
+	UpdateGlobal(context.Context, int64, agentreplyapp.Draft) (agentreplyapp.Settings, error)
+	TestGlobal(context.Context, int64, agentreplyapp.TestInput) (agentreplyapp.TestResult, error)
 }
 
 // KeywordsPort 定义关键词与指定商品回复能力。
@@ -507,6 +511,8 @@ type ApplicationPorts struct {
 	itemGreetings ItemGreetingsPort
 	// agentReplies 是账号外部 Agent 回复配置与连接测试用例。
 	agentReplies AgentReplyPort
+	// itemGroups 是商品分组用例；可选，未装配时相关接口返回 503。
+	itemGroups ItemGroupsPort
 	// library 是本地资源库用例。
 	library LibraryPort
 	// keywords 是关键词回复用例。
@@ -577,9 +583,11 @@ type ApplicationPortsInput struct {
 	ItemGreetings          ItemGreetingsPort
 	// AgentReplies 是账号外部 Agent 回复配置与连接测试用例。
 	AgentReplies AgentReplyPort
-	Library      LibraryPort
-	Keywords     KeywordsPort
-	Settings     SettingsPort
+	// ItemGroups 是商品分组用例；可选，未装配时相关接口返回 503。
+	ItemGroups ItemGroupsPort
+	Library    LibraryPort
+	Keywords   KeywordsPort
+	Settings   SettingsPort
 	// NetworkAccess 是局域网访问开关用例。
 	NetworkAccess NetworkAccessPort
 	Admin         AdminPort
@@ -602,13 +610,12 @@ func NewApplicationPorts(input ApplicationPortsInput) *ApplicationPorts {
 		accountSummaries: input.AccountSummaries, accountTasks: input.AccountTasks, chat: input.Chat,
 		uncertainNotifications: input.UncertainNotifications, notificationChannels: input.NotificationChannels,
 		analytics: input.Analytics, automationIssues: input.AutomationIssues, automationAudit: input.AutomationAudit, automationRules: input.AutomationRules,
-		cards: input.Cards, deliveryTemplates: input.DeliveryTemplates, apiRequestTester: input.APIRequestTester, publishAutomationRules: input.PublishAutomationRules, defaultReplies: input.DefaultReplies, itemGreetings: input.ItemGreetings, agentReplies: input.AgentReplies, library: input.Library,
+		cards: input.Cards, deliveryTemplates: input.DeliveryTemplates, apiRequestTester: input.APIRequestTester, publishAutomationRules: input.PublishAutomationRules, defaultReplies: input.DefaultReplies, itemGreetings: input.ItemGreetings, agentReplies: input.AgentReplies, itemGroups: input.ItemGroups, library: input.Library,
 		keywords: input.Keywords, settings: input.Settings, networkAccess: input.NetworkAccess, admin: input.Admin, runtimeLogs: input.RuntimeLogs, apiAccessTokens: input.APIAccessTokens, goofishItems: input.GoofishItems,
 	}
 }
 
-// validate 确认组合根已经为 HTTP 路由绑定全部必需应用 Port。
-// 此处只校验启动期容器完整性，不在请求期创建、替换或查找任何依赖。
+// validate 确认组合根已经为 HTTP 路由绑定全部必需应用 Port；只校验启动期容器完整性，不在请求期创建、替换或查找任何依赖。
 func (ports *ApplicationPorts) validate() error {
 	if ports == nil {
 		return fmt.Errorf("应用 Port 容器不能为空")

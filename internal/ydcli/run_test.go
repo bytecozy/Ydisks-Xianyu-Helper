@@ -100,9 +100,32 @@ func TestRequests(t *testing.T) {
 		{[]string{"orders", "get", "a/b"}, "GET", "/api/v1/orders/a%2Fb", ""},
 		{[]string{"chat", "send", "--account_id", "a", "--chat_id", "c", "--peer_user_id", "p", "--text", "hi", "--yes"}, "POST", "/api/v1/chat/messages", `"text":"hi"`},
 		{[]string{"chat", "takeover", "a", "--minutes", "5", "--scope", "ai"}, "PUT", "/api/v1/chat/manual-takeover/a", `"manual_takeover_minutes":5`},
+		{[]string{"chat", "handoff", "--account_id", "a", "--chat_id", "same", "--mode", "human", "--version", "0"}, "PUT", "/api/v1/chat/sessions/handoff", `"mode":"human"`},
 		{[]string{"automation", "rules", "create", "--file", payload}, "POST", "/api/v1/automation-rules", `{"name":"a"}`},
 		{[]string{"automation", "resolve", "run", "7", "--yes"}, "POST", "/api/v1/automation-runs/7/resolve", `{}`},
 		{[]string{"items", "publish", "--field", "title=t", "--attach", "images=" + payload, "--yes"}, "POST", "/api/v1/items/publish", `filename="rule.json"`},
+		{[]string{"cards", "create", "--file", payload}, "POST", "/api/v1/cards", `{"name":"a"}`},
+		{[]string{"cards", "delete", "7", "--yes"}, "DELETE", "/api/v1/cards/7", ""},
+		{[]string{"library", "images", "upload", "--attach", "files=" + payload}, "POST", "/api/v1/library/images", `name="files"; filename="rule.json"`},
+		{[]string{"library", "templates", "create", "--file", payload}, "POST", "/api/v1/library/product-templates", `{"name":"a"}`},
+		{[]string{"library", "templates", "update", "7", "--file", payload}, "PUT", "/api/v1/library/product-templates/7", `{"name":"a"}`},
+		{[]string{"library", "publish-preview", "--file", payload}, "POST", "/api/v1/library/product-templates/publish-preview", `{"name":"a"}`},
+		{[]string{"accounts", "auto-confirm", "set", "a", "--auto_confirm", "false", "--yes"}, "PUT", "/api/v1/accounts/a/auto-confirm", `{"auto_confirm":false}`},
+		{[]string{"accounts", "pause", "set", "a", "--pause_duration", "0", "--yes"}, "PUT", "/api/v1/accounts/a/pause-duration", `{"pause_duration":0}`},
+		{[]string{"accounts", "remark", "a", "--remark", ""}, "PUT", "/api/v1/accounts/a/remark", `{"remark":""}`},
+		{[]string{"accounts", "set-enabled", "a", "--enabled", "true", "--yes"}, "PUT", "/api/v1/accounts/a/status", `{"enabled":true}`},
+		{[]string{"chat", "notes", "set", "b", "--account_id", "a", "--content="}, "PUT", "/api/v1/chat/buyer-notes/b", `"content":""`},
+		{[]string{"chat", "quick-replies", "delete", "3", "--account_id", "a", "--yes"}, "DELETE", "/api/v1/chat/quick-replies/3?account_id=a", ""},
+		{[]string{"items", "sync", "--cookie_id", "a", "--max_pages", "2", "--yes"}, "POST", "/api/v1/items/get-all-from-account", `{"cookie_id":"a","max_pages":2}`},
+		{[]string{"items", "stock", "get", "a", "i"}, "GET", "/api/v1/items/a/i/stock", ""},
+		{[]string{"items", "multi-spec", "set", "a", "i", "--enabled", "true", "--yes"}, "PUT", "/api/v1/items/a/i/multi-spec", `{"is_multi_spec":true}`},
+		{[]string{"items", "multi-quantity", "set", "a", "i", "--enabled", "false", "--yes"}, "PUT", "/api/v1/items/a/i/multi-quantity-delivery", `{"multi_quantity_delivery":false}`},
+		{[]string{"items", "batch", "result", "b1"}, "GET", "/api/v1/items/publish-batches/b1/result.csv", ""},
+		{[]string{"replies", "agent", "test", "a", "--file", payload}, "POST", "/api/v1/agent-replies/a/test", `{"name":"a"}`},
+		{[]string{"cards", "sales", "7", "--status", "sold", "--page", "2"}, "GET", "/api/v1/cards/7/sale-records?page=2&status=sold", ""},
+		{[]string{"orders", "delivered-cards", "o1"}, "GET", "/api/v1/orders/o1/delivered-cards", ""},
+		{[]string{"analytics", "sales", "--start_date", "2026-01-01"}, "GET", "/api/v1/analytics/sales?start_date=2026-01-01", ""},
+		{[]string{"notifications", "list"}, "GET", "/api/v1/notifications/messages", ""},
 		{[]string{"api", "get", "/api/v1/items?cookie_id=a"}, "GET", "/api/v1/items?cookie_id=a", ""},
 		{[]string{"api", "POST", "/api/v1/automation-rules", "--file", "-", "--yes"}, "POST", "/api/v1/automation-rules", `{"x":1}`},
 	}
@@ -138,7 +161,12 @@ func TestDangerousRequiresYes(t *testing.T) {
 		}
 		// field 是必填字段。
 		for _, field := range item.fields {
-			args = append(args, "--"+field.flag, "1")
+			// value 是满足字段编码要求的占位值。
+			value := "1"
+			if field.boolean {
+				value = "true"
+			}
+			args = append(args, "--"+field.flag, value)
 		}
 		switch item.body {
 		case bodyFile:
@@ -220,6 +248,8 @@ func TestUsageErrors(t *testing.T) {
 		{"automation", "rules", "create", "--file", filepath.Join(directory, "missing")},
 		{"items", "publish"}, {"items", "publish", "--field", "x"}, {"items", "publish", "--attach", "x"},
 		{"items", "publish", "--attach", "images=" + filepath.Join(directory, "missing")},
+		{"accounts", "set-enabled", "a", "--enabled", "yes", "--yes"}, {"accounts", "auto-confirm", "set", "a", "--auto_consign", "true", "--yes"},
+		{"accounts", "pause", "set", "a", "--pause_duration", ""}, {"chat", "notes", "set", "b", "--account_id", "a"},
 		{"api", "GET"}, {"api", "TRACE", "/health"}, {"api", "GET", "https://example.com/api/v1/items"},
 		{"api", "GET", "/api/v1/../login"}, {"api", "GET", "/login"}, {"api", "POST", "/api/v1/x", "--file", invalid},
 	} {

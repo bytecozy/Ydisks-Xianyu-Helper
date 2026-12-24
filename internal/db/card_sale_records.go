@@ -13,6 +13,11 @@ const (
 	SaleStatusReserved = "reserved"
 	// SaleStatusSold 表示卡密已确认发给买家。
 	SaleStatusSold = "sold"
+
+	// SaleSourceAuto 表示记录由自动发货写入。
+	SaleSourceAuto = "auto"
+	// SaleSourceManual 表示记录由用户手动补录，系统没有发送过该卡密。
+	SaleSourceManual = "manual"
 )
 
 // CardSaleMeta 描述一次自动发货消费卡密时的订单上下文，随台账记录一起保存，便于按订单核对。
@@ -53,8 +58,10 @@ type CardSaleRecord struct {
 	// CreatedAt 是扣减库存时刻（Unix 秒）；SoldAt 是确认售出时刻（Unix 秒），未确认时为零。
 	CreatedAt int64
 	SoldAt    int64
-	// CostCents 是写入时卡密组单位成本的快照（分），之后修改成本不影响该记录；升级前的记录为 0。
+	// CostCents 是写入时卡密组单位成本的快照（分），之后修改卡密组成本不影响该记录，只能由用户显式修正；升级前的记录为 0。
 	CostCents int64
+	// Source 取 SaleSourceAuto 或 SaleSourceManual；写入时为空按 SaleSourceAuto 处理。
+	Source string
 }
 
 // CardSaleQuery 描述售出台账的分页查询条件。
@@ -81,7 +88,7 @@ type CardSalePage struct {
 }
 
 // saleRecordColumns 是读取台账记录时统一使用的列顺序，必须与 scanSaleRecord 保持一致。
-const saleRecordColumns = `id,user_id,card_id,card_name,card_type,content,status,run_id,cookie_id,order_id,item_id,buyer_id,created_at,sold_at,cost_cents`
+const saleRecordColumns = `id,user_id,card_id,card_name,card_type,content,status,run_id,cookie_id,order_id,item_id,buyer_id,created_at,sold_at,cost_cents,source`
 
 // scanSaleRecord 按 saleRecordColumns 的顺序读取一行台账；scan 是 Rows.Scan 或 Row.Scan。
 func scanSaleRecord(scan func(dest ...any) error) (CardSaleRecord, error) {
@@ -90,7 +97,7 @@ func scanSaleRecord(scan func(dest ...any) error) (CardSaleRecord, error) {
 	// scanErr 保存读取行的数据库错误。
 	scanErr := scan(&record.ID, &record.UserID, &record.CardID, &record.CardName, &record.CardType, &record.Content,
 		&record.Status, &record.RunID, &record.CookieID, &record.OrderID, &record.ItemID, &record.BuyerID,
-		&record.CreatedAt, &record.SoldAt, &record.CostCents)
+		&record.CreatedAt, &record.SoldAt, &record.CostCents, &record.Source)
 	return record, scanErr
 }
 
@@ -101,11 +108,16 @@ func insertSaleRecord(ctx context.Context, exec DBTX, dialect Dialect, record Ca
 	if record.Status == SaleStatusSold {
 		soldAt = record.CreatedAt
 	}
+	// source 是记录来源，自动发货的调用方无须填写。
+	source := record.Source
+	if source == "" {
+		source = SaleSourceAuto
+	}
 	return insertReturningID(ctx, exec, dialect,
-		`INSERT INTO card_sale_records (user_id,card_id,card_name,card_type,content,status,run_id,cookie_id,order_id,item_id,buyer_id,created_at,sold_at,cost_cents)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO card_sale_records (user_id,card_id,card_name,card_type,content,status,run_id,cookie_id,order_id,item_id,buyer_id,created_at,sold_at,cost_cents,source)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		record.UserID, record.CardID, record.CardName, record.CardType, record.Content, record.Status,
-		record.RunID, record.CookieID, record.OrderID, record.ItemID, record.BuyerID, record.CreatedAt, soldAt, record.CostCents)
+		record.RunID, record.CookieID, record.OrderID, record.ItemID, record.BuyerID, record.CreatedAt, soldAt, record.CostCents, source)
 }
 
 // ReserveBatchData 原子扣减 data 卡密组的第一条卡密，并在同一事务中写入 reserved 台账。
@@ -160,7 +172,7 @@ func (c *Cards) tryReserveBatchData(ctx context.Context, cardID int64, meta Card
 	}
 	// res、execErr 保存带库存快照守卫的更新结果。
 	res, execErr := tx.ExecContext(ctx,
-		`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND data_content=?`,
+		`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND `+c.exactText("data_content"),
 		remaining, cardID, dataContent.String)
 	if execErr != nil {
 		return "", 0, false, execErr
@@ -184,6 +196,9 @@ func (c *Cards) tryReserveBatchData(ctx context.Context, cardID int64, meta Card
 	}
 	return lines[0], id, false, nil
 }
+
+// ErrSaleRecordNotReserved 表示待回补卡密的台账已不是 reserved（已售或不存在），库存保持不变并应转人工核对。
+var ErrSaleRecordNotReserved = errors.New("卡密台账已不是待核对状态，未放回库存，请人工核对")
 
 // ReleaseBatchData 把确定未发送的卡密放回库存头部并删除对应 reserved 台账，两者在同一事务内完成。
 // recordID 为零时只恢复库存（历史调用方没有台账）。恢复失败时调用方必须转人工核对，不能重复取卡。
@@ -226,7 +241,7 @@ func (c *Cards) tryReleaseBatchData(ctx context.Context, cardID, recordID int64,
 	}
 	// res、execErr 保存带库存快照守卫的恢复更新结果。
 	res, execErr := tx.ExecContext(ctx,
-		`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND COALESCE(data_content,'')=?`,
+		`UPDATE cards SET data_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND `+c.exactText("COALESCE(data_content,'')"),
 		merged, cardID, current.String)
 	if execErr != nil {
 		return false, execErr
@@ -236,9 +251,18 @@ func (c *Cards) tryReleaseBatchData(ctx context.Context, cardID, recordID int64,
 		return affectedErr == nil, affectedErr
 	}
 	if recordID > 0 {
-		// deleteErr 保存删除 reserved 台账的错误，失败时库存恢复一并回滚。
-		if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM card_sale_records WHERE id=? AND status=?`, recordID, SaleStatusReserved); deleteErr != nil {
+		// deleted、deleteErr 保存删除 reserved 台账的结果及错误，失败时库存恢复一并回滚。
+		deleted, deleteErr := tx.ExecContext(ctx, `DELETE FROM card_sale_records WHERE id=? AND status=?`, recordID, SaleStatusReserved)
+		if deleteErr != nil {
 			return false, deleteErr
+		}
+		// removed、removedErr 确认台账确实仍是 reserved；否则该卡密可能已售出，放回库存会重复发卡。
+		removed, removedErr := deleted.RowsAffected()
+		if removedErr != nil {
+			return false, removedErr
+		}
+		if removed != 1 {
+			return false, ErrSaleRecordNotReserved
 		}
 	}
 	return false, tx.Commit()

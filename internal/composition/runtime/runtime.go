@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/netip"
 
 	"xianyu-go/internal/adapter"
 	accountapp "xianyu-go/internal/application/account"
@@ -34,6 +35,8 @@ type RuntimeOptions struct {
 	LANAccessSetting bool
 	// PublicBaseURL 是用户访问管理后台的对外根地址，用于通知中的查看链接；空值表示不生成链接。
 	PublicBaseURL string
+	// TrustedProxies 是已校验的可信反向代理网段，用于登录限流识别真实来源；空值表示不读取代理头。
+	TrustedProxies []netip.Prefix
 }
 
 // RuntimeInfrastructure 是 cmd 打开后交给组合根的基础设施资源。
@@ -101,6 +104,7 @@ func BuildRuntime(options RuntimeOptions, infrastructure RuntimeInfrastructure) 
 	for _, component := range []lifecycle.NamedComponent{
 		// egress 必须先于账号运行时启动：路由载入失败时整个启动失败，避免绑定了代理的账号以本机 IP 连接（失败即停）。
 		{Name: "egress", Component: lifecycle.FuncComponent{StartFunc: egressRuntime.reloader.Start, CloseFunc: egressRuntime.reloader.Close}},
+		{Name: "order-refund-notifications", Component: lifecycle.FuncComponent{StartFunc: runtimeBundle.OrderRefunds.Start, CloseFunc: runtimeBundle.OrderRefunds.WaitContext}},
 		{Name: "notifier", Component: lifecycle.FuncComponent{StartFunc: func(ctx context.Context) error { runtimeBundle.Notifier.Start(ctx); return nil }, CloseFunc: runtimeBundle.Notifier.WaitContext}},
 		{Name: "account-manager", Component: lifecycle.FuncComponent{StartFunc: runtimeBundle.Manager.StartAll, CloseFunc: runtimeBundle.Manager.StopAllContext}},
 		{Name: "automation-scheduler", Component: lifecycle.FuncComponent{StartFunc: func(ctx context.Context) error { go automationScheduler.Run(ctx); return nil }, CloseFunc: automationScheduler.WaitContext}},

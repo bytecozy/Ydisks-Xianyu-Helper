@@ -269,9 +269,12 @@ func (e *automationActionExecutor) confirmShipmentAttempt(ctx context.Context, t
 			return failure
 		}
 	}
-	// orderPersistence 保存远端成功后本地订单状态和补偿记录的写入结果。
-	orderPersistence := e.persistConfirmedShipment(ctx, task)
-	persistenceErrs = append(persistenceErrs, orderPersistence...)
+	if len(persistenceErrs) > 0 {
+		// 平台已经明确确认发货，响应 Cookie 没有写回只影响后续请求的凭证新旧，不能把成功结果改判为不确定。
+		e.logger.Warn("确认发货成功，但保存响应 Cookie 失败", "account", task.AccountID, "order_id", task.OrderID, "err", errors.Join(persistenceErrs...))
+	}
+	// persistenceErrs 只保留本地订单状态和补偿记录的写入失败，它们决定是否需要人工核对。
+	persistenceErrs = e.persistConfirmedShipment(ctx, task)
 	if len(persistenceErrs) > 0 {
 		return uncertainAction(fmt.Errorf("闲鱼已确认发货，但本地状态保存失败: %w", errors.Join(persistenceErrs...)))
 	}
@@ -767,23 +770,16 @@ func classifyMessageSendError(err error) error {
 
 // renderTemplate 替换自动化消息模板中的订单字段。
 func renderTemplate(tpl string, task Task) string {
-	// out 是经过字段替换后的模板文本。
-	out := tpl
-	// repl 保存模板占位符与订单字段的映射。
-	repl := map[string]string{
-		"{order_id}":     task.OrderID,
-		"{item_id}":      task.ItemID,
-		"{buyer_id}":     task.BuyerID,
-		"{chat_id}":      task.ChatID,
-		"{trigger_type}": task.TriggerType,
-		"{spec_name}":    task.SpecName,
-		"{spec_value}":   task.SpecValue,
-		"{quantity}":     task.Quantity,
-		"{amount}":       task.Amount,
-	}
-	// key 和 value 分别表示当前占位符及其替换值。
-	for key, value := range repl {
-		out = strings.ReplaceAll(out, key, value)
-	}
-	return out
+	// 单次扫描原模板完成替换：字段值里即使含有其他占位符也原样保留，结果不依赖替换顺序。
+	return strings.NewReplacer(
+		"{order_id}", task.OrderID,
+		"{item_id}", task.ItemID,
+		"{buyer_id}", task.BuyerID,
+		"{chat_id}", task.ChatID,
+		"{trigger_type}", task.TriggerType,
+		"{spec_name}", task.SpecName,
+		"{spec_value}", task.SpecValue,
+		"{quantity}", task.Quantity,
+		"{amount}", task.Amount,
+	).Replace(tpl)
 }

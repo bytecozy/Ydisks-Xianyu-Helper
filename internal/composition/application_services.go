@@ -152,6 +152,8 @@ type Services struct {
 	itemGreetings *itemgreetingapp.Service
 	// agentReplies 是账号外部 Agent 回复配置与连接测试应用服务。
 	agentReplies *agentreplyapp.Service
+	// itemGroups 是商品分组（每组独立 Agent 配置）应用服务。
+	itemGroups *agentreplyapp.GroupService
 	// library 是本地资源库（图片库、商品模板、模板发布预检）应用服务。
 	library *libraryapp.Service
 	// keywords 是关键词规则与指定商品回复应用服务。
@@ -398,6 +400,8 @@ type TransportPorts struct {
 	ItemGreetings          *itemgreetingapp.Service
 	// AgentReplies 是账号外部 Agent 回复配置与连接测试应用服务。
 	AgentReplies *agentreplyapp.Service
+	// ItemGroups 是商品分组（每组独立 Agent 配置）应用服务。
+	ItemGroups *agentreplyapp.GroupService
 	// Library 是本地资源库应用服务。
 	Library  *libraryapp.Service
 	Keywords *keywordsapp.Service
@@ -424,7 +428,7 @@ func (services *Services) TransportPorts() TransportPorts {
 		AccountSummaries: services.accountSummaries, AccountTasks: services.accountTasks, Chat: services.chat,
 		UncertainNotifications: services.uncertainNotifications, NotificationChannels: services.notificationChannels,
 		Analytics: services.analytics, AutomationIssues: services.automationIssues, AutomationAudit: services.automationAudit, AutomationRules: services.automationRules, DeliveryTemplates: services.deliveryTemplates,
-		Cards: services.cards, APICardTester: services.apiCardTester, PublishAutomationRules: services.publishAutomationRules, DefaultReplies: services.defaultReplies, ItemGreetings: services.itemGreetings, AgentReplies: services.agentReplies, Library: services.library,
+		Cards: services.cards, APICardTester: services.apiCardTester, PublishAutomationRules: services.publishAutomationRules, DefaultReplies: services.defaultReplies, ItemGreetings: services.itemGreetings, AgentReplies: services.agentReplies, ItemGroups: services.itemGroups, Library: services.library,
 		Keywords: services.keywords, Settings: services.settings, Admin: services.admin, RuntimeLogs: services.runtimeLogs,
 	}
 }
@@ -610,6 +614,7 @@ func New(dependencies Dependencies) (*Services, error) {
 		defaultReplies:         dependencies.TransportApplications.DefaultReplies,
 		itemGreetings:          dependencies.TransportApplications.ItemGreetings,
 		agentReplies:           dependencies.TransportApplications.AgentReplies,
+		itemGroups:             dependencies.TransportApplications.ItemGroups,
 		keywords:               dependencies.TransportApplications.Keywords,
 		settings:               dependencies.TransportApplications.Settings,
 		admin:                  dependencies.TransportApplications.Admin,
@@ -644,7 +649,7 @@ func buildOrderServices(dependencies Dependencies) (*orderapp.ServiceSet, *order
 	// 订单详情协调器由 RuntimeBundle 在自动发货与订单刷新启动前共同固定，避免两条路径绕过彼此的限流。
 	orderRuntime := adapter.NewOrderRuntimeAdapterWithOrderDetails(dependencies.OrderDependencies, dependencies.Manager, dependencies.Automation, dependencies.Notifier, dependencies.MTopClient, dependencies.UpdateRunningCookie, dependencies.SessionRecovery, dependencies.Logger, orderReconciliation, dependencies.OrderDetails, chatRefreshCallback)
 	// orderServices 保存应用层统一构造的订单业务服务集合。
-	orderServices := orderapp.NewServiceSet(orderRepository, orderRepository, orderRepository, orderRuntime, orderRuntime, orderRuntime, orderRuntime, dependencies.OrderDependencies.NewOrderRefreshJobRepository(), refreshOrderChunkSize)
+	orderServices := orderapp.NewServiceSet(orderRepository, orderRepository, orderRepository, orderRepository, orderRuntime, orderRuntime, orderRuntime, orderRuntime, dependencies.OrderDependencies.NewOrderRefreshJobRepository(), refreshOrderChunkSize)
 	// orderRefreshRunner 是订单刷新后台 worker 与恢复扫描的生命周期拥有者。
 	orderRefreshRunner, orderRefreshRunnerErr := orderapp.NewRefreshJobRunner(
 		orderServices.RefreshJobs,
@@ -705,14 +710,17 @@ func readBatchImageFile(uploadDir, reference string) ([]byte, string, string, er
 	return data, contentType, filepath.Base(relativePath), nil
 }
 
-// downloadImageURL 仅从公网地址下载受大小和媒体类型限制的发布图片。
+// downloadImageURL 下载批量铺货行引用的远程图片，受大小和媒体类型限制。
+// 出站范围遵循“限制用户配置的 HTTP 出站请求只能访问公网”开关：默认关闭，局域网部署可使用内网图床；
+// 开启后拒绝本机、内网、链路本地和云元数据地址（含重定向与 DNS 重新解析时的校验）。
+// 请求在状态码、大小和媒体类型校验之前发出，因此开关关闭时不要把 items:publish 令牌交给不可信方。
 func downloadImageURL(ctx context.Context, rawURL string) ([]byte, string, error) {
 	// request、requestErr 分别是受调用方取消控制的公网图片下载请求及其构造错误。
 	request, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if requestErr != nil || (request.URL.Scheme != "http" && request.URL.Scheme != "https") || request.URL.Hostname() == "" {
 		return nil, "", fmt.Errorf("图片 URL 无效: %s", rawURL)
 	}
-	// client 是限制内网访问的公网 HTTP 客户端；response、responseErr 是下载响应及其网络错误。
+	// client 是遵循出站策略开关的 HTTP 客户端，开关开启时只允许公网目标。
 	client := netguard.ConfiguredHTTPClient(30 * time.Second)
 	// response、responseErr 分别是远端图片响应及网络失败；正文必须在本函数返回前关闭。
 	response, responseErr := client.Do(request)
@@ -749,11 +757,15 @@ func publishBatchFailure(err error, batchStatus string) (string, string) {
 	var uncertainErr *itemapp.UncertainRemotePublishError
 	// postErr 指向远端发布后本地持久化失败的应用错误，结果必须转人工核对。
 	var postErr *itemapp.PostPublishError
+	// imageErr 表示上传阶段已中止，尚未发出商品发布请求。
+	var imageErr *itemapp.ImageUploadError
 	if errors.As(err, &uncertainErr) {
 		failureKind = "uncertain_remote"
 		message += "；远端结果未能可靠落库，禁止自动重试，请人工核对闲鱼商品列表"
 	} else if errors.As(err, &postErr) {
 		failureKind = "post_publish"
+	} else if errors.As(err, &imageErr) {
+		failureKind = "image_upload"
 	}
 	if batchStatus == "canceled" || batchStatus == "canceling" {
 		if failureKind == "uncertain_remote" {

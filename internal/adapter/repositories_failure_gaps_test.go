@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	analyticsapp "xianyu-go/internal/application/analytics"
 	automationapp "xianyu-go/internal/application/automation"
@@ -53,7 +54,7 @@ func TestOrderRepositoryPropagatesDatabaseFailures(t *testing.T) {
 	errs["BatchUpsertOrders"] = repository.BatchUpsertOrders(ctx, []orderapp.RefreshOrderWrite{{OrderID: "o"}})
 	_, errs["LoadCookiePlatformDetail"] = repository.LoadCookiePlatformDetail(ctx, "cid")
 	errs["UpdateRenewalCookie"] = repository.UpdateRenewalCookie(ctx, "cid", "v", "{}", 1)
-	_, errs["SoftDeleteMissingOrders"] = repository.SoftDeleteMissingOrders(ctx, "cid", map[string]struct{}{"o": {}})
+	_, errs["SoftDeleteMissingOrders"] = repository.SoftDeleteMissingOrders(ctx, "cid", map[string]struct{}{"o": {}}, time.Now().Add(-24*time.Hour), time.Now().Add(time.Hour))
 	_, errs["ListOrdersByCookieCursor"] = repository.ListOrdersByCookieCursor(ctx, "cid", 10, "", "")
 	errs["Create"] = repository.Create(ctx, &orderapp.RefreshJob{ID: "j", UserID: 1, CookieID: "cid"})
 	_, errs["Get"] = repository.Get(ctx, 1, "j")
@@ -193,6 +194,10 @@ func TestCardsRepositoryRejectsUnconfiguredAndFailsClosed(t *testing.T) {
 		_, errs["ListSaleRecords"] = repository.ListSaleRecords(ctx, 1, cardsapp.SaleListQuery{CardID: 1, Limit: 10})
 		_, errs["AllSaleRecords"] = repository.AllSaleRecords(ctx, 1, 1)
 		_, errs["SaleRecordsByOrder"] = repository.SaleRecordsByOrder(ctx, 1, "o")
+		_, _, errs["RecordManualSale"] = repository.RecordManualSale(ctx, cardsapp.ManualSale{UserID: 1, CardID: 1, Content: "x"})
+		errs["UpdateSaleCost"] = repository.UpdateSaleCost(ctx, 1, 1, 1, 1)
+		_, errs["PreviewSaleCosts"] = repository.PreviewSaleCosts(ctx, cardsapp.SaleCostScope{UserID: 1, CardID: 1, OrderStatuses: []string{"shipped"}})
+		_, errs["ApplySaleCosts"] = repository.ApplySaleCosts(ctx, cardsapp.SaleCostScope{UserID: 1, CardID: 1}, 1, "x")
 		return errs
 	}
 	requireAllFail(t, calls(NewCardsRepository(nil)))

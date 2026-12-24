@@ -22,16 +22,25 @@ interface APIAccessScopeOption {
 // scopeOptions 是用户可独立勾选的 API 权限及其实际业务范围说明。
 const scopeOptions: APIAccessScopeOption[] = [
   { value: 'accounts:read', label: '账号列表读取', description: '读取当前用户的闲鱼账号 ID 与非敏感账号摘要' },
-  { value: 'items:read', label: '商品与发布结果读取', description: '读取商品、同步商品列表及批量发布结果' },
+  { value: 'items:read', label: '商品与发布结果读取', description: '读取商品、同步商品列表、读取平台库存（会请求闲鱼）及批量发布结果' },
   { value: 'items:publish', label: '商品发布', description: '单品发布、批量发布、取消任务与失败重试' },
   { value: 'items:unpublish', label: '商品平台下架', description: '在闲鱼平台下架当前用户拥有的商品，不删除商品' },
-  { value: 'orders:read', label: '订单读取', description: '读取订单列表和详情（包含收件人姓名、电话和地址），不开放已发卡密接口（但聊天读取权限可从消息记录看到已发卡密）' },
+  { value: 'orders:read', label: '订单读取', description: '读取订单列表和详情（包含收件人姓名、电话和地址），已发卡密接口需另授卡密读取权限（聊天读取权限也可从消息记录看到已发卡密）' },
   { value: 'chat:read', label: '聊天读取', description: '读取聊天会话、消息、商品上下文、快捷回复与买家备注；消息记录包含已发给买家的卡密与发货内容' },
   { value: 'chat:send', label: '发送客服消息', description: '通过现有聊天接口向买家发送文本消息；发送后沿用现有人工介入识别' },
   { value: 'chat:takeover', label: '人工介入设置', description: '调整人工回复后暂停自动回复的时长和范围，不允许修改账号凭据' },
   { value: 'replies:manage', label: '客服规则管理', description: '管理 AI、关键词、默认回复、商品首次回复和 Agent 配置' },
   { value: 'automation:read', label: '自动化审计读取', description: '读取自动化规则、发货模板、运行问题、审计和账号任务记录' },
   { value: 'automation:manage', label: '自动化管理', description: '修改自动化规则与发货模板，更新并执行现有账号任务，处理待处理任务；可借此间接触发发卡、确认发货和改价' },
+  { value: 'cards:read', label: '卡密读取', description: '读取卡密组列表、详情、售出记录和订单已发卡密（包含发货文本与卡密明文），不返回 API 卡的请求配置' },
+  { value: 'cards:manage', label: '卡密管理', description: '创建、修改、删除卡密组和追加库存；修改内容会影响后续自动发货，API 类型卡密组仍只能在网页中创建、修改和删除' },
+  { value: 'library:read', label: '资源库读取', description: '读取资源库图片列表和商品模板' },
+  { value: 'library:manage', label: '资源库管理', description: '上传资源库图片、维护商品模板并生成发布预检；模板里的自动发货、确认发货、赠品和求评价消息设置会在发布后生效（会给买家发消息）' },
+  { value: 'accounts:manage', label: '账号开关管理', description: '开关账号的自动发货与自动确认发货、设置自动化处理暂停时长与备注、启用或停用账号；不能读写登录凭据' },
+  { value: 'items:manage', label: '商品库存与发货开关', description: '修改闲鱼商品库存（会请求闲鱼）以及本地多规格开关和已弃用的多数量发货标记' },
+  { value: 'chat:manage', label: '买家备注与快捷回复', description: '维护买家备注和快捷回复，不包含向买家发送消息' },
+  { value: 'analytics:read', label: '经营统计读取', description: '读取仪表盘、订单与销售统计及有效订单明细' },
+  { value: 'notifications:read', label: '通知绑定读取', description: '读取账号与通知渠道的绑定摘要，不含渠道地址和密钥' },
 ];
 
 // formatUnixTime 将 Unix 秒数转换为本地可读时间；0 表示没有对应记录。
@@ -47,7 +56,7 @@ const APIAccessTokensSection: React.FC = () => {
   const [scopes, setScopes] = useState<APIAccessScope[]>([]);
   // expiresInDays 保存新令牌的有效期。
   const [expiresInDays, setExpiresInDays] = useState(90);
-  // writeLimit 保存新令牌的每小时写请求上限。
+  // writeLimit 保存表单选择的每小时写请求上限，0 代表用户选择不限；setWriteLimit 更新草稿。
   const [writeLimit, setWriteLimit] = useState(60);
   // audit 管理当前展开令牌的写请求记录。
   const audit = useAPIAccessTokenAudit();
@@ -78,7 +87,12 @@ const APIAccessTokensSection: React.FC = () => {
     setNotice('');
     try {
       // result 是本次签发返回的一次性令牌和非敏感摘要。
-      const result = await createAPIAccessToken({ name: name.trim(), scopes, expires_in_days: expiresInDays, write_limit_per_hour: writeLimit });
+      const result = await createAPIAccessToken({
+        name: name.trim(),
+        scopes,
+        expires_in_days: expiresInDays,
+        ...(writeLimit === 0 ? { unlimited_writes: true } : { write_limit_per_hour: writeLimit }),
+      });
       setCreatedToken(result.token);
       setName('');
       setScopes([]);
@@ -126,7 +140,7 @@ const APIAccessTokensSection: React.FC = () => {
       <div className="ios-card rounded-xl p-6 bg-white space-y-5">
         <div className="space-y-2">
           <p className="text-sm text-gray-700">为 ChatGPT、Agent 或其他外部程序签发独立访问令牌。令牌只绑定当前 Ydisks 用户，不包含闲鱼 Cookie。</p>
-          <p className="text-xs text-gray-500">安全规则：服务端只保存 SHA-256 摘要；创建时展示一次；默认 90 天有效，最长 365 天；可单独撤销。API 令牌不能管理其他令牌、修改登录凭据或访问管理员设置。</p>
+          <p className="text-xs text-gray-500">安全规则：服务端只保存 SHA-256 摘要；创建时展示一次；默认 90 天有效，最长 365 天；可单独撤销；修改登录密码不会撤销已签发的令牌。API 令牌不能管理其他令牌、修改登录凭据或访问管理员设置。</p>
         </div>
 
         {createdToken && (
@@ -163,6 +177,7 @@ const APIAccessTokensSection: React.FC = () => {
                 <option value={60}>60 次</option>
                 <option value={300}>300 次</option>
                 <option value={1200}>1200 次</option>
+                <option value={0}>不限</option>
               </select>
             </label>
           </div>
@@ -208,7 +223,7 @@ const APIAccessTokensSection: React.FC = () => {
                   <div className="flex flex-wrap gap-1">{token.scopes.map(/* scope 是当前令牌被授予的一项权限。 */ scope => <span key={scope} className="rounded bg-gray-100 px-1.5 py-1 font-mono text-[10px] text-gray-600">{scope}</span>)}</div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 text-[11px] text-gray-500"><span>签发：{formatUnixTime(token.created_at)}</span><span>过期：{formatUnixTime(token.expires_at)}</span><span>最近使用：{formatUnixTime(token.last_used_at)}</span></div>
                   <div className="flex items-center justify-between gap-2 text-[11px] text-gray-500">
-                    <span>写操作上限：{token.write_limit_per_hour > 0 ? `每小时 ${token.write_limit_per_hour} 次` : '不限（旧令牌，建议撤销后重新签发）'}</span>
+                    <span>写操作上限：{token.write_limit_per_hour > 0 ? `每小时 ${token.write_limit_per_hour} 次` : '不限'}</span>
                     <button type="button" onClick={/* 点击后展开或收起该令牌的写请求记录。 */ () => void audit.toggle(token.id)} className="font-semibold text-gray-600 hover:text-gray-900">{audit.openId === token.id ? '收起操作记录' : '操作记录'}</button>
                   </div>
                   {audit.openId === token.id && (

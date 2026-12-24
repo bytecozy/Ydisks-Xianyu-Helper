@@ -18,6 +18,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	itemapp "xianyu-go/internal/application/items"
+	"xianyu-go/internal/textenc"
 )
 
 // parseImportedOrders 从 HTTP 请求体解析导入的订单。
@@ -39,6 +42,7 @@ func parseImportedOrders(w http.ResponseWriter, r *http.Request) ([]map[string]a
 			}
 			return nil, fmt.Errorf("上传表单损坏，请检查后重试")
 		}
+		cleanupMultipartForm(r)
 		// file、header、err 用于本次流程后续判断的file、header、err
 		file, header, err := r.FormFile("file")
 		if err != nil {
@@ -157,7 +161,7 @@ func parseJSONOrderArray(raw []byte) ([]map[string]any, error) {
 // parseDelimitedOrders 封装parseDelimited订单列表业务协调。
 func parseDelimitedOrders(raw []byte, comma rune) ([]map[string]any, error) {
 	// reader 用于本次流程后续判断的reader
-	reader := csv.NewReader(bytes.NewReader(raw))
+	reader := csv.NewReader(bytes.NewReader(textenc.ToUTF8(raw)))
 	reader.Comma = comma
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
@@ -204,17 +208,10 @@ func parseXLSXOrders(raw []byte) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// sheet 用于本次流程后续判断的sheet
-	var sheet *zip.File
-	// f 表示当前遍历过程中的f
-	for _, f := range zr.File {
-		if strings.HasPrefix(f.Name, "xl/worksheets/sheet") && strings.HasSuffix(f.Name, ".xml") {
-			sheet = f
-			break
-		}
-	}
-	if sheet == nil {
-		return nil, fmt.Errorf("xlsx 中未找到工作表")
+	// sheet、err 是用户看到的第一个工作表。
+	sheet, err := itemapp.FirstXLSXWorksheet(zr)
+	if err != nil {
+		return nil, err
 	}
 	// rawSheet、err 用于本次流程后续判断的原始Sheet、err
 	rawSheet, err := readXLSXPart(sheet)
@@ -227,22 +224,10 @@ func parseXLSXOrders(raw []byte) ([]map[string]any, error) {
 	err := xmlUnmarshalXLSX(rawSheet, &ws); err != nil {
 		return nil, fmt.Errorf("解析工作表失败: %w", err)
 	}
-	// rows 用于本次流程后续判断的rows
-	rows := make([][]string, 0, len(ws.SheetData.Rows))
-	// row 表示当前遍历过程中的row
-	for _, row := range ws.SheetData.Rows {
-		// values 用于本次流程后续判断的values
-		values := []string{}
-		// cell 表示当前遍历过程中的cell
-		for _, cell := range row.Cells {
-			// idx 用于本次流程后续判断的idx
-			idx := xlsxCellIndex(cell.Ref)
-			for len(values) <= idx {
-				values = append(values, "")
-			}
-			values[idx] = xlsxCellValue(cell, shared)
-		}
-		rows = append(rows, values)
+	// rows、err 保存按列号有界展开的工作表文本行及超限错误。
+	rows, err := expandServerXLSXRows(ws.SheetData.Rows, shared)
+	if err != nil {
+		return nil, err
 	}
 	if len(rows) < 2 {
 		return nil, fmt.Errorf("xlsx 至少需要表头和一行数据")
@@ -388,24 +373,21 @@ func xlsxCellValue(cell xlsxCell, shared []string) string {
 	return strings.TrimSpace(cell.Value)
 }
 
-// xlsxCellIndex 把 cell ref 的列部分（如 "C3" → "C"）转为 0-based 列索引。
-func xlsxCellIndex(ref string) int {
-	// idx 用于本次流程后续判断的idx
-	idx := 0
-	// r 表示当前遍历过程中的r
-	for _, r := range ref {
-		if r < 'A' || r > 'Z' {
-			break
+// expandServerXLSXRows 用共享的有界展开规则把工作表行 rows 转成文本行，列号、行数和单元格总数都有上限。
+func expandServerXLSXRows(rows []xlsxRow, shared []string) ([][]string, error) {
+	return itemapp.ExpandXLSXRows(len(rows), func(row int) ([]string, []string) {
+		// cells 是当前行的原始单元格。
+		cells := rows[row].Cells
+		// refs、texts 保存当前行单元格的引用与文本。
+		refs, texts := make([]string, len(cells)), make([]string, len(cells))
+		for /* index 表示当前单元格下标。 */ index, cell := range cells {
+			refs[index], texts[index] = cell.Ref, xlsxCellValue(cell, shared)
 		}
-		idx = idx*26 + int(r-'A'+1)
-	}
-	if idx == 0 {
-		return 0
-	}
-	return idx - 1
+		return refs, texts
+	})
 }
 
-// xmlCharData 从 innerxml 片段中抽取所有字符数据（拼接富文本格式的单元格内容）。
+// xmlCharData 从 innerxml 片段中抽取所有字符数据（拼接富文本格式的单元格内容），忽略 Excel 保存的拼音注音。
 func xmlCharData(inner string) string {
 	// dec 用于本次流程后续判断的dec
 	dec := xml.NewDecoder(strings.NewReader("<x>" + inner + "</x>"))
@@ -416,6 +398,13 @@ func xmlCharData(inner string) string {
 		tok, err := dec.Token()
 		if err != nil {
 			break
+		}
+		if // start、ok 识别拼音注音元素；注音不是用户看到的单元格内容。
+		start, ok := tok.(xml.StartElement); ok && start.Name.Local == "rPh" {
+			if err := dec.Skip(); err != nil { // err 表示注音元素没有正常结束。
+				break
+			}
+			continue
 		}
 		if // data、ok 用于本次流程后续判断的data、ok
 		data, ok := tok.(xml.CharData); ok {

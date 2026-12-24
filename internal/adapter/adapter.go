@@ -83,6 +83,8 @@ type Adapter struct {
 	initialOrderSync func(context.Context, string) error
 	// soldItemRelist 在付款事件处理完成后按账号开关把已售商品重新上架；仅在进程组合期注入，运行中不可替换，nil 表示未启用。
 	soldItemRelist func(ctx context.Context, accountID, itemID, orderID string)
+	// refundChecker 在买家发起退款时回调 API 卡退款接口；仅在进程组合期注入，nil 表示不处理退款事件。
+	refundChecker *apiRefundChecker
 
 	// orderDetails 协调自动发货订单详情访问；它与订单刷新运行时共享，按账号限流并合并同订单并发请求。
 	orderDetails *OrderDetailCoordinator
@@ -176,6 +178,8 @@ type RuntimeBundle struct {
 	ChatApplication *chatapp.Service
 	// OrderDetails 是自动发货和管理端订单刷新共用的限流与去重协调器。
 	OrderDetails *OrderDetailCoordinator
+	// OrderRefunds 分发订单退款/取消通知；必须由组合根登记为生命周期组件（Start 注入根 Context，关闭时 Join）。
+	OrderRefunds *OrderRefundDispatcher
 }
 
 // RuntimeBundleOptions 是运行时装配的可选配置；可变参数只读取第一项，兼容既有四参数调用方。
@@ -227,6 +231,8 @@ func NewRuntimeBundle(store *db.Store, bm *browser.Manager, logger *slog.Logger,
 	// chatApplication 是人工消息页面和自动回复共用的聊天应用服务。
 	chatApplication := NewChatSendingApplication(chatService, store, manager, func() mtop.Client { return mtop.NewClient() })
 	replyDelivery = NewChatReplyDelivery(chatApplication)
+	// refundChecker 复用聊天回复端口，使退款 API 返回的文案进入聊天记录；在账号启动前固定注入。
+	runtimeAdapter.refundChecker = newAPIRefundChecker(store, replyDelivery, logger)
 	// notifier 是自动化与账号告警共用的通知出口，构造完成后不可替换；对外地址用于消息通知查看链接。
 	notifier := notify.NewWithOptions("", store, logger, notify.Options{PublicBaseURL: bundleOptions.PublicBaseURL})
 	// automationSenders 为自动化图片卡密注入“临时下载、平台上传、WebSocket 发送”链路，不在本地保存图片。
@@ -242,6 +248,9 @@ func NewRuntimeBundle(store *db.Store, bm *browser.Manager, logger *slog.Logger,
 	runtimeAdapter.chat = chatService
 	runtimeAdapter.automation = autoCenter
 	runtimeAdapter.notifier = notifier
+	// orderRefunds 随运行时一并构造，由组合根登记为生命周期组件（Start 注入根 Context，关闭时 Join）。
+	orderRefunds := NewOrderRefundDispatcher(store, notifier, logger)
+	store.Orders.SetStatusObserver(orderRefunds.Observe)
 	return &RuntimeBundle{
 		Adapter:         runtimeAdapter,
 		Manager:         manager,
@@ -250,6 +259,7 @@ func NewRuntimeBundle(store *db.Store, bm *browser.Manager, logger *slog.Logger,
 		Chat:            chatService,
 		ChatApplication: chatApplication,
 		OrderDetails:    orderDetails,
+		OrderRefunds:    orderRefunds,
 	}, nil
 }
 

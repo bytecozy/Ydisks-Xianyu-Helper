@@ -21,6 +21,10 @@ type accountRuntimeState struct {
 	dialRetryDelayFn func(failures int) time.Duration
 	// shortDisconnects 保存短连接断开的时间窗口。
 	shortDisconnects []time.Time
+	// sessionRetryDelayFn 仅供测试覆盖已注册连接结束后的重连等待，参数为窗口内短连接次数与是否频繁断线；生产环境保持 nil。
+	sessionRetryDelayFn func(shortCount int, frequent bool) time.Duration
+	// frequentDisconnectAlerted 表示当前这段频繁断线期是否已经提醒过；连接稳定运行后清零。
+	frequentDisconnectAlerted bool
 	// lastMsgReceived 是最近收到平台消息的时间。
 	lastMsgReceived time.Time
 	// runtimeState 是当前账号运行状态枚举。
@@ -37,6 +41,9 @@ type accountRuntimeState struct {
 	authExpiredAlerted bool
 	// offlineNotified 表示当前离线周期是否已经发送过离线通知。
 	offlineNotified bool
+	// loginRequiredNotified 表示当前离线周期是否已经发送过“需要重新登录”的终态通知；
+	// 与 offlineNotified 分开记录，先前的“正在重试”通知不会压掉需要人工处理的终态通知。
+	loginRequiredNotified bool
 	// offlineSince 是当前离线周期的起始时间。
 	offlineSince time.Time
 	// lastOfflineReason 是当前离线周期最后一次记录的原因。

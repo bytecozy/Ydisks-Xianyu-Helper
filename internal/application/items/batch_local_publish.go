@@ -42,6 +42,17 @@ type BatchPublishedItem struct {
 	IsMultiSpec bool
 }
 
+// BatchItemGroupAssigner 把发布成功的新商品写入模板绑定的商品分组。
+type BatchItemGroupAssigner interface {
+	// AssignItemGroup 把该用户的商品移入其分组；分组不存在或不属于该用户时返回错误。
+	AssignItemGroup(context.Context, int64, string, string, string) error
+	// ItemGroupAssignmentState 供重试判断归组状态：pending 表示目标分组仍存在且商品未归组；
+	// missing 表示目标分组已删除且商品未归组。商品已归入任意分组时两者均为 false。
+	ItemGroupAssignmentState(context.Context, int64, string, string, string) (pending, missing bool, err error)
+	// DropItemGroupTarget 从该行的远端检查点移除目标分组，使下一次重试不再归组；须持有该行的 worker 租约。
+	DropItemGroupTarget(context.Context, BatchRow, string) error
+}
+
 // BatchPublishedItemRepository 保存远端发布成功后的本地商品记录。
 type BatchPublishedItemRepository interface {
 	// UpsertPublishedItem 创建或更新本地商品记录。
@@ -62,10 +73,12 @@ type BatchLocalPublishService struct {
 	itemRepository BatchPublishedItemRepository
 	// ruleRepository 负责幂等创建发布后的自动化规则。
 	ruleRepository automationapp.PublishRuleRepository
+	// groupAssigner 负责把模板发布的新商品写入绑定分组，未绑定分组的行不调用。
+	groupAssigner BatchItemGroupAssigner
 }
 
 // NewBatchLocalPublishService 构造批量发布本地收口服务并校验必需端口。
-func NewBatchLocalPublishService(completionRepository BatchCompletionRepository, itemRepository BatchPublishedItemRepository, ruleRepository automationapp.PublishRuleRepository) (*BatchLocalPublishService, error) {
+func NewBatchLocalPublishService(completionRepository BatchCompletionRepository, itemRepository BatchPublishedItemRepository, ruleRepository automationapp.PublishRuleRepository, groupAssigner BatchItemGroupAssigner) (*BatchLocalPublishService, error) {
 	if completionRepository == nil {
 		return nil, errors.New("批量发布批次收口端口不能为空")
 	}
@@ -75,12 +88,15 @@ func NewBatchLocalPublishService(completionRepository BatchCompletionRepository,
 	if ruleRepository == nil {
 		return nil, errors.New("批量发布规则收口端口不能为空")
 	}
-	return &BatchLocalPublishService{completionRepository: completionRepository, itemRepository: itemRepository, ruleRepository: ruleRepository}, nil
+	if groupAssigner == nil {
+		return nil, errors.New("批量发布分组收口端口不能为空")
+	}
+	return &BatchLocalPublishService{completionRepository: completionRepository, itemRepository: itemRepository, ruleRepository: ruleRepository, groupAssigner: groupAssigner}, nil
 }
 
 // Complete 保存远端成功后的本地状态；失败时返回后置错误以阻止不可逆远端动作重试。
 func (service *BatchLocalPublishService) Complete(ctx context.Context, userID int64, row BatchRow, workerToken string, result *BatchPublishResult) error {
-	if service == nil || service.completionRepository == nil || service.itemRepository == nil || service.ruleRepository == nil {
+	if service == nil || service.completionRepository == nil || service.itemRepository == nil || service.ruleRepository == nil || service.groupAssigner == nil {
 		return errors.New("批量发布本地收口服务未初始化")
 	}
 	if result == nil || result.ItemID == "" {
@@ -113,6 +129,16 @@ func (service *BatchLocalPublishService) Complete(ctx context.Context, userID in
 	if ruleErr := service.ensureAutomationRules(ctx, userID, row, result); ruleErr != nil {
 		return &PostPublishError{Err: fmt.Errorf("创建发布商品自动化规则: %w", ruleErr)}
 	}
+	// groupErr 保存模板绑定分组的归组错误；必须在标记成功之前完成，
+	// 因为成功落库会把 raw_json 改写为不含分组标识的平台结果。分组在预检后被删除时
+	// 按后置错误提示人工核对（商品已在平台创建，可在商品列表手动改组），不静默跳过。
+	// 行读取时已带商品标识说明本次是从远端检查点重试。
+	if row.ItemGroupID != "" {
+		// groupErr 保存归组过程错误，按后置错误处理。
+		if groupErr := service.assignBatchItemGroup(ctx, userID, row, workerToken, result.ItemID); groupErr != nil {
+			return &PostPublishError{Err: fmt.Errorf("把发布商品加入绑定分组失败，商品已发布，请在商品列表手动改组: %w", groupErr)}
+		}
+	}
 	// rawJSON 保存平台原始结果，供批次明细恢复和详情查询使用。
 	rawJSON, _ := json.Marshal(result.RawData)
 	// marked、markErr 保存当前 worker 的批次成功检查点结果。
@@ -124,6 +150,29 @@ func (service *BatchLocalPublishService) Complete(ctx context.Context, userID in
 		return ErrBatchLeaseLost
 	}
 	return nil
+}
+
+// assignBatchItemGroup 把发布商品归入行绑定的分组。重试时已手动归组的商品保持原样；分组已删除时
+// 清除检查点里的目标并返回一次错误让用户看到提示，下一次重试即可完成该行。
+func (service *BatchLocalPublishService) assignBatchItemGroup(ctx context.Context, userID int64, row BatchRow, workerToken, itemID string) error {
+	if row.ItemID != "" {
+		// pending、missing、err 是重试时的归组状态。
+		pending, missing, err := service.groupAssigner.ItemGroupAssignmentState(ctx, userID, row.CookieID, itemID, row.ItemGroupID)
+		if err != nil {
+			return err
+		}
+		if missing {
+			// dropErr 是清除检查点目标分组的错误。
+			if dropErr := service.groupAssigner.DropItemGroupTarget(ctx, row, workerToken); dropErr != nil {
+				return dropErr
+			}
+			return errors.New("绑定的分组已删除，商品未归组；再次重试将直接完成该行")
+		}
+		if !pending {
+			return nil
+		}
+	}
+	return service.groupAssigner.AssignItemGroup(ctx, userID, row.CookieID, itemID, row.ItemGroupID)
 }
 
 // EnsureAutomationRules 将发布明细中的自动化配置幂等写入规则端口；兼容测试入口不触碰商品或批次状态。

@@ -10,6 +10,9 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+
+	itemapp "xianyu-go/internal/application/items"
+	"xianyu-go/internal/textenc"
 )
 
 // parsePublishSheetBytes 封装parse发布SheetBytes业务协调。
@@ -39,7 +42,7 @@ func parsePublishSheetBytesWithLimit(raw []byte, filename string, maxRows int) (
 // parseDelimitedPublishSheet 封装parseDelimited发布Sheet业务协调。
 func parseDelimitedPublishSheet(raw []byte, comma rune, maxRows int) ([]map[string]any, error) {
 	// reader 用于本次流程后续判断的reader
-	reader := csv.NewReader(bytes.NewReader(raw))
+	reader := csv.NewReader(bytes.NewReader(textenc.ToUTF8(raw)))
 	reader.Comma = comma
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
@@ -97,17 +100,10 @@ func parseXLSXPublishSheetWithLimit(raw []byte, maxRows int) ([]map[string]any, 
 	if err != nil {
 		return nil, err
 	}
-	// sheet 用于本次流程后续判断的sheet
-	var sheet *zip.File
-	// f 表示当前遍历过程中的f
-	for _, f := range zr.File {
-		if strings.HasPrefix(f.Name, "xl/worksheets/sheet") && strings.HasSuffix(f.Name, ".xml") {
-			sheet = f
-			break
-		}
-	}
-	if sheet == nil {
-		return nil, fmt.Errorf("xlsx 中未找到工作表")
+	// sheet、err 是用户看到的第一个工作表。
+	sheet, err := itemapp.FirstXLSXWorksheet(zr)
+	if err != nil {
+		return nil, err
 	}
 	// rawSheet、err 用于本次流程后续判断的原始Sheet、err
 	rawSheet, err := readXLSXPart(sheet)
@@ -120,22 +116,10 @@ func parseXLSXPublishSheetWithLimit(raw []byte, maxRows int) ([]map[string]any, 
 	err := xmlUnmarshalXLSX(rawSheet, &ws); err != nil {
 		return nil, fmt.Errorf("解析工作表失败: %w", err)
 	}
-	// rows 用于本次流程后续判断的rows
-	rows := make([][]string, 0, len(ws.SheetData.Rows))
-	// row 表示当前遍历过程中的row
-	for _, row := range ws.SheetData.Rows {
-		// values 用于本次流程后续判断的values
-		values := []string{}
-		// cell 表示当前遍历过程中的cell
-		for _, cell := range row.Cells {
-			// idx 用于本次流程后续判断的idx
-			idx := xlsxCellIndex(cell.Ref)
-			for len(values) <= idx {
-				values = append(values, "")
-			}
-			values[idx] = xlsxCellValue(cell, shared)
-		}
-		rows = append(rows, values)
+	// rows、err 保存按列号有界展开的工作表文本行及超限错误。
+	rows, err := expandServerXLSXRows(ws.SheetData.Rows, shared)
+	if err != nil {
+		return nil, err
 	}
 	if len(rows) < 2 {
 		return nil, fmt.Errorf("xlsx 至少需要表头和一行数据")

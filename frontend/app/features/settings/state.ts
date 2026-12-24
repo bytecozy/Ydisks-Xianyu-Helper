@@ -1,4 +1,4 @@
-import type { SystemSettings } from './api';
+import { SENSITIVE_SYSTEM_SETTING_KEYS,type SystemSettings } from './api';
 import { SETTINGS_SAVE_OMIT_KEYS } from './constants';
 import type { CredentialsForm,CredentialsMessage } from './types';
 
@@ -6,8 +6,8 @@ import type { CredentialsForm,CredentialsMessage } from './types';
 export const buildPersistableSettings = (settings: SystemSettings): Partial<SystemSettings> => (
   Object.fromEntries(
     Object.entries(settings).filter(
-      // entry 是配置键值对，过滤掉兼容字段和空值。
-      ([key, value]) => !SETTINGS_SAVE_OMIT_KEYS.has(key) && value !== undefined && value !== null,
+      // entry 是配置键值对，过滤掉兼容字段和空值；密钥框留空表示沿用已保存的密钥，提交空串会把它清除。
+      ([key, value]) => !SETTINGS_SAVE_OMIT_KEYS.has(key) && value !== undefined && value !== null && !(value === '' && SENSITIVE_SYSTEM_SETTING_KEYS.has(key)),
     ),
   ) as Partial<SystemSettings>
 );
@@ -65,6 +65,13 @@ export const aiBackupProtocolOf = (settings: SystemSettings | null | undefined):
 export const aiVisionEnabledOf = (settings: SystemSettings | null | undefined): boolean => {
   // raw 是服务端保存的开关原值，可能是布尔或 true/1/yes/on 字符串。
   const raw = settings?.ai_vision_enabled;
+  return raw === true || (typeof raw === 'string' && ['true', '1', 'yes', 'on'].includes(raw.trim().toLowerCase()));
+};
+
+/** aiDisableThinkingOf 把设置中的关闭思考开关（布尔或字符串）归一为布尔值，默认关闭。 */
+export const aiDisableThinkingOf = (settings: SystemSettings | null | undefined): boolean => {
+  // raw 是服务端保存的开关原值，可能是布尔或 true/1/yes/on 字符串。
+  const raw = settings?.ai_disable_thinking;
   return raw === true || (typeof raw === 'string' && ['true', '1', 'yes', 'on'].includes(raw.trim().toLowerCase()));
 };
 

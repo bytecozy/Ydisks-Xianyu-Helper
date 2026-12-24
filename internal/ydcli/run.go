@@ -190,9 +190,21 @@ func fieldsBody(in invocation, fields []bodyField) ([]byte, error) {
 		// raw 是命令行提供的原始值。
 		raw := in.value(field.flag)
 		if raw == "" {
+			// provided 表示调用方显式写了该参数。
+			if _, provided := in.flags[field.flag]; provided && field.allowEmpty {
+				payload[field.name] = ""
+				continue
+			}
 			if field.required {
 				return nil, usageError("缺少参数 --" + field.flag)
 			}
+			continue
+		}
+		if field.boolean {
+			if raw != "true" && raw != "false" {
+				return nil, usageError("参数 --" + field.flag + " 必须是 true 或 false")
+			}
+			payload[field.name] = raw == "true"
 			continue
 		}
 		if !field.number {
@@ -278,6 +290,17 @@ func attachmentHeader(field, filename string, content []byte) textproto.MIMEHead
 	}
 }
 
+// rejectUnknownFlags 在 in 含有 allowed 之外的参数时返回用法错误；name 是命令名称。静默忽略会让调用方误以为筛选或地址已生效。
+func rejectUnknownFlags(in invocation, name string, allowed ...string) error {
+	// flag 是调用方提供的参数名。
+	for flag := range in.flags {
+		if !slices.Contains(allowed, flag) {
+			return usageError("命令 " + name + " 不支持参数 --" + flag)
+		}
+	}
+	return nil
+}
+
 // allowedFlags 返回命令接受的参数名，用于拒绝拼写错误而不是静默忽略。
 func allowedFlags(selected command) []string {
 	// names 是允许的参数名集合。
@@ -299,13 +322,9 @@ func allowedFlags(selected command) []string {
 
 // buildRequest 根据命令定义与输入构造唯一一次请求。
 func buildRequest(env Environment, in invocation, selected command, positional []string) (request, error) {
-	// allowed 是该命令接受的参数名。
-	allowed := allowedFlags(selected)
-	// name 是调用方提供的参数名。
-	for name := range in.flags {
-		if !slices.Contains(allowed, name) {
-			return request{}, usageError("命令 " + selected.name + " 不支持参数 --" + name)
-		}
+	// flagErr 表示调用方使用了命令不支持的参数。
+	if flagErr := rejectUnknownFlags(in, selected.name, allowedFlags(selected)...); flagErr != nil {
+		return request{}, flagErr
 	}
 	// path、err 保存展开后的请求路径。
 	path, err := expandPath(selected.path, positional)
@@ -353,6 +372,9 @@ func rawCommand(env Environment, in invocation) (request, bool, error) {
 	if len(in.words) != 3 {
 		return request{}, false, usageError("用法: api <METHOD> <path> [--file body.json]")
 	}
+	if err := rejectUnknownFlags(in, "api", "format", "url", "file"); err != nil { // err 表示使用了不支持的参数。
+		return request{}, false, err
+	}
 	// method 是大写后的 HTTP 方法。
 	method := strings.ToUpper(in.words[1])
 	if !slices.Contains([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}, method) {
@@ -392,8 +414,14 @@ func Run(ctx context.Context, args []string, env Environment) int {
 	case len(in.words) == 1 && in.words[0] == "version":
 		return printVersion(env)
 	case len(in.words) == 2 && in.words[0] == "auth" && in.words[1] == "login":
+		if err := rejectUnknownFlags(in, "auth login", "url", "format"); err != nil { // err 表示使用了不支持的参数。
+			return fail(env, err)
+		}
 		return login(ctx, env, in)
 	case len(in.words) == 2 && in.words[0] == "events" && in.words[1] == "verify":
+		if err := rejectUnknownFlags(in, "events verify", "secret-file", "timestamp", "signature", "format"); err != nil { // err 表示使用了不支持的参数。
+			return fail(env, err)
+		}
 		return verifyEvent(env, in, time.Now())
 	}
 	// outgoing、dangerous 保存待发送请求及其是否需要确认。

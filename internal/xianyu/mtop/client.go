@@ -108,11 +108,12 @@ type ClientImpl struct {
 	// AgreeRefundURL 覆盖卖家同意退款端点，仅供测试注入本地 HTTP 服务。
 	AgreeRefundURL string
 	OrderDetailURL string
-	SoldOrdersURL  string
-	LoginUserURL   string
-	RateCreateURL  string
-	RateListURL    string
-	PolishItemURL  string
+	// SoldOrdersURL 与 SoldOrdersStandardURL 分别覆盖商家工作台与个人号通用已售订单端点，仅供测试注入。
+	SoldOrdersURL, SoldOrdersStandardURL string
+	LoginUserURL                         string
+	RateCreateURL                        string
+	RateListURL                          string
+	PolishItemURL                        string
 	// RequireFlowerURL 允许测试将求小红花请求指向本地 HTTP 服务；生产空值使用闲鱼官方端点。
 	RequireFlowerURL string
 	// DownShelfItemURL 允许测试将商品下架请求指向本地 HTTP 服务；生产空值使用闲鱼 PC 下架端点。
@@ -176,6 +177,7 @@ type RefreshResult struct {
 	CookieSnapshot         []cookierefresh.BrowserCookie // token 请求后的完整 Cookie Jar
 	CookieSnapshotComplete bool                          // true 表示快照权威完整；空切片代表 Cookie Jar 已被清空
 	CookieStateChanged     bool                          // true 表示本次响应明确更新或删除了 Cookie（包括更新后为空）
+	CredentialSuperseded   bool                          // true 表示风控验证期间账号已重新登录，UpdatedCookies 是新登录凭证而非验证结果
 }
 
 // FreshCaptchaResult 是重取 token 风控验证链接的结果。
@@ -779,28 +781,4 @@ func mergeSetCookie(orig string, current map[string]string, resp *http.Response)
 		b.WriteString(v)
 	}
 	return b.String()
-}
-
-// truncate 封装truncate业务协调。
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
-}
-
-// sleepCtx 封装sleepCtx业务协调。
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return nil
-	}
-	// t 用于本次流程后续判断的t
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
