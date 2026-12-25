@@ -416,6 +416,7 @@ func (c *Conn) sendChatContent(ctx context.Context, myID, cid, toID string, cont
 	}
 	// reason 保存平台拒绝或异常应答里已脱敏的原因，仅用于诊断，不参与结果分类。
 	reason := extractSendReason(response)
+	// userReason 和 moreInfo 是面向调用方透传的脱敏拒绝说明与业务标识。
 	userReason, moreInfo := extractSendUserDetails(response)
 	if code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout {
 		return &SendError{Kind: SendRejected, Code: code, Reason: reason, UserReason: userReason, MoreInfo: moreInfo}

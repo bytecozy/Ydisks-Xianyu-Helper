@@ -49,12 +49,16 @@ func TestSendTextRequiresExactSuccessCode(t *testing.T) {
 
 // TestSendTextPreservesPlatformRejectionReason 验证平台 400 拒绝响应中的 reason 与 moreInfo 会透传到 SendError。
 func TestSendTextPreservesPlatformRejectionReason(t *testing.T) {
+	// body 模拟平台安全拦截返回的 400 响应体，携带用户原因与 moreInfo 编码。
 	body := map[string]any{
 		"reason":   "亲爱的会员，您的内容存在不当信息，为避免不必要的纠纷投诉，请调整后再次发送，感谢您的支持！^-^",
 		"moreInfo": "CSI_FORBID||安全拦截",
 	}
+	// connection 是绑定本地模拟 WebSocket 服务端的客户端连接。
 	connection, _ := newAPIResponseConn(t, body, http.StatusBadRequest)
+	// sendErr 是发送文本被平台 400 拦截后返回的错误。
 	sendErr := connection.SendText(context.Background(), "100", "chat-1", "200", "含敏感词消息")
+	// typed 用于验证返回错误链中包含结构化的 *SendError。
 	var typed *SendError
 	if !errors.As(sendErr, &typed) {
 		t.Fatalf("want *SendError, got %T (%v)", sendErr, sendErr)

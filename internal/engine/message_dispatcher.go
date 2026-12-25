@@ -289,8 +289,11 @@ func (d *messageDispatcher) handleArrivedMessage(ctx context.Context, decrypted 
 		if !d.markAndCheckDedup(decrypted, notice) {
 			return
 		}
+		// handler 是当前账号绑定的业务消息处理器。
 		if handler := d.currentHandler(); handler != nil {
+			// observer 是支持系统卡片落库的可选处理器，supported 标记是否实现该扩展接口。
 			if observer, supported := handler.(systemChatNoticeHandler); supported {
+				// err 是系统卡片入库或广播失败时的错误，记录日志但不中断调度。
 				if err := observer.HandleSystemChatNotice(ctx, *notice); err != nil {
 					d.logger.ErrorContext(ctx, "处理退款系统卡片失败", "err", err, "chat_id", notice.ChatID)
 				}

@@ -61,12 +61,16 @@ func (s *ManualShipService) CloseOrder(ctx context.Context, request CloseOrderRe
 	if !ok || !s.runtime.MTopAvailable() {
 		return CloseOrderResult{}, ErrOrderCloseUnavailable
 	}
+	// orderID 保存去除空白后的目标订单编号。
 	orderID := strings.TrimSpace(request.OrderID)
+	// result 保存关闭订单用例的结果摘要。
 	result := CloseOrderResult{OrderID: orderID}
+	// ownedCookieIDs 保存当前用户拥有的账号 ID 列表，err 是读取所有权失败原因。
 	ownedCookieIDs, err := s.repository.ListOwnedIDs(ctx, request.UserID)
 	if err != nil {
 		return CloseOrderResult{}, err
 	}
+	// order 是待关闭的本地订单记录，getErr 是查询订单失败原因。
 	order, getErr := s.repository.GetOrder(ctx, orderID)
 	if getErr != nil || order == nil {
 		result.Status, result.Message = "not_found", "订单不存在"
@@ -76,16 +80,19 @@ func (s *ManualShipService) CloseOrder(ctx context.Context, request CloseOrderRe
 		result.Status, result.Message = "forbidden", "无权操作此订单"
 		return result, nil
 	}
+	// status 是归一化后的本地订单状态，仅待付款或待发货允许卖家关闭。
 	if status := NormalizeOrderStatus(strings.TrimSpace(order.OrderStatus)); status != "processing" && status != "pending_ship" {
 		result.Status, result.Message = "not_closable", "仅待付款或待发货订单可以关闭（当前 "+status+"）"
 		return result, nil
 	}
+	// closing 保存平台关闭订单接口的执行结果与 Cookie 变化。
 	closing := closer.CloseOrderBySeller(ctx, order.CookieID, orderID, request.UserID)
 	if closing.RuntimeCookieChanged {
 		s.runtime.UpdateRunningCookie(ctx, order.CookieID, closing.RuntimeCookie)
 	}
 	switch {
 	case closing.Success:
+		// upsertErr 是同步本地订单为 cancelled 时的持久化失败原因。
 		if upsertErr := s.repository.UpsertOrder(ctx, orderID, UpsertOptions{CookieID: order.CookieID, OrderStatus: "cancelled"}); upsertErr != nil {
 			s.runtime.ReportPersistenceFailure(orderID, upsertErr)
 		}

@@ -613,6 +613,7 @@ func isNonUserChatNotice(m1, m10 map[string]any, reminder string) bool {
 	sessionType := strings.TrimSpace(toString(m10["sessionType"])); sessionType != "" && sessionType != "1" {
 		return true
 	}
+	// contentType 是消息扩展字段中的内容类型编码，14/25/26 属于系统卡片而非买家聊天。
 	if contentType := messageContentType(m1, m10); contentType == "14" || contentType == "25" || contentType == "26" {
 		return true
 	}

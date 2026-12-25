@@ -248,11 +248,13 @@ func classifyChatPlatformError(err error) error {
 	if err == nil {
 		return nil
 	}
+	// classified 保存已映射为聊天应用层语义的发送失败原因。
 	classified := err
 	// 确定未发送的错误发生在平台动作不可回收之前，必须保留可安全重试语义。
 	if !errors.Is(err, automation.ErrMessageNotSent) && ws.SendResultKind(err) == ws.SendUncertain {
 		classified = fmt.Errorf("%w: %w", chatapp.ErrSendUncertain, err)
 	}
+	// sendErr 指向平台 WebSocket 层返回的结构化发送拒绝错误，用于透传用户可读原因与业务标识。
 	var sendErr *ws.SendError
 	if errors.As(err, &sendErr) && (strings.TrimSpace(sendErr.UserReason) != "" || strings.TrimSpace(sendErr.MoreInfo) != "") {
 		return &chatapp.PlatformSendError{

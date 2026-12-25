@@ -158,6 +158,7 @@ type goofishAPI struct {
 	write bool
 }
 
+// goofishEditDetailSpec 等定义货源台各 MTOP 接口的版本、来源页 SPM 与读写属性。
 var (
 	goofishEditDetailSpec   = goofishAPI{api: GoofishEditDetailAPI, version: "1.0", spmCnt: "a21ybx.publish.0.0", spmPre: "a21ybx.item.0.0", stage: "edit_detail"}
 	goofishEditSpec         = goofishAPI{api: GoofishEditAPI, version: "1.0", spmCnt: "a21ybx.publish.0.0", spmPre: "a21ybx.item.0.0", stage: "edit", write: true}
@@ -174,10 +175,12 @@ func (c *ClientImpl) GoofishEditDetail(ctx context.Context, cookiesStr, itemID s
 	if itemID == "" {
 		return nil, cookiesStr, &GoofishError{Kind: GoofishErrInvalid, Stage: "edit_detail", Message: "item_id 不能为空"}
 	}
+	// decoded 保存网关响应对象，updated 保存最新 Cookie，err 保存调用失败原因。
 	decoded, updated, err := c.goofishCall(ctx, cookiesStr, pace, goofishEditDetailSpec, map[string]any{"itemId": itemID})
 	if err != nil {
 		return nil, updated, goofishNotFoundFromRejection(err)
 	}
+	// data 提取平台 editDetail 响应中的核心数据节点。
 	data := mapFromAny(decoded["data"])
 	if data == nil {
 		return nil, updated, &GoofishError{Kind: GoofishErrRejected, Stage: "edit_detail", Message: "editDetail 成功但缺少 data", Ret: sanitizeMTopRet(retFromDecoded(decoded))}
@@ -188,6 +191,7 @@ func (c *ClientImpl) GoofishEditDetail(ctx context.Context, cookiesStr, itemID s
 // GoofishPublishFromTemplate 取模板商品的 editDetail，沿用类目、属性、发货方式、发货地和数量，
 // 换掉标题、描述、价格和图片后调用 mtop.idle.pc.idleitem.publish 1.0。
 func (c *ClientImpl) GoofishPublishFromTemplate(ctx context.Context, cookiesStr string, req GoofishPublishRequest) (*GoofishWriteResult, error) {
+	// err 保存发布标题合法性校验失败原因。
 	if err := validateGoofishTitle("publish", req.Title); err != nil {
 		return nil, err
 	}
@@ -203,10 +207,14 @@ func (c *ClientImpl) GoofishPublishFromTemplate(ctx context.Context, cookiesStr 
 	if len(req.Images) > goofishMaxImages {
 		return nil, goofishInvalid("publish", "商品图片最多 9 张")
 	}
+	// current 跟踪发布全链路中不断更新的账号 Cookie。
 	current := goofishCurrentCookies(ctx, cookiesStr)
+	// template 保存复用的模板商品 editDetail 结构或静态类目载荷。
 	var template map[string]any
 	if strings.TrimSpace(req.TemplateItemID) != "" {
+		// updated 保存拉取模板详情时平台回写的 Cookie。
 		var updated string
+		// err 保存拉取模板详情的失败原因。
 		var err error
 		template, updated, err = c.GoofishEditDetail(ctx, current, req.TemplateItemID, req.Pace)
 		current = goofishPick(current, updated)
@@ -216,20 +224,26 @@ func (c *ClientImpl) GoofishPublishFromTemplate(ctx context.Context, cookiesStr 
 	} else {
 		template = req.TemplatePayload
 	}
+	// err 检查模板类目完整性并拦截多规格模板。
 	if err := goofishTemplateUsable(template); err != nil {
 		return nil, err
 	}
+	// images 保存顺序上传后的图床结果，updated 保存最新 Cookie，err 保存上传失败原因。
 	images, updated, err := c.goofishUploadImages(ctx, current, req.Images, req.Pace)
 	current = goofishPick(current, updated)
 	if err != nil {
 		return nil, err
 	}
+	// data 保存按 PC 发布协议组装好的提交载荷。
 	data := buildGoofishPublishPayload(template, req, images)
+	// decoded 保存发布接口响应，err 保存发布失败或不确定原因。
 	decoded, _, err := c.goofishCall(ctx, current, req.Pace, goofishPublishSpec, data)
 	if err != nil {
 		return nil, err
 	}
+	// dataMap 提取发布响应中的 data 节点用于检索新商品 ID。
 	dataMap := mapFromAny(decoded["data"])
+	// itemID 是闲鱼分配的新商品编号。
 	itemID := findStringDeep(dataMap, "itemId", "item_id", "itemID")
 	if itemID == "" {
 		itemID = findStringDeep(decoded, "itemId", "item_id", "itemID")
@@ -237,7 +251,9 @@ func (c *ClientImpl) GoofishPublishFromTemplate(ctx context.Context, cookiesStr 
 	if itemID == "" {
 		return nil, &GoofishError{Kind: GoofishErrUncertain, Stage: "publish", Message: "闲鱼返回发布成功，但响应里没有商品 ID，无法确认是否发布", Ret: sanitizeMTopRet(retFromDecoded(decoded))}
 	}
+	// cat 提取提交载荷中的类目对象用于回填写结果摘要。
 	cat := mapFromAny(data["itemCatDTO"])
+	// text 提取提交载荷中的标题与描述对象用于回填写结果摘要。
 	text := mapFromAny(data["itemTextDTO"])
 	return &GoofishWriteResult{
 		ItemID: itemID, ItemURL: goofishItemURL(itemID), Title: mtopString(text["title"]), Description: mtopString(text["desc"]),
@@ -264,7 +280,9 @@ func (c *ClientImpl) GoofishEditItem(ctx context.Context, cookiesStr string, req
 	if len(req.Images) > goofishMaxImages {
 		return nil, goofishInvalid("edit", "商品图片最多 9 张")
 	}
+	// current 跟踪编辑全链路中不断更新的账号 Cookie。
 	current := goofishCurrentCookies(ctx, cookiesStr)
+	// detail 保存待编辑商品的当前 editDetail 原始结构，updated 是最新 Cookie，err 是拉取失败原因。
 	detail, updated, err := c.GoofishEditDetail(ctx, current, req.ItemID, req.Pace)
 	current = goofishPick(current, updated)
 	if err != nil {
@@ -273,6 +291,7 @@ func (c *ClientImpl) GoofishEditItem(ctx context.Context, cookiesStr string, req
 	if req.PriceCents != nil && goofishHasSKUs(detail) {
 		return nil, goofishInvalid("edit", "多规格商品不支持按单一价格修改")
 	}
+	// images 保存本次可选上传的替换图片结果。
 	var images []uploadedImage
 	if len(req.Images) > 0 {
 		images, updated, err = c.goofishUploadImages(ctx, current, req.Images, req.Pace)
@@ -281,22 +300,29 @@ func (c *ClientImpl) GoofishEditItem(ctx context.Context, cookiesStr string, req
 			return nil, err
 		}
 	}
+	// data 保存合并局部修改后的编辑提交载荷，err 保存字段组合校验错误。
 	data, err := buildGoofishEditPayload(detail, req, images)
 	if err != nil {
 		return nil, err
 	}
+	// decoded 保存平台编辑响应，err 保存编辑失败或不确定原因。
 	decoded, _, err := c.goofishCall(ctx, current, req.Pace, goofishEditSpec, data)
 	if err != nil {
 		return nil, goofishNotFoundFromRejection(err)
 	}
+	// cat 提取最终提交载荷中的类目信息。
 	cat := mapFromAny(data["itemCatDTO"])
+	// text 提取最终提交载荷中的标题与正文描述。
 	text := mapFromAny(data["itemTextDTO"])
+	// price 解析最终提交载荷中的售价（分）。
 	price, _ := strconv.ParseInt(mtopString(mapFromAny(data["itemPriceDTO"])["priceInCent"]), 10, 64)
+	// result 汇总编辑完成后的商品快照供上层同步本地 item_info。
 	result := &GoofishWriteResult{
 		ItemID: req.ItemID, ItemURL: goofishItemURL(req.ItemID), Title: mtopString(text["title"]), Description: mtopString(text["desc"]),
 		PriceCents: price, Quantity: goofishQuantity(data["quantity"]), CategoryID: mtopString(cat["catId"]), CategoryName: mtopString(cat["catName"]),
 		Payload: data, RawData: mapFromAny(decoded["data"]),
 	}
+	// list 提取最终载荷中的商品图片列表，并回填首图链接。
 	if list, _ := data["imageInfoDOList"].([]any); len(list) > 0 {
 		result.ImageURL = mtopString(mapFromAny(list[0])["url"])
 	}
@@ -309,13 +335,16 @@ func (c *ClientImpl) GoofishDownshelf(ctx context.Context, cookiesStr, itemID st
 	if itemID == "" {
 		return goofishInvalid("downshelf", "item_id 不能为空")
 	}
+	// decoded 保存下架接口响应，err 保存网关或业务拒绝错误。
 	decoded, _, err := c.goofishCall(ctx, cookiesStr, pace, goofishDownshelfSpec, map[string]any{"itemId": itemID})
 	if err != nil {
 		return goofishDownshelfRejection(err)
 	}
 	// data.success=false 且 ret 为 SUCCESS 时，闲鱼业务层明确没有执行下架。
 	if data := mapFromAny(decoded["data"]); data != nil {
+		// raw 保存业务成功标记字段，ok 标识该字段是否存在。
 		if raw, ok := data["success"]; ok && !goofishBool(raw) {
+			// message 提取平台返回的业务拒绝说明。
 			message := firstNonEmpty(mtopString(data["errorMsg"]), mtopString(data["msg"]), mtopString(data["errorMessage"]), "闲鱼返回 success=false")
 			return goofishDownshelfRejection(&GoofishError{Kind: GoofishErrRejected, Stage: "downshelf", Message: "闲鱼拒绝下架：" + sanitizeMTopText(message)})
 		}
@@ -331,6 +360,7 @@ func (c *ClientImpl) GoofishPolish(ctx context.Context, cookiesStr, itemID strin
 	if itemID == "" {
 		return false, goofishInvalid("polish", "item_id 不能为空")
 	}
+	// primaryErr 保存主擦亮接口的执行错误。
 	primaryErr := c.goofishPolishOnce(ctx, cookiesStr, pace, goofishPolishSpec, itemID)
 	if primaryErr == nil {
 		return false, nil
@@ -338,11 +368,13 @@ func (c *ClientImpl) GoofishPolish(ctx context.Context, cookiesStr, itemID strin
 	if duplicatePolishError(primaryErr) {
 		return true, nil
 	}
+	// primaryKind 保存主接口错误分类，风控/失效/参数错误禁止继续调备用接口。
 	primaryKind := goofishErrKind(primaryErr)
 	switch primaryKind {
 	case GoofishErrRisk, GoofishErrSessionExpired, GoofishErrInvalid:
 		return false, primaryErr
 	}
+	// backupErr 保存备用擦亮接口的执行错误。
 	backupErr := c.goofishPolishOnce(ctx, cookiesStr, pace, goofishPolishBackupSpec, itemID)
 	if backupErr == nil {
 		return false, nil
@@ -350,7 +382,9 @@ func (c *ClientImpl) GoofishPolish(ctx context.Context, cookiesStr, itemID strin
 	if duplicatePolishError(backupErr) {
 		return true, nil
 	}
+	// backupKind 保存备用接口错误分类，kind 汇总主备两轮后的最终分类。
 	backupKind := goofishErrKind(backupErr)
+	// kind 综合主备接口语义确定最终是否不确定或不存在。
 	kind := backupKind
 	switch {
 	case backupKind == GoofishErrNotFound:
@@ -360,7 +394,9 @@ func (c *ClientImpl) GoofishPolish(ctx context.Context, cookiesStr, itemID strin
 	case backupKind == GoofishErrRejected && primaryKind == GoofishErrNotFound:
 		kind = GoofishErrNotFound
 	}
+	// combined 合并主备两次擦亮失败的诊断信息。
 	combined := &GoofishError{Kind: kind, Stage: "polish", Message: "擦亮主接口失败：" + primaryErr.Error() + "；备用接口失败：" + backupErr.Error(), Err: backupErr}
+	// gerr 尝试提取备用接口脱敏后的 ret 列表附加到合并错误。
 	var gerr *GoofishError
 	if errors.As(backupErr, &gerr) {
 		combined.Ret = gerr.Ret
@@ -370,12 +406,16 @@ func (c *ClientImpl) GoofishPolish(ctx context.Context, cookiesStr, itemID strin
 
 // goofishPolishOnce 调一个擦亮接口；ret SUCCESS 但 data.success=false 算闲鱼拒绝。
 func (c *ClientImpl) goofishPolishOnce(ctx context.Context, cookiesStr string, pace GoofishPaceFunc, spec goofishAPI, itemID string) error {
+	// decoded 保存擦亮接口响应，err 保存网关或传输失败原因。
 	decoded, _, err := c.goofishCall(ctx, cookiesStr, pace, spec, map[string]any{"itemId": itemID})
 	if err != nil {
 		return goofishNotFoundFromRejection(err)
 	}
+	// data 提取响应正文检查业务层 success 标记。
 	if data := mapFromAny(decoded["data"]); data != nil {
+		// raw 保存业务层 success 字段值，ok 标记字段是否存在。
 		if raw, ok := data["success"]; ok && !goofishBool(raw) {
+			// message 提取平台返回的业务拒绝文案或错误码。
 			message := firstNonEmpty(mtopString(data["errorMsg"]), mtopString(data["msg"]), mtopString(data["errorMessage"]), mtopString(data["errorCode"]), "闲鱼返回 success=false")
 			return goofishNotFoundFromRejection(&GoofishError{Kind: GoofishErrRejected, Stage: "polish", Message: "闲鱼拒绝擦亮：" + sanitizeMTopText(message), Ret: []string{sanitizeMTopText(message)}})
 		}
@@ -385,6 +425,7 @@ func (c *ClientImpl) goofishPolishOnce(ctx context.Context, cookiesStr string, p
 
 // goofishErrKind 返回分类错误的 Kind；未分类错误按 rejected。
 func goofishErrKind(err error) GoofishErrorKind {
+	// gerr 保存从错误链解包出的货源台结构化错误。
 	var gerr *GoofishError
 	if errors.As(err, &gerr) {
 		return gerr.Kind
@@ -397,29 +438,40 @@ func (c *ClientImpl) GoofishOnSalePage(ctx context.Context, cookiesStr string, p
 	if pageNumber < 1 {
 		pageNumber = 1
 	}
+	// pageSize 是单页拉取的在售商品条数上限。
 	const pageSize = 20
+	// signing 提取参与签名与身份识别的最新 Cookie 集合。
 	signing, _ := mtopRequestCookies(ctx, goofishCurrentCookies(ctx, cookiesStr), "https://www.goofish.com/", goofishH5Base)
+	// userID 是从 Cookie 中解析出的闲鱼卖家 unb 标识。
 	userID := protocol.TransCookies(signing)["unb"]
 	if userID == "" {
 		return nil, &GoofishError{Kind: GoofishErrSessionExpired, Stage: "item_list", Message: "Cookie 缺少 unb，无法读取在售列表，请重新登录账号"}
 	}
+	// data 是闲鱼在售分组分页查询的业务请求体。
 	data := map[string]any{
 		"needGroupInfo": false, "pageNumber": pageNumber, "pageSize": pageSize,
 		"groupName": "在售", "groupId": "58877261", "defaultGroup": true, "userId": userID,
 	}
+	// decoded 保存在售列表网关响应，err 保存调用失败原因。
 	decoded, _, err := c.goofishCall(ctx, cookiesStr, pace, goofishItemListSpec, data)
 	if err != nil {
 		return nil, err
 	}
+	// payload 提取列表响应中的 data 对象节点。
 	payload := mapFromAny(decoded["data"])
+	// page 保存归一化后的本页在售商品列表和翻页标志。
 	page := &GoofishOnSalePage{Items: []GoofishOnSaleItem{}}
+	// item 遍历解析出的商品卡片并转换为货源台轻量条目。
 	for _, item := range parseItemList(payload) {
 		page.Items = append(page.Items, GoofishOnSaleItem{ItemID: item.ID, Title: item.Title, Price: item.Price, Status: goofishItemStatus(item.ItemStatus)})
 	}
+	// cards 读取原始卡片数组长度，用于无 nextPage 字段时的兜底翻页估算。
 	cards, _ := payload["cardList"].([]any)
+	// raw 和 ok 检查响应是否直接携带 nextPage 翻页标记。
 	if raw, ok := payload["nextPage"]; ok {
 		page.HasMore = goofishBool(raw)
 	} else {
+		// total 是响应上报的分组商品总数。
 		total := itemListReportedTotal(payload)
 		page.HasMore = len(cards) >= pageSize && total > pageNumber*pageSize
 	}

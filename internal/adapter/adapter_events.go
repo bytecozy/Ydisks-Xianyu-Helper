@@ -56,6 +56,7 @@ func (a *Adapter) HandleSystemChatNotice(ctx context.Context, message engine.Cha
 	if a.chat == nil {
 		return nil
 	}
+	// stored 是落库后的系统卡片消息记录，inserted 标记是否首次入库，err 是聊天服务写入失败原因。
 	stored, inserted, err := a.chat.RecordIncoming(ctx, chat.Incoming{
 		AccountID: message.AccountID, AccountUserID: protocol.TransCookies(message.CookieStr)["unb"], ChatID: message.ChatID, BuyerID: message.SenderUserID,
 		BuyerName: message.SenderName, Text: message.Text, MessageID: message.MessageID, ItemID: message.ItemID, ObservedAt: message.ObservedAt, Raw: message.Raw,

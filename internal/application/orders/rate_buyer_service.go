@@ -54,11 +54,14 @@ func (s *ManualShipService) RateBuyer(ctx context.Context, request RateBuyerRequ
 	if s == nil || s.repository == nil || s.runtime == nil {
 		return RateBuyerResult{}, errors.New("评价买家依赖未初始化")
 	}
+	// rater 是运行时实现的卖家评价买家端口，ok 标记该扩展能力是否已装配。
 	rater, ok := s.runtime.(OrderBuyerRater)
 	if !ok || !s.runtime.MTopAvailable() {
 		return RateBuyerResult{}, ErrOrderRateUnavailable
 	}
+	// orderID 保存去除空白后的待评价订单编号。
 	orderID := strings.TrimSpace(request.OrderID)
+	// feedback 保存规整后的好评文案，空值将回落到默认文案。
 	feedback := strings.TrimSpace(request.Feedback)
 	if utf8.RuneCountInString(feedback) > MaxRateBuyerFeedbackRunes {
 		return RateBuyerResult{OrderID: orderID, Status: "invalid", Message: "评价文案过长"}, nil
@@ -66,11 +69,14 @@ func (s *ManualShipService) RateBuyer(ctx context.Context, request RateBuyerRequ
 	if feedback == "" {
 		feedback = DefaultRateBuyerFeedback
 	}
+	// result 保存本次评价买家用例的最终结果。
 	result := RateBuyerResult{OrderID: orderID}
+	// ownedCookieIDs 保存当前用户拥有的账号 ID 列表，err 是查询归属失败原因。
 	ownedCookieIDs, err := s.repository.ListOwnedIDs(ctx, request.UserID)
 	if err != nil {
 		return RateBuyerResult{}, err
 	}
+	// order 是待评价的本地订单记录，getErr 是读取订单失败原因。
 	order, getErr := s.repository.GetOrder(ctx, orderID)
 	if getErr != nil || order == nil {
 		result.Status, result.Message = "not_found", "订单不存在"
@@ -80,10 +86,12 @@ func (s *ManualShipService) RateBuyer(ctx context.Context, request RateBuyerRequ
 		result.Status, result.Message = "forbidden", "无权操作此订单"
 		return result, nil
 	}
+	// status 是归一化后的本地订单状态，仅已完成订单允许评价买家。
 	if status := NormalizeOrderStatus(strings.TrimSpace(order.OrderStatus)); status != "completed" {
 		result.Status, result.Message = "not_rateable", "仅已完成（completed）订单可以评价买家（当前 "+status+"）"
 		return result, nil
 	}
+	// call 保存平台评价买家接口的执行结果与 Cookie 更新信息。
 	call := rater.RateBuyerBySeller(ctx, order.CookieID, orderID, feedback, request.UserID)
 	if call.RuntimeCookieChanged {
 		s.runtime.UpdateRunningCookie(ctx, order.CookieID, call.RuntimeCookie)

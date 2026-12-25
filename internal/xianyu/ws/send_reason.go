@@ -37,11 +37,16 @@ func extractSendReason(response map[string]any) string {
 
 // extractSendUserDetails 提取面向调用方的已脱敏原因说明与业务标识（如 moreInfo）；缺失时返回空串。
 func extractSendUserDetails(response map[string]any) (reason, moreInfo string) {
+	// headers 保存平台响应头节点；类型不符时视作空映射。
 	headers, _ := response["headers"].(map[string]any)
+	// body 保存平台响应正文节点；类型不符时视作空映射。
 	body, _ := response["body"].(map[string]any)
+	// node 依次检查 headers 与 body 两个节点中的原因与业务标识。
 	for _, node := range []map[string]any{headers, body} {
 		if reason == "" {
+			// key 是按优先级尝试的平台原因字段名。
 			for _, key := range sendReasonKeys {
+				// value 是候选原因文本，ok 标记该字段存在且为字符串类型。
 				if value, ok := node[key].(string); ok && strings.TrimSpace(value) != "" {
 					reason = sanitizeSendReason(value)
 					break
@@ -49,6 +54,7 @@ func extractSendUserDetails(response map[string]any) (reason, moreInfo string) {
 			}
 		}
 		if moreInfo == "" {
+			// value 是平台返回的补充业务编码，ok 标记字段类型为字符串。
 			if value, ok := node["moreInfo"].(string); ok && strings.TrimSpace(value) != "" {
 				moreInfo = sanitizeSendReason(value)
 			}
@@ -59,6 +65,7 @@ func extractSendUserDetails(response map[string]any) (reason, moreInfo string) {
 
 // appendResponseErrorAttrs 将脱敏后的平台异常说明和业务标识追加到结构化日志属性中。
 func appendResponseErrorAttrs(attrs []any, response map[string]any) []any {
+	// reason 和 moreInfo 是提取并脱敏后的平台失败说明与业务标识。
 	reason, moreInfo := extractSendUserDetails(response)
 	if moreInfo != "" {
 		attrs = append(attrs, "more_info", moreInfo)
