@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,12 +12,57 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/getkin/kin-openapi/routers/legacy"
 )
+
+var (
+	// openAPIContractOnce 保证同一测试进程内只解析并校验一次唯一 OpenAPI 契约文档和路由树。
+	openAPIContractOnce sync.Once
+	// openAPIContractDocument 保存进程内共享的只读 OpenAPI 契约文档，避免数百次断言重复解析 14k+ 行 YAML。
+	openAPIContractDocument *openapi3.T
+	// openAPIContractRouter 保存与文档对应的只读 OpenAPI 路由器。
+	openAPIContractRouter routers.Router
+	// openAPIContractErr 保存首次加载、校验或构建 OpenAPI 路由器时的错误。
+	openAPIContractErr error
+)
+
+// cachedOpenAPIContract 返回进程内缓存的已校验 OpenAPI 文档与路由器；调用方仅做只读查询。
+func cachedOpenAPIContract(t *testing.T) (*openapi3.T, routers.Router) {
+	t.Helper()
+	openAPIContractOnce.Do(func() {
+		// specPath 是从 Server 包测试目录定位的唯一 OpenAPI 契约文件。
+		specPath := filepath.Join("..", "..", "api", "openapi.yaml")
+		// document、loadErr 分别是解析后的契约文档和加载失败原因。
+		document, loadErr := openapi3.NewLoader().LoadFromFile(specPath)
+		if loadErr != nil {
+			openAPIContractErr = fmt.Errorf("加载 OpenAPI 契约失败: %w", loadErr)
+			return
+		}
+		// validationErr 表示契约未满足 OpenAPI 语义约束的原因。
+		if validationErr := document.Validate(context.Background()); validationErr != nil {
+			openAPIContractErr = fmt.Errorf("OpenAPI 契约无效: %w", validationErr)
+			return
+		}
+		// router、routerErr 分别是将 OpenAPI operation 映射到 HTTP 请求的路由器和构建失败原因。
+		router, routerErr := legacy.NewRouter(document)
+		if routerErr != nil {
+			openAPIContractErr = fmt.Errorf("构建 OpenAPI 路由器失败: %w", routerErr)
+			return
+		}
+		openAPIContractDocument = document
+		openAPIContractRouter = router
+	})
+	if openAPIContractErr != nil {
+		t.Fatal(openAPIContractErr)
+	}
+	return openAPIContractDocument, openAPIContractRouter
+}
 
 // TestOpenAPISuccessContractCoverage 从唯一 OpenAPI 文档自动枚举普通 operation，确认每个 operation 都有真实成功响应断言记录。
 func TestOpenAPISuccessContractCoverage(t *testing.T) {
@@ -123,18 +169,8 @@ func TestOpenAPISuccessContractCoverage(t *testing.T) {
 // assertOpenAPIResponse 验证真实 HTTP 响应的状态码、Content-Type 和 JSON 形状符合对应 OpenAPI operation。
 func assertOpenAPIResponse(t *testing.T, request *http.Request, recorder *httptest.ResponseRecorder) {
 	t.Helper()
-	// specPath 是从 Server 包测试目录定位的唯一 OpenAPI 契约文件。
-	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
-	// document、loadErr 分别是解析后的契约文档和加载失败原因。
-	document, loadErr := openapi3.NewLoader().LoadFromFile(specPath)
-	if loadErr != nil {
-		t.Fatalf("加载 OpenAPI 契约失败: %v", loadErr)
-	}
-	// router、routerErr 分别是将 OpenAPI operation 映射到 HTTP 请求的路由器和构建失败原因。
-	router, routerErr := legacy.NewRouter(document)
-	if routerErr != nil {
-		t.Fatalf("构建 OpenAPI 路由器失败: %v", routerErr)
-	}
+	// router 是进程内复用的只读 OpenAPI 请求路由器。
+	_, router := cachedOpenAPIContract(t)
 	// route、pathParams、findErr 分别是匹配到的 operation、解析出的路径参数和匹配失败原因。
 	route, pathParams, findErr := router.FindRoute(request)
 	if findErr != nil {
@@ -231,18 +267,8 @@ func serveOpenAPISuccess(t *testing.T, handler http.Handler, sessionCookie *http
 // openAPIOperationIDForRequest 使用唯一 OpenAPI 文档匹配真实请求并返回稳定 operationId。
 func openAPIOperationIDForRequest(t *testing.T, request *http.Request) string {
 	t.Helper()
-	// specPath 是从 Server 测试目录定位到唯一 OpenAPI 契约文件的路径。
-	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
-	// document、loadErr 分别是解析后的 OpenAPI 文档及其加载失败原因。
-	document, loadErr := openapi3.NewLoader().LoadFromFile(specPath)
-	if loadErr != nil {
-		t.Fatalf("加载 OpenAPI 契约失败: %v", loadErr)
-	}
-	// router、routerErr 分别是请求与 operation 匹配使用的 OpenAPI 路由器及其构建错误。
-	router, routerErr := legacy.NewRouter(document)
-	if routerErr != nil {
-		t.Fatalf("构建 OpenAPI 路由器失败: %v", routerErr)
-	}
+	// router 是进程内复用的只读 OpenAPI 请求路由器。
+	_, router := cachedOpenAPIContract(t)
 	// route、_、findErr 分别是匹配结果、无需读取的路径参数和路由匹配失败原因。
 	route, _, findErr := router.FindRoute(request)
 	if findErr != nil || route.Operation == nil || route.Operation.OperationID == "" {

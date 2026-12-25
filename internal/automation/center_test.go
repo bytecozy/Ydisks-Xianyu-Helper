@@ -3,6 +3,7 @@ package automation
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 	"xianyu-go/internal/xianyu/cookierefresh"
 	"xianyu-go/internal/xianyu/mtop"
 )
@@ -664,23 +665,23 @@ func TestOrderPaidPreparationFailureIsPersistedAndRecovered(t *testing.T) {
 	}
 }
 
-// newAutomationTestStore 封装new自动化TestStore业务协调。
+// automationTestAdminTemplate 缓存已完成迁移并预置 admin 用户的 SQLite 快照，不预置加密 Cookie 以兼容各测试的 XIANYU_DATA_KEY。
+var automationTestAdminTemplate = dbtest.NewSQLiteTemplate(func(ctx context.Context, database *sql.DB) error {
+	// store 是模板初始化期间使用的仓储聚合。
+	store := db.NewStore(database, db.DialectSQLite)
+	// _, err 保存预置默认测试管理员账户的错误。
+	_, err := store.Users.Create(ctx, "admin", "admin@example.com", "pw")
+	return err
+})
+
+// newAutomationTestStore 基于预迁移管理员快照构造自动化回归测试使用的隔离数据库与默认账号。
 func newAutomationTestStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
 	// 测试数据密钥保证自动化运行凭证路径使用真实加密，而不依赖已移除的临时密钥。
 	t.Setenv("XIANYU_DATA_KEY", "automation-test-key")
-	// database、err 用于本次流程后续判断的database、err
-	database, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// store 用于本次流程后续判断的store
-	store := db.NewStore(database, db.DialectSQLite)
-	if // err 用于本次流程后续判断的err
-	_, err := store.Users.Create(context.Background(), "admin", "admin@example.com", "pw"); err != nil {
-		t.Fatalf("create user: %v", err)
-	}
-	// admin 用于本次流程后续判断的admin
+	// database、store 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	database, store := automationTestAdminTemplate.Open(t)
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := store.Users.GetByUsername(context.Background(), "admin")
 	if // err 用于本次流程后续判断的err
 	err := store.Cookies.Save(context.Background(), "cid", "unb=123; _m_h5_tk=tk_1;", admin.ID); err != nil {

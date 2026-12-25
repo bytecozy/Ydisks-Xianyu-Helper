@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -330,17 +329,9 @@ func (d *fakeDialer) Dial(_ context.Context, cfg ws.Config, _ *slog.Logger) (WSC
 // newRunAccount 构造一个用 fakeMtop + fakeDialer 的 Account，不触网。
 func newRunAccount(t *testing.T, mtopClient mtop.Client) (*Account, *recordingHandler, *db.Store, func()) {
 	t.Helper()
-	// dbPath 用于本次流程后续判断的db路径
-	dbPath := filepath.Join(t.TempDir(), "run.db")
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// store 用于本次流程后续判断的store
-	store := db.NewStore(d, db.DialectSQLite)
-	store.Users.Create(context.Background(), "admin", "a@e.com", "pw")
-	// admin 用于本次流程后续判断的admin
+	// d、store 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	d, store := engineTestAdminTemplate.Open(t)
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := store.Users.GetByUsername(context.Background(), "admin")
 	store.Cookies.Save(context.Background(), "cid", "unb=123; _m_h5_tk=tk_1;", admin.ID)
 	store.Cookies.SetStatus(context.Background(), "cid", true)

@@ -203,13 +203,8 @@ func TestAIReplyItemDisabledNeverCallsModelEvenWhenAccountEnabled(t *testing.T) 
 // TestAIReplyReportsItemSettingsReadFailure 验证商品级配置读取失败时返回明确错误，
 // 由上层降级到默认回复，而不是把失败当作“继承账号”继续调用模型。
 func TestAIReplyReportsItemSettingsReadFailure(t *testing.T) {
-	// database、store 是稍后被关闭的数据库，模拟配置读取故障。
-	database, _, openErr := db.Open(context.Background(), t.TempDir()+"/broken.db")
-	if openErr != nil {
-		t.Fatal(openErr)
-	}
-	// store 保存 NewStore 调用的返回结果，供随后的断言使用。
-	store := db.NewStore(database, db.DialectSQLite)
+	// database、store 是稍后被关闭的隔离数据库副本，用于模拟配置读取故障。
+	database, store := engineTestAdminTemplate.Open(t)
 	// closeErr 保存 Close 调用返回的错误，随后断言它是否符合该场景的预期。
 	if closeErr := database.Close(); closeErr != nil {
 		t.Fatal(closeErr)

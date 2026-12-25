@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"xianyu-go/internal/chat"
 	"xianyu-go/internal/composition"
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 	"xianyu-go/internal/engine"
 	"xianyu-go/internal/logging"
 	"xianyu-go/internal/notify"
@@ -156,18 +156,11 @@ func newTestServerWithChat(t *testing.T) (*Server, *db.Store, func()) {
 	return srv, store, cleanup
 }
 
-// newUninitializedTestServer 封装newUninitializedTestServer业务协调。
+// newUninitializedTestServer 构造尚未创建管理员账户但已完成全部表结构迁移的测试服务器。
 func newUninitializedTestServer(t *testing.T) (*Server, *db.Store, func()) {
 	t.Helper()
-	// dbPath 用于本次流程后续判断的db路径
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	// d 是当前未初始化测试使用的数据库连接；err 是打开错误。
-	d, _, err := db.Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// store 是未初始化测试数据库的 repository 聚合入口。
-	store := db.NewStore(d, db.DialectSQLite)
+	// d、store 是从空迁移快照复制出的独立 SQLite 连接和仓储聚合。
+	d, store := dbtest.OpenSQLite(t)
 	// mgr 是未初始化测试使用的空处理器账号管理器。
 	mgr := account.NewManager(store, noopHandler{}, nil)
 	// srv 是未初始化测试使用的 HTTP 服务实例。

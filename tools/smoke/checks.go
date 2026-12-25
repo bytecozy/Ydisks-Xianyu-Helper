@@ -10,7 +10,17 @@ import (
 	"net/http/cookiejar"
 	"strings"
 	"time"
+
+	"xianyu-go/internal/netguard"
 )
+
+// newSmokeTransport 返回绕过未指定与回环地址环境变量代理的传输副本，避免冒烟请求受宿主机 HTTP_PROXY 干扰。
+func newSmokeTransport() *http.Transport {
+	// transport 克隆默认传输以继承超时与连接池设置，并覆盖代理判定逻辑。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = netguard.ProxyFromEnvironment
+	return transport
+}
 
 // smokeClient 是带 Cookie 会话的冒烟 HTTP 客户端。
 type smokeClient struct {
@@ -24,7 +34,7 @@ type smokeClient struct {
 func newSmokeClient(base string) *smokeClient {
 	// jar 保存本次冒烟的会话 Cookie。
 	jar, _ := cookiejar.New(nil)
-	return &smokeClient{base: base, http: &http.Client{Timeout: 15 * time.Second, Jar: jar}}
+	return &smokeClient{base: base, http: &http.Client{Timeout: 15 * time.Second, Jar: jar, Transport: newSmokeTransport()}}
 }
 
 // do 发送请求并返回状态码与响应体；body 非 nil 时按 JSON 发送。

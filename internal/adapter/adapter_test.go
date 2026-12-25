@@ -3,11 +3,11 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +17,7 @@ import (
 	"xianyu-go/internal/automation"
 	"xianyu-go/internal/browser"
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 	"xianyu-go/internal/engine"
 	"xianyu-go/internal/renewal"
 	"xianyu-go/internal/xianyu/cookierefresh"
@@ -158,20 +159,23 @@ func (f *fakeCaptchaRequester) RequestFreshCaptchaURLContext(_ context.Context, 
 	return f.result, f.err
 }
 
-// newAdapterTestStore 封装newAdapterTestStore业务协调。
+// adapterTestAdminTemplate 缓存已完成迁移并预置 admin 用户的 SQLite 快照，不预置加密 Cookie 以兼容各测试独立的 XIANYU_DATA_KEY。
+var adapterTestAdminTemplate = dbtest.NewSQLiteTemplate(func(ctx context.Context, database *sql.DB) error {
+	// store 是模板初始化期间使用的仓储聚合。
+	store := db.NewStore(database, db.DialectSQLite)
+	// _, err 保存预置默认测试管理员账户的错误。
+	_, err := store.Users.Create(ctx, "admin", "a@e.com", "pw")
+	return err
+})
+
+// newAdapterTestStore 基于预迁移管理员快照创建适配器测试使用的独立存储和默认账号。
 func newAdapterTestStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "adapt.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// s 用于本次流程后续判断的s
-	s := db.NewStore(d, db.DialectSQLite)
-	// ctx 用于本次流程后续判断的ctx
+	// d、s 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	d, s := adapterTestAdminTemplate.Open(t)
+	// ctx 是写入默认账号 Cookie 时使用的上下文。
 	ctx := context.Background()
-	s.Users.Create(ctx, "admin", "a@e.com", "pw")
-	// admin 用于本次流程后续判断的admin
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := s.Users.GetByUsername(ctx, "admin")
 	s.Cookies.Save(ctx, "cid", "unb=1; _m_h5_tk=tk; havana_lgc2_77=lgc;", admin.ID)
 	renewal.GlobalCooldown.Reset("cid")
@@ -670,9 +674,10 @@ func TestOnPasswordLoginRefreshConcurrentCallersShareResult(t *testing.T) {
 	defer srv.Close()
 	// a 是注入测试续期服务的适配器，被两个调用方并发复用。
 	a := New(store, nil, nil)
+	// 本用例验证并发调用共享成功结果而非触发 Promise 超时，响应头窗口需足以承受测试机 CPU 争抢。
 	a.SetRenewService(xrenew.Service{
 		HTTPClient: srv.Client(), SilentHasLoginURL: srv.URL,
-		RetryDelay: -1, PromiseTimeout: 5 * time.Millisecond,
+		RetryDelay: -1, PromiseTimeout: 2 * time.Second,
 	})
 	// first 接收首个续期调用的最终布尔结果，避免 goroutine 泄漏。
 	first := make(chan bool, 1)

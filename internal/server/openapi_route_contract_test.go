@@ -1,29 +1,17 @@
 package server
 
 import (
-	"context"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-chi/chi/v5"
 )
 
 // TestOpenAPIRoutesMatchRouter 验证 OpenAPI 与实际 chi 路由树双向覆盖，包含动态 prefix 挂载的订单刷新路由。
 func TestOpenAPIRoutesMatchRouter(t *testing.T) {
-	// specPath 是从 Server 包测试工作目录定位到唯一 OpenAPI 契约源的绝对路径。
-	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
-	// document、loadErr 分别是已解析规范及其加载失败原因。
-	document, loadErr := openapi3.NewLoader().LoadFromFile(specPath)
-	if loadErr != nil {
-		t.Fatalf("加载 OpenAPI 契约失败: %v", loadErr)
-	}
-	// validationErr 表示规范不满足 OpenAPI 语义规则的原因。
-	if validationErr := document.Validate(context.Background()); validationErr != nil {
-		t.Fatalf("OpenAPI 契约无效: %v", validationErr)
-	}
+	// document 是进程内缓存的已校验 OpenAPI 契约文档。
+	document, _ := cachedOpenAPIContract(t)
 	// server、_、cleanup 分别是完整 chi Router、测试数据库句柄和资源释放函数。
 	server, _, cleanup := newTestServer(t)
 	defer cleanup()

@@ -2,14 +2,12 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,20 +57,11 @@ type openAPICoverageOperation struct {
 	operation *openapi3.Operation
 }
 
-// loadOpenAPIContractForCoverage 加载并校验自动 operation 覆盖测试使用的契约文档。
+// loadOpenAPIContractForCoverage 返回进程内缓存的已校验唯一 OpenAPI 契约文档。
 func loadOpenAPIContractForCoverage(t *testing.T) *openapi3.T {
 	t.Helper()
-	// specPath 是从 Server 测试目录定位到唯一 OpenAPI 契约源的路径。
-	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
-	// document、loadErr 分别是解析后的契约文档和加载失败原因。
-	document, loadErr := openapi3.NewLoader().LoadFromFile(specPath)
-	if loadErr != nil {
-		t.Fatalf("加载 OpenAPI 契约失败: %v", loadErr)
-	}
-	// validationErr 表示契约未满足 OpenAPI 语义约束的原因。
-	if validationErr := document.Validate(context.Background()); validationErr != nil {
-		t.Fatalf("OpenAPI 契约无效: %v", validationErr)
-	}
+	// document 是进程内缓存的已校验 OpenAPI 文档。
+	document, _ := cachedOpenAPIContract(t)
 	return document
 }
 

@@ -82,3 +82,27 @@ func TestWaitForServiceAcceptsUnreachableAsStopped(t *testing.T) {
 		t.Fatalf("unreachable service should count as stopped: %v", err)
 	}
 }
+
+// TestNewTrayHTTPClientBypassesEnvProxyForUnspecifiedAddress 验证托盘探测客户端绕过 0.0.0.0/:: 的环境变量代理。
+func TestNewTrayHTTPClientBypassesEnvProxyForUnspecifiedAddress(t *testing.T) {
+	// client 是托盘用于健康检查的默认客户端。
+	client := newTrayHTTPClient()
+	// transport、ok 取出底层传输配置以校验代理函数。
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.Proxy == nil {
+		t.Fatalf("托盘客户端应配置独立代理传输: %T", client.Transport)
+	}
+	// rawURL 表示应绕过代理的本机监听地址。
+	for _, rawURL := range []string{"http://0.0.0.0:59188/health", "http://[::]:59188/health", "http://127.0.0.1:59188/health"} {
+		// req、reqErr 保存健康检查请求对象与构造错误。
+		req, reqErr := http.NewRequest(http.MethodGet, rawURL, nil)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		// proxyURL、proxyErr 保存代理判定结果，本机地址必须直连。
+		proxyURL, proxyErr := transport.Proxy(req)
+		if proxyErr != nil || proxyURL != nil {
+			t.Fatalf("托盘探测 %s 不应走代理: proxy=%v err=%v", rawURL, proxyURL, proxyErr)
+		}
+	}
+}

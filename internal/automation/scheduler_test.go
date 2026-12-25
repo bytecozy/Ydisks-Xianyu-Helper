@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -430,18 +429,12 @@ func TestFirstNonEmpty(t *testing.T) {
 // 二次扫描因达到 max_attempts 跳过，不再发送。
 // TestSchedulerScanExecutesDueThenSkipsOnMaxAttempts 封装TestSchedulerScanExecutesDueThenSkipsOnMax尝试次数业务协调。
 func TestSchedulerScanExecutesDueThenSkipsOnMaxAttempts(t *testing.T) {
-	// database、err 用于本次流程后续判断的database、err
-	database, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "sched.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	// database、store 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	database, store := automationTestAdminTemplate.Open(t)
 	defer database.Close()
-	// store 用于本次流程后续判断的store
-	store := db.NewStore(database, db.DialectSQLite)
-	// ctx 用于本次流程后续判断的ctx
+	// ctx 是写入默认账号与规则的上下文。
 	ctx := context.Background()
-	store.Users.Create(ctx, "admin", "a@e.com", "pw")
-	// admin 用于本次流程后续判断的admin
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := store.Users.GetByUsername(ctx, "admin")
 	store.Cookies.Save(ctx, "cid", "unb=1; _m_h5_tk=tk;", admin.ID)
 

@@ -125,8 +125,8 @@ func freeLocalAddr() (string, error) {
 func waitHealthy(ctx context.Context, base string, timeout time.Duration, exited <-chan struct{}) error {
 	// deadline 是等待就绪的截止时间。
 	deadline := time.Now().Add(timeout)
-	// client 使用短超时，避免单次探测拖慢轮询。
-	client := &http.Client{Timeout: 2 * time.Second}
+	// client 使用短超时并绕过本机地址环境变量代理，避免单次探测拖慢轮询或误走 HTTP_PROXY。
+	client := &http.Client{Timeout: 2 * time.Second, Transport: newSmokeTransport()}
 	for {
 		// resp、err 分别是本次健康探测的响应与传输错误；仅探测成功时才检查状态码。
 		if resp, err := client.Get(base + "/health"); err == nil {

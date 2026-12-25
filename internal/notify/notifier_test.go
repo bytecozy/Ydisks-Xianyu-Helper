@@ -7,11 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 )
 
 // TestNotifierWaitContextHonorsDeadline 验证通知 worker 等待受关闭上下文限制。
@@ -45,16 +45,11 @@ func TestNotifierStartRejectsNilContext(t *testing.T) {
 	}
 }
 
-// newNotifyStore 封装newNotifyStore业务协调。
+// newNotifyStore 从空迁移 SQLite 快照创建通知测试使用的独立存储。
 func newNotifyStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// s 用于本次流程后续判断的s
-	s := db.NewStore(d, db.DialectSQLite)
+	// d、s 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	d, s := dbtest.OpenSQLite(t)
 	s.Users.Create(context.Background(), "admin", "a@e.com", "pw")
 	// admin 用于本次流程后续判断的admin
 	admin, _ := s.Users.GetByUsername(context.Background(), "admin")
