@@ -2,16 +2,26 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"xianyu-go/internal/automation"
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 )
+
+// engineTestAdminTemplate 缓存已完成迁移并预置 admin 用户的 SQLite 快照，不预置加密 Cookie 以兼容各测试独立的 XIANYU_DATA_KEY。
+var engineTestAdminTemplate = dbtest.NewSQLiteTemplate(func(ctx context.Context, database *sql.DB) error {
+	// store 是模板初始化期间使用的仓储聚合。
+	store := db.NewStore(database, db.DialectSQLite)
+	// _, err 保存预置默认测试管理员账户的错误。
+	_, err := store.Users.Create(ctx, "admin", "a@e.com", "pw")
+	return err
+})
 
 // recordingHandler 记录收到的聊天消息，用于断言防抖与去重行为。
 type recordingHandler struct {
@@ -60,20 +70,12 @@ func (h *recordingHandler) HandleOutgoingChatMessage(_ context.Context, message 
 	return nil
 }
 
-// newAccountForTest 封装new账号ForTest业务协调。
+// newAccountForTest 基于预迁移快照构造带默认账号与隔离 SQLite 数据库的测试 Account 实例。
 func newAccountForTest(t *testing.T) (*Account, *recordingHandler, *db.Store, func()) {
 	t.Helper()
-	// dbPath 用于本次流程后续判断的db路径
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// store 用于本次流程后续判断的store
-	store := db.NewStore(d, db.DialectSQLite)
-	store.Users.Create(context.Background(), "admin", "a@e.com", "pw")
-	// admin 用于本次流程后续判断的admin
+	// d、store 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	d, store := engineTestAdminTemplate.Open(t)
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := store.Users.GetByUsername(context.Background(), "admin")
 	store.Cookies.Save(context.Background(), "cid", "unb=123; _m_h5_tk=tk_1;", admin.ID)
 	store.Cookies.SetStatus(context.Background(), "cid", true)

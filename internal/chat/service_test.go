@@ -3,11 +3,11 @@ package chat
 import (
 	"context"
 	"encoding/base64"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 )
 
 // TestRecordHistoryPageParsesDirectionMediaAndDeduplicates 封装TestRecordHistory页码ParsesDirectionMediaAndDeduplicates业务协调。
@@ -876,16 +876,11 @@ func TestExtractMessageContentSupportsMedia(t *testing.T) {
 	}
 }
 
-// chatTestStore 封装聊天TestStore业务协调。
+// chatTestStore 从空迁移 SQLite 快照创建聊天测试使用的独立存储与默认账号。
 func chatTestStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// database、dialect、err 用于本次流程后续判断的database、dialect、err
-	database, dialect, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "chat.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// store 用于本次流程后续判断的store
-	store := db.NewStore(database, dialect)
+	// database、store 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	database, store := dbtest.OpenSQLite(t)
 	if // ok、err 用于本次流程后续判断的ok、err
 	ok, err := store.Users.Create(context.Background(), "owner", "owner@example.com", "pw"); err != nil || !ok {
 		t.Fatal(err)

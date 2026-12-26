@@ -19,7 +19,19 @@ import (
 	"time"
 
 	"fyne.io/systray"
+	"xianyu-go/internal/netguard"
 )
+
+// newTrayHTTPClient 返回探测本机后台服务使用的短超时客户端，绕过 0.0.0.0/:: 与回环地址的环境变量代理。
+func newTrayHTTPClient() *http.Client {
+	// transport 克隆默认传输以保留连接池配置，同时确保 XIANYU_SERVICE_URL 指向 0.0.0.0 时不被 HTTP_PROXY 劫持。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = netguard.ProxyFromEnvironment
+	return &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: transport,
+	}
+}
 
 // healthResponse 用于本次流程后续判断的health响应
 type healthResponse struct {
@@ -68,7 +80,7 @@ func main() {
 		err := quitTray(); err != nil {
 			log.Printf("清理后台服务失败: %v", err)
 		} else if // err 用于本次流程后续判断的err
-		err := waitForService(&http.Client{Timeout: 2 * time.Second}, false, 30*time.Second); err != nil {
+		err := waitForService(newTrayHTTPClient(), false, 30*time.Second); err != nil {
 			log.Printf("等待后台服务退出失败: %v", err)
 		}
 	}
@@ -92,7 +104,7 @@ func watchTerminationSignals() {
 		err := quitTray(); err != nil {
 			log.Printf("终止前停止后台服务失败: %v", err)
 		} else if // err 用于本次流程后续判断的err
-		err := waitForService(&http.Client{Timeout: 2 * time.Second}, false, 30*time.Second); err != nil {
+		err := waitForService(newTrayHTTPClient(), false, 30*time.Second); err != nil {
 			log.Printf("终止前等待后台服务退出失败: %v", err)
 		}
 		transitioning.Store(false)
@@ -206,8 +218,8 @@ func onReady() {
 
 // refreshStatus 封装refresh状态业务协调。
 func refreshStatus(item *systray.MenuItem) {
-	// client 用于本次流程后续判断的client
-	client := &http.Client{Timeout: 2 * time.Second}
+	// client 是探测本机后台服务健康状态的短超时客户端。
+	client := newTrayHTTPClient()
 	for {
 		// 与菜单动作使用同一把锁，避免一次已经开始的健康检查在“启动中”
 		// 或“正在停止”之后才返回，并把中间状态错误覆盖掉。
@@ -254,8 +266,8 @@ func runServiceAction(statusItem *systray.MenuItem, actionName, transitionTitle,
 	systray.SetIcon(trayIconBytes(false))
 	statusItem.SetTitle("服务状态：" + transitionTitle)
 	systray.SetTooltip("Ydisks闲鱼助手：" + transitionTitle)
-	// client 用于本次流程后续判断的client
-	client := &http.Client{Timeout: 2 * time.Second}
+	// client 是探测本机后台服务健康状态的短超时客户端。
+	client := newTrayHTTPClient()
 	if action == "start" {
 		if // health、err 用于本次流程后续判断的health、err
 		health, err := readHealth(client); err == nil && health.Status == "ok" && health.Database == "ok" {
@@ -314,8 +326,8 @@ func exitTray(statusItem *systray.MenuItem, actionItems ...*systray.MenuItem) {
 		setMenuItemsDisabled(false, actionItems...)
 		return
 	}
-	if // err 用于本次流程后续判断的err
-	err := waitForService(&http.Client{Timeout: 2 * time.Second}, false, 30*time.Second); err != nil {
+	if // err 保存退出托盘阶段等待后台服务停止失败时的超时或通信错误。
+	err := waitForService(newTrayHTTPClient(), false, 30*time.Second); err != nil {
 		log.Printf("退出托盘等待服务停止失败: %v", err)
 		statusItem.SetTitle("托盘状态：退出失败")
 		systray.SetTooltip(fmt.Sprintf("Ydisks闲鱼助手：后台服务仍未退出：%v", err))

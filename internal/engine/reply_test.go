@@ -2,24 +2,17 @@ package engine
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"xianyu-go/internal/db"
 )
 
-// newReplyStore 封装new回复Store业务协调。
+// newReplyStore 基于预迁移管理员快照构造带默认账号的回复测试存储。
 func newReplyStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// s 用于本次流程后续判断的s
-	s := db.NewStore(d, db.DialectSQLite)
-	s.Users.Create(context.Background(), "admin", "a@e.com", "pw")
-	// admin 用于本次流程后续判断的admin
+	// d、s 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	d, s := engineTestAdminTemplate.Open(t)
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := s.Users.GetByUsername(context.Background(), "admin")
 	s.Cookies.Save(context.Background(), "cid", "unb=123; _m_h5_tk=tk_1;", admin.ID)
 	return s, func() { d.Close() }

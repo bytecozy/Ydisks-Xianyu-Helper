@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,20 +16,16 @@ import (
 
 	"xianyu-go/internal/application/accountproxy"
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 	"xianyu-go/internal/xianyu/egress"
 )
 
 // newProxyRepoFixture 创建临时库、用户与两个账号，返回仓储适配器、存储与用户 ID。
 func newProxyRepoFixture(t *testing.T) (*AccountProxyRepository, *db.Store, int64) {
 	t.Helper()
-	// conn 是临时 SQLite 连接。
-	conn, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "proxy.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	// conn、store 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	conn, store := dbtest.OpenSQLite(t)
 	t.Cleanup(func() { _ = conn.Close() })
-	// store 是仓储聚合。
-	store := db.NewStore(conn, db.DialectSQLite)
 	// userID 是直接插入的本地用户主键。
 	var userID int64
 	// err 保存本语句调用的失败原因；测试按预期成功或失败对它断言。

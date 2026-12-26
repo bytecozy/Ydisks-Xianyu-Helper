@@ -336,7 +336,9 @@ func (g *Gateway) handleCloseOrderBySeller(acct *account, data map[string]any) (
 
 // handleRefundList 返回当前卖家待发货订单的模拟退款申请列表。
 func (g *Gateway) handleRefundList(acct *account, _ map[string]any) ([]string, any) {
+	// items 保存匹配当前卖家的模拟退款申请卡片列表。
 	items := make([]map[string]any, 0)
+	// order 遍历网关订单，筛选当前卖家名下待发货的订单构造退款项。
 	for _, order := range g.orders {
 		if order.SellerID != acct.UserID || order.Status != OrderPendingShip {
 			continue
@@ -361,8 +363,11 @@ func (g *Gateway) handleRefundVerifyQuery(_ *account, data map[string]any) ([]st
 
 // handleAgreeRefund 执行卖家同意退款：按 ref-<orderID> 定位订单并关闭。
 func (g *Gateway) handleAgreeRefund(acct *account, data map[string]any) ([]string, any) {
+	// refundID 是请求传入的平台退款单号，约定格式为 ref-<orderID>。
 	refundID := dataString(data, "refundId")
+	// orderID 是剥离前缀后的关联订单编号。
 	orderID := strings.TrimPrefix(refundID, "ref-")
+	// order 是归属当前卖家的目标订单记录。
 	order := g.sellerOrder(acct, orderID)
 	if order == nil || refundID == orderID {
 		return failure(RetOrderNotFound)

@@ -60,10 +60,12 @@ func TestClassifyChatPlatformError(t *testing.T) {
 		UserReason: "亲爱的会员，您的内容存在不当信息",
 		MoreInfo:   "CSI_FORBID||安全拦截",
 	})
+	// classified 保存经适配器归类后的平台拒绝错误，应保留未发送语义而非模糊状态。
 	classified := classifyChatPlatformError(rejectedWithReason)
 	if !errors.Is(classified, automation.ErrMessageNotSent) || errors.Is(classified, chatapp.ErrSendUncertain) {
 		t.Fatalf("classified=%v", classified)
 	}
+	// reason 和 moreInfo 是从错误链提取的平台拦截说明与业务编码。
 	reason, moreInfo := chatapp.SendFailureDetails(fmt.Errorf("%w: %w", chatapp.ErrSend, classified))
 	if reason != "亲爱的会员，您的内容存在不当信息" || moreInfo != "CSI_FORBID||安全拦截" {
 		t.Fatalf("details=(%q,%q)", reason, moreInfo)

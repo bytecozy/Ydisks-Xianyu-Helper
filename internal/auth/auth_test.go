@@ -5,24 +5,17 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 )
 
-// newAuth 封装newAuth业务协调。
+// newAuth 从空迁移 SQLite 快照创建带管理员用户的认证测试服务。
 func newAuth(t *testing.T) (*Service, func()) {
 	t.Helper()
-	// dbPath 用于本次流程后续判断的db路径
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// store 用于本次流程后续判断的store
-	store := db.NewStore(d, db.DialectSQLite)
+	// d、store 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	d, store := dbtest.OpenSQLite(t)
 	// 初始化 admin。
 	if ok, _ := store.Users.Create(context.Background(), "admin", "a@e.com", "pw"); !ok {
 		t.Fatal("create admin")
@@ -281,16 +274,12 @@ func TestInitAdminReturnsLookupError(t *testing.T) {
 }
 
 // newEmptyStore 构造未初始化 admin 的测试 store，供 InitAdmin 测试。
+// newEmptyStore 从空迁移 SQLite 快照创建未初始化测试存储。
 func newEmptyStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// dbPath 用于本次流程后续判断的db路径
-	dbPath := filepath.Join(t.TempDir(), "init.db")
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	return db.NewStore(d, db.DialectSQLite), func() { d.Close() }
+	// d、store 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	d, store := dbtest.OpenSQLite(t)
+	return store, func() { _ = d.Close() }
 }
 
 // TestInitAdmin_CreateThenReset 全新库创建 admin，二次调用走重置路径。

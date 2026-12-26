@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -420,5 +423,166 @@ func TestConfiguredClientRejectsHTTPSDowngrade(t *testing.T) {
 		if err := client.CheckRedirect(next, []*http.Request{previous}); (err != nil) != tc.denied {
 			t.Fatalf("%s -> %s err=%v", tc.from, tc.to, err)
 		}
+	}
+}
+
+// TestProxyFromEnvironmentBypassesUnspecifiedAndLoopbackAddresses 验证本机未指定与回环 IP 字面量始终绕过环境变量代理。
+func TestProxyFromEnvironmentBypassesUnspecifiedAndLoopbackAddresses(t *testing.T) {
+	if isLocalProxyBypassTarget(nil) || isLocalProxyBypassTarget(&http.Request{}) {
+		t.Fatal("空请求或缺少 URL 的请求不应命中本机直连绕过")
+	}
+	// rawURL 表示用于验证代理绕过判定的目标地址。
+	for _, rawURL := range []string{
+		"http://0.0.0.0:8080/v1",
+		"http://[::]:8080/v1",
+		"http://[::ffff:0.0.0.0]:8080/v1",
+		"http://127.0.0.1:8080/v1",
+		"http://[::1]:8080/v1",
+		"http://[::ffff:127.0.0.1]:8080/v1",
+	} {
+		// req、reqErr 保存构造出的待判定 HTTP 请求与构造错误。
+		req, reqErr := http.NewRequest(http.MethodGet, rawURL, nil)
+		if reqErr != nil {
+			t.Fatalf("构造请求失败 %s: %v", rawURL, reqErr)
+		}
+		if !isLocalProxyBypassTarget(req) {
+			t.Fatalf("地址 %s 应绕过环境变量代理", rawURL)
+		}
+		// proxyURL、proxyErr 保存环境变量代理判定结果，本机地址必须直接返回空代理且无错误。
+		proxyURL, proxyErr := ProxyFromEnvironment(req)
+		if proxyErr != nil || proxyURL != nil {
+			t.Fatalf("地址 %s 不应返回代理: proxy=%v err=%v", rawURL, proxyURL, proxyErr)
+		}
+	}
+	// remoteURL 表示不应由本机规则直接绕过、须继续遵循环境变量代理策略的地址。
+	for _, remoteURL := range []string{"http://8.8.8.8/v1", "http://192.168.1.10/v1", "http://example.invalid/v1", "http:///relative"} {
+		// req、reqErr 保存构造出的远端请求与构造错误。
+		req, reqErr := http.NewRequest(http.MethodGet, remoteURL, nil)
+		if reqErr != nil {
+			t.Fatalf("构造远端请求失败 %s: %v", remoteURL, reqErr)
+		}
+		if isLocalProxyBypassTarget(req) {
+			t.Fatalf("非本机地址 %s 不应被本机规则强制绕过", remoteURL)
+		}
+	}
+}
+
+// TestTrustedEndpointAndPolicyHTTPClientBypassEnvProxyForUnspecifiedAddress 在子进程中设置 HTTP_PROXY 且 NO_PROXY 不含 0.0.0.0，
+// 真实触发标准库 http.ProxyFromEnvironment 初始化，验证 TrustedEndpointHTTPClient 直连 0.0.0.0/127.0.0.1 且不经过代理，
+// 同时远端域名仍正常走代理、策略客户端也不把 0.0.0.0 泄漏给代理。
+func TestTrustedEndpointAndPolicyHTTPClientBypassEnvProxyForUnspecifiedAddress(t *testing.T) {
+	if os.Getenv("XIANYU_NETGUARD_PROXY_HELPER") == "1" {
+		// targetPort 是父进程提供的本地目标服务端监听端口。
+		targetPort := os.Getenv("XIANYU_NETGUARD_TARGET_PORT")
+		// host 表示依次验证的本机直连主机字面量。
+		for _, host := range []string{"127.0.0.1", "0.0.0.0"} {
+			// baseURL 是受信任端点测试使用的本地服务地址。
+			baseURL := "http://" + net.JoinHostPort(host, targetPort)
+			// client、clientErr 保存受信任端点客户端及构造错误。
+			client, clientErr := TrustedEndpointHTTPClient(baseURL+"/v1", 5*time.Second)
+			if clientErr != nil {
+				t.Fatalf("构造受信任客户端失败 (%s): %v", host, clientErr)
+			}
+			// resp、getErr 保存直连本地端点的响应及传输错误。
+			resp, getErr := client.Get(baseURL + "/v1/models")
+			if getErr != nil {
+				t.Fatalf("设置 HTTP_PROXY 且 NO_PROXY 不含 0.0.0.0 时应直连 %s: %v", host, getErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("直连 %s 返回状态码异常: %d", host, resp.StatusCode)
+			}
+		}
+		// policyClient 是关闭公网限制的策略客户端，用于验证 127.0.0.1 直连且 0.0.0.0 本地拒绝而非转交代理。
+		policyClient := PolicyHTTPClient(NewOutboundPolicy(false), 5*time.Second)
+		// loopbackResp、loopbackErr 保存策略客户端访问回环地址的结果。
+		loopbackResp, loopbackErr := policyClient.Get("http://" + net.JoinHostPort("127.0.0.1", targetPort) + "/v1/models")
+		if loopbackErr != nil {
+			t.Fatalf("策略客户端访问 127.0.0.1 应直连成功: %v", loopbackErr)
+		}
+		_ = loopbackResp.Body.Close()
+		// unspecifiedResp、unspecifiedErr 保存策略客户端访问 0.0.0.0 的结果，必须命中保留地址拒绝。
+		unspecifiedResp, unspecifiedErr := policyClient.Get("http://" + net.JoinHostPort("0.0.0.0", targetPort) + "/v1/models")
+		if unspecifiedResp != nil {
+			_ = unspecifiedResp.Body.Close()
+		}
+		if !errors.Is(unspecifiedErr, errReservedTarget) {
+			t.Fatalf("策略客户端访问 0.0.0.0 应返回保留地址错误而非走代理: err=%v", unspecifiedErr)
+		}
+		// remoteClient、remoteClientErr 验证非本机域名在子进程内确实经过 HTTP_PROXY。
+		remoteClient, remoteClientErr := TrustedEndpointHTTPClient("http://proxy-probe.invalid/v1", 5*time.Second)
+		if remoteClientErr != nil {
+			t.Fatalf("构造远端测试客户端失败: %v", remoteClientErr)
+		}
+		// remoteResp、remoteErr 保存经模拟代理返回的 502 响应结果。
+		remoteResp, remoteErr := remoteClient.Get("http://proxy-probe.invalid/v1/models")
+		if remoteErr != nil {
+			t.Fatalf("远端域名请求应命中测试代理: %v", remoteErr)
+		}
+		_ = remoteResp.Body.Close()
+		if remoteResp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("远端域名应收到测试代理返回的 502，实际 %d", remoteResp.StatusCode)
+		}
+		return
+	}
+
+	// targetServer 模拟本机监听的受信任服务，直连成功时返回 204。
+	targetServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(targetServer.Close)
+	// targetPort、splitErr 提取本机目标服务端的随机监听端口。
+	_, targetPort, splitErr := net.SplitHostPort(strings.TrimPrefix(targetServer.URL, "http://"))
+	if splitErr != nil {
+		t.Fatal(splitErr)
+	}
+	// proxyHits 记录收到的代理请求总次数。
+	var proxyHits atomic.Int32
+	// localProxyHits 记录任何误发给代理的本机地址请求次数。
+	var localProxyHits atomic.Int32
+	// proxyServer 模拟宿主机 HTTP_PROXY：记录被误转的本机请求并统一返回 502。
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		proxyHits.Add(1)
+		if strings.Contains(request.Host, "0.0.0.0") || strings.Contains(request.Host, "127.0.0.1") {
+			localProxyHits.Add(1)
+		}
+		writer.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(proxyServer.Close)
+
+	// cmd 在全新进程中执行本测试的辅助分支，确保标准库 envProxyOnce 读取本次设置的代理变量。
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTrustedEndpointAndPolicyHTTPClientBypassEnvProxyForUnspecifiedAddress$")
+	// env 清理继承环境中的旧代理变量，仅注入目标 HTTP_PROXY 与不含 0.0.0.0 的 NO_PROXY。
+	env := make([]string, 0, len(os.Environ())+8)
+	// entry 是当前进程的一条环境变量。
+	for _, entry := range os.Environ() {
+		// upper 是环境变量名的大写形式，用于忽略大小写过滤代理配置。
+		upper := strings.ToUpper(entry)
+		if strings.HasPrefix(upper, "HTTP_PROXY=") || strings.HasPrefix(upper, "HTTPS_PROXY=") ||
+			strings.HasPrefix(upper, "ALL_PROXY=") || strings.HasPrefix(upper, "NO_PROXY=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd.Env = append(env,
+		"XIANYU_NETGUARD_PROXY_HELPER=1",
+		"XIANYU_NETGUARD_TARGET_PORT="+targetPort,
+		"HTTP_PROXY="+proxyServer.URL,
+		"http_proxy="+proxyServer.URL,
+		"HTTPS_PROXY="+proxyServer.URL,
+		"https_proxy="+proxyServer.URL,
+		"NO_PROXY=localhost,127.0.0.1,::1",
+		"no_proxy=localhost,127.0.0.1,::1",
+	)
+	// output、runErr 保存子进程输出及执行结果。
+	output, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("子进程代理回归测试失败: %v\n%s", runErr, string(output))
+	}
+	if localProxyHits.Load() != 0 {
+		t.Fatalf("本机 0.0.0.0/127.0.0.1 请求不应发往代理，实际命中 %d 次", localProxyHits.Load())
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("预期仅远端探针命中代理 1 次，实际 %d 次", proxyHits.Load())
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -118,18 +117,11 @@ func TestMinimumAllowedPriceAndUnsafeOffer(t *testing.T) {
 // newAIStore 构造一个带 admin + cookie 的测试 store，供 AIReplier 使用。
 func newAIStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "ai.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	// s 用于本次流程后续判断的s
-	s := db.NewStore(d, db.DialectSQLite)
-	// ctx 用于本次流程后续判断的ctx
-	// ctx 是商品级覆盖测试共用的请求与数据库上下文。
+	// d、s 是从预迁移管理员快照复制出的独立 SQLite 连接与仓储聚合。
+	d, s := engineTestAdminTemplate.Open(t)
+	// ctx 是写入默认测试账号 Cookie 时使用的上下文。
 	ctx := context.Background()
-	s.Users.Create(ctx, "admin", "a@e.com", "pw")
-	// admin 用于本次流程后续判断的admin
+	// admin 是模板预置的默认管理员用户。
 	admin, _ := s.Users.GetByUsername(ctx, "admin")
 	s.Cookies.Save(ctx, "cid", "unb=1; _m_h5_tk=tk;", admin.ID)
 	return s, func() { d.Close() }

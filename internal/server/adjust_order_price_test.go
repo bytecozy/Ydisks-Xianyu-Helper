@@ -137,14 +137,17 @@ func TestAdjustOrderPriceEndToEnd(t *testing.T) {
 	if _, err := store.DB.ExecContext(context.Background(), `INSERT INTO orders (order_id, item_id, buyer_id, order_status, cookie_id, chat_id) VALUES ('adj-cents','item1','b1','1','acc1','chat1')`); err != nil {
 		t.Fatalf("写入 price_cents 夹具: %v", err)
 	}
+	// centsReq 构造使用整数分 price_cents 字段提交的改价请求。
 	centsReq := httptest.NewRequest(http.MethodPost, "/api/v1/orders/adj-cents/adjust-price", strings.NewReader(`{"price_cents":880}`))
 	centsReq.Header.Set("Content-Type", "application/json")
 	centsReq.AddCookie(session)
+	// centsRec 捕获整数分改价接口的 HTTP 响应。
 	centsRec := httptest.NewRecorder()
 	handler.ServeHTTP(centsRec, centsReq)
 	if centsRec.Code != http.StatusOK {
 		t.Fatalf("price_cents 改价应成功: %d %s", centsRec.Code, centsRec.Body.String())
 	}
+	// centsAmount 保存整数分改价完成后数据库中的订单金额文本。
 	if centsAmount, _ := readOrderAmountAndStatus(t, store.DB, "adj-cents"); centsAmount != "8.80" {
 		t.Fatalf("price_cents 本地金额=%q，应为 8.80", centsAmount)
 	}

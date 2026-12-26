@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -150,10 +151,30 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// newHTTPClient 返回不跟随重定向的客户端，避免访问令牌被带到其他地址。
+// proxyFromEnvironment 沿用环境变量代理，同时绕过未指定地址（0.0.0.0、:: 等）与回环地址，
+// 避免 CLI 在宿主机启用 HTTP_PROXY 且 NO_PROXY 未豁免 0.0.0.0 时把本机管理地址发往代理。
+func proxyFromEnvironment(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil {
+		// ip、err 是请求目标主机按 IP 字面量解析的结果；域名交由标准库按 NO_PROXY 判定。
+		if ip, err := netip.ParseAddr(strings.TrimSpace(req.URL.Hostname())); err == nil {
+			// addr 去除区域标识并展开 IPv4-mapped IPv6，统一识别本机回环与未指定地址。
+			addr := ip.WithZone("").Unmap()
+			if addr.IsLoopback() || addr.IsUnspecified() {
+				return nil, nil
+			}
+		}
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+// newHTTPClient 返回不跟随重定向且绕过本机未指定地址代理的客户端，避免访问令牌被带到其他地址或被代理误截。
 func newHTTPClient() *http.Client {
+	// transport 克隆默认传输以保留连接池与 TLS 默认值，并修正未指定地址的代理选择逻辑。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = proxyFromEnvironment
 	return &http.Client{
-		Timeout: requestTimeout,
+		Timeout:   requestTimeout,
+		Transport: transport,
 		// CheckRedirect 让重定向响应原样返回，由调用方当作失败处理。
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

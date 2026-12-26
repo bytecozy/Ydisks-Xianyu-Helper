@@ -224,8 +224,8 @@ func newPolicyHTTPClient(policy *OutboundPolicy, timeout, responseHeaderTimeout,
 			if policy.PublicOnly() {
 				return nil, nil
 			}
-			// proxyURL、err 是环境变量指定的代理；经代理访问时本机不再连接目标，须先检查以地址形式填写的目标。
-			proxyURL, err := http.ProxyFromEnvironment(request)
+			// proxyURL、err 是经本机未指定/回环地址豁免后的环境变量代理；经代理访问时本机不再连接目标，须先检查以地址形式填写的目标。
+			proxyURL, err := ProxyFromEnvironment(request)
 			if proxyURL != nil {
 				if ip, parseErr := netip.ParseAddr(request.URL.Hostname()); parseErr == nil && isReservedAddress(ip.WithZone("")) { // ip、parseErr 是以地址形式填写的目标。
 					return nil, errReservedTarget
@@ -332,11 +332,41 @@ func (t limitedResponseBodyTransport) CloseIdleConnections() {
 	}
 }
 
+// ProxyFromEnvironment 返回遵循环境变量的代理地址，但显式绕过未指定地址（0.0.0.0、:: 等）与回环地址。
+// Go 标准库的 http.ProxyFromEnvironment 只对 localhost 与回环地址跳过代理，不会豁免 0.0.0.0 或 ::；
+// 当宿主机设置 HTTP_PROXY 且 NO_PROXY 未包含 0.0.0.0 时，直连本机监听地址会被误发往代理并失败。
+func ProxyFromEnvironment(request *http.Request) (*url.URL, error) {
+	if isLocalProxyBypassTarget(request) {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(request)
+}
+
+// isLocalProxyBypassTarget 判断请求目标是否为应始终直连的本机未指定或回环 IP 字面量。
+func isLocalProxyBypassTarget(request *http.Request) bool {
+	if request == nil || request.URL == nil {
+		return false
+	}
+	// host 是规范化后的请求目标主机名或 IP 字面量。
+	host := strings.TrimSpace(request.URL.Hostname())
+	if host == "" {
+		return false
+	}
+	// ip、parseErr 保存目标主机名按 IP 字面量解析的结果；域名继续交由标准库处理。
+	ip, parseErr := netip.ParseAddr(host)
+	if parseErr != nil {
+		return false
+	}
+	// addr 去除区域标识并展开 IPv4-mapped IPv6，统一识别 0.0.0.0、::、127.0.0.1 与 ::1。
+	addr := ip.WithZone("").Unmap()
+	return addr.IsLoopback() || addr.IsUnspecified()
+}
+
 // TrustedEndpointHTTPClient 用于管理员明确配置的集成端点。目标地址完全由管理员
 // 信任并负责，因此不限制 IP 类型、DNS 结果或 HTTP 重定向；仅校验 HTTP(S) URL。
-// TrustedEndpointHTTPClient 封装TrustedEndpointHTTPClient业务协调。
+// 克隆默认传输后会用 ProxyFromEnvironment 绕过未指定与回环地址代理，避免本机端点在设置 HTTP_PROXY 时被误转代理。
 func TrustedEndpointHTTPClient(rawBaseURL string, timeout time.Duration) (*http.Client, error) {
-	// baseURL、err 用于本次流程后续判断的baseURL、err
+	// baseURL、err 保存用户配置地址的解析结果及格式错误。
 	baseURL, err := url.Parse(strings.TrimSpace(rawBaseURL))
 	if err != nil || baseURL.Hostname() == "" {
 		return nil, fmt.Errorf("服务地址无效")
@@ -344,8 +374,9 @@ func TrustedEndpointHTTPClient(rawBaseURL string, timeout time.Duration) (*http.
 	if baseURL.Scheme != "http" && baseURL.Scheme != "https" {
 		return nil, fmt.Errorf("服务地址只支持 http 或 https")
 	}
-	// transport 用于本次流程后续判断的transport
+	// transport 克隆默认传输以继承连接池与 TLS 配置，并替换代理函数豁免 0.0.0.0/::。
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = ProxyFromEnvironment
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 	"xianyu-go/internal/xianyu/cookierefresh"
 	"xianyu-go/internal/xianyu/mtop"
 	apirenew "xianyu-go/internal/xianyu/renew"
@@ -27,15 +27,12 @@ func (f schedulerRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response,
 	return f(req)
 }
 
-// newSchedulerTestStore 封装newSchedulerTestStore业务协调。
+// newSchedulerTestStore 从空迁移 SQLite 快照创建续期调度测试使用的独立存储。
 func newSchedulerTestStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// d、err 用于本次流程后续判断的d、err
-	d, _, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "renewal.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	return db.NewStore(d, db.DialectSQLite), func() { d.Close() }
+	// d、store 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	d, store := dbtest.OpenSQLite(t)
+	return store, func() { _ = d.Close() }
 }
 
 // schedulerFakeStarter 用于本次流程后续判断的schedulerFakeStarter

@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -55,13 +54,8 @@ func TestChatEventDTOUsesFrontendContract(t *testing.T) {
 	if !sessionOK || session["account_id"] != "account-1" || session["chat_id"] != "chat-1" || session["item_image_url"] != "https://img.example/item.jpg" || session["AccountID"] != nil {
 		t.Fatalf("会话 WebSocket 契约错误: %#v", payload["session"])
 	}
-	// specPath 是测试包相对仓库根目录的唯一 OpenAPI 契约位置。
-	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
-	// document、loadErr 分别保存加载后的 OpenAPI 文档和读取失败原因。
-	document, loadErr := openapi3.NewLoader().LoadFromFile(specPath)
-	if loadErr != nil {
-		t.Fatalf("加载 OpenAPI WebSocket 契约: %v", loadErr)
-	}
+	// document 是进程内缓存的已校验唯一 OpenAPI 契约文档。
+	document, _ := cachedOpenAPIContract(t)
 	// webSocketPath 是版本化聊天 WebSocket operation 的 OpenAPI 路径定义。
 	webSocketPath := document.Paths.Find("/api/v1/chat/ws")
 	if webSocketPath == nil || webSocketPath.Get == nil || webSocketPath.Get.Responses == nil || webSocketPath.Get.Responses.Value("101") == nil {

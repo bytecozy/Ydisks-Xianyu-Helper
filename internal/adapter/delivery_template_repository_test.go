@@ -3,25 +3,18 @@ package adapter
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	deliveryapp "xianyu-go/internal/application/deliverytemplate"
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/db/dbtest"
 )
 
 // newDeliveryTemplateAdapterStore 创建适配器测试使用的独立 SQLite 仓储。
 func newDeliveryTemplateAdapterStore(t *testing.T) (*db.Store, func()) {
 	t.Helper()
-	// dbPath 保存本次测试数据库文件位置。
-	dbPath := filepath.Join(t.TempDir(), "adapter.db")
-	// rawDB、dialect、openErr 保存数据库连接、方言和打开错误。
-	rawDB, dialect, openErr := db.Open(context.Background(), dbPath)
-	if openErr != nil {
-		t.Fatalf("open test db: %v", openErr)
-	}
-	// store 聚合适配器所需的数据库仓储。
-	store := db.NewStore(rawDB, dialect)
+	// rawDB、store 是从空迁移快照复制出的独立 SQLite 连接与仓储聚合。
+	rawDB, store := dbtest.OpenSQLite(t)
 	// cleanup 关闭本测试创建的数据库连接。
 	cleanup := func() { _ = rawDB.Close() }
 	return store, cleanup

@@ -50,6 +50,7 @@ func (e *PlatformSendError) Unwrap() error { return e.Err }
 
 // SendFailureDetails 提取聊天发送错误链中平台返回的非敏感原因与业务标识。
 func SendFailureDetails(err error) (reason, moreInfo string) {
+	// platformErr 保存从错误链解包出的平台发送失败详情。
 	var platformErr *PlatformSendError
 	if errors.As(err, &platformErr) {
 		return strings.TrimSpace(platformErr.Reason), strings.TrimSpace(platformErr.MoreInfo)

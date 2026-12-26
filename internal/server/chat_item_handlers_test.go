@@ -113,6 +113,7 @@ func TestChatItemHandlersMapUnifiedErrors(t *testing.T) {
 			if decodeErr := json.Unmarshal(recorder.Body.Bytes(), &payload); decodeErr != nil || payload.Code != testCase.wantCode {
 				t.Fatalf("payload=%+v err=%v body=%s", payload, decodeErr, recorder.Body.String())
 			}
+			// wantReason 和 wantMoreInfo 是桩错误中包含的期望平台原因与业务编码。
 			if wantReason, wantMoreInfo := chatapp.SendFailureDetails(testCase.port.sendErr); wantReason != "" || wantMoreInfo != "" {
 				if payload.Message != wantReason || payload.Details["reason"] != wantReason || payload.Details["more_info"] != wantMoreInfo {
 					t.Fatalf("rejection details mismatch: payload=%+v", payload)

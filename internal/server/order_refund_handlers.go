@@ -23,12 +23,15 @@ type agreeRefundResponse struct {
 // 200 平台确认已同意退款；403 无权；404 订单不存在；409 refund_not_agreeable 当前不可同意（未申请/已发货/状态不符）；
 // 502 refund_agree_failed 平台明确未同意，refund_agree_uncertain 结果未知（不得自动重试）；503 能力未装配。
 func (s *Server) agreeRefund(w http.ResponseWriter, r *http.Request) {
+	// orderID 是路径参数传入并去除空白的订单编号。
 	orderID := strings.TrimSpace(chi.URLParam(r, "order_id"))
 	if orderID == "" {
 		writeErr(w, http.StatusBadRequest, "缺少订单ID")
 		return
 	}
+	// sess 是当前已认证管理员的登录会话信息。
 	sess := auth.SessionFromContext(r.Context())
+	// result 保存应用层同意退款的业务结果，err 保存能力未装配或系统级异常。
 	result, err := s.orders().AgreeRefund(r.Context(), orderapp.AgreeRefundRequest{UserID: sess.UserID, OrderID: orderID})
 	if errors.Is(err, orderapp.ErrRefundAgreeUnavailable) {
 		writeInternalErr(w, r, http.StatusServiceUnavailable, err.Error(), err)

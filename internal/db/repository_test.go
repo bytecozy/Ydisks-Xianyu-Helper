@@ -2,23 +2,104 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
-// newTestDB 封装newTestDB业务协调。
+var (
+	// testDBTemplateOnce 确保 internal/db 单元测试进程只执行一次全量 SQLite 迁移快照构建。
+	testDBTemplateOnce sync.Once
+	// testDBTemplateData 保存已完成迁移且刷盘合并 WAL 后的空 SQLite 文件字节。
+	testDBTemplateData []byte
+	// testDBTemplateErr 保存构建空 SQLite 迁移快照时遇到的错误。
+	testDBTemplateErr error
+)
+
+// newTestDB 从进程缓存的空迁移 SQLite 快照复制独立测试库，避免每个 CRUD 测试重复执行全部 goose 迁移。
 func newTestDB(t *testing.T) (*Store, func()) {
 	t.Helper()
-	// dbPath 用于本次流程后续判断的db路径
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	// db、err 用于本次流程后续判断的db、err
-	db, _, err := Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
+	testDBTemplateOnce.Do(func() {
+		// tempDir 仅用于首次构建迁移快照，完成后立即删除。
+		tempDir, mkErr := os.MkdirTemp("", "ydisks-db-pkg-template-")
+		if mkErr != nil {
+			testDBTemplateErr = mkErr
+			return
+		}
+		defer func() { _ = os.RemoveAll(tempDir) }()
+		// templatePath 是首次迁移使用的临时 SQLite 文件路径。
+		templatePath := filepath.Join(tempDir, "template.db")
+		// ctx 是模板构建阶段使用的上下文。
+		ctx := context.Background()
+		// templateDB、openErr 执行一次真实 Open 以保证迁移结果与生产完全一致。
+		templateDB, _, openErr := Open(ctx, templatePath)
+		if openErr != nil {
+			testDBTemplateErr = openErr
+			return
+		}
+		// 固定模板库为单连接并显式校验日志模式已切回 delete，避免单文件快照遗留未刷盘 WAL 状态。
+		templateDB.SetMaxIdleConns(1)
+		templateDB.SetMaxOpenConns(1)
+		// ckptErr 保存合并 WAL 日志的错误。
+		if _, ckptErr := templateDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);"); ckptErr != nil {
+			_ = templateDB.Close()
+			testDBTemplateErr = ckptErr
+			return
+		}
+		// journalMode 保存切换日志模式后的返回值，必须为 delete 才能安全拷贝单文件快照。
+		var journalMode string
+		// modeErr 保存切换或读取日志模式时的错误。
+		if modeErr := templateDB.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE;").Scan(&journalMode); modeErr != nil {
+			_ = templateDB.Close()
+			testDBTemplateErr = modeErr
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(journalMode), "delete") {
+			_ = templateDB.Close()
+			testDBTemplateErr = fmt.Errorf("切换 db 测试模板日志模式未生效: 当前为 %q", journalMode)
+			return
+		}
+		// closeErr 保存关闭模板连接时的错误。
+		if closeErr := templateDB.Close(); closeErr != nil {
+			testDBTemplateErr = closeErr
+			return
+		}
+		// raw、readErr 保存单文件 SQLite 快照字节与读取错误。
+		raw, readErr := os.ReadFile(templatePath)
+		if readErr != nil {
+			testDBTemplateErr = readErr
+			return
+		}
+		testDBTemplateData = raw
+	})
+	if testDBTemplateErr != nil {
+		t.Fatalf("构建 db 测试模板失败: %v", testDBTemplateErr)
 	}
-	// s 用于本次流程后续判断的s
-	s := NewStore(db, DialectSQLite)
-	return s, func() { db.Close() }
+	// dbPath 是当前测试专属的独立 SQLite 副本路径。
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	// writeErr 保存写入独立 SQLite 测试副本的错误。
+	if writeErr := os.WriteFile(dbPath, testDBTemplateData, 0o600); writeErr != nil {
+		t.Fatalf("写入 db 测试副本失败: %v", writeErr)
+	}
+	// database、openErr 以与 Open 相同的 SQLite 参数打开独立测试副本。
+	database, openErr := sql.Open(string(driverSQLite), sqliteDSN(dbPath))
+	if openErr != nil {
+		t.Fatalf("打开 db 测试副本失败: %v", openErr)
+	}
+	database.SetMaxOpenConns(8)
+	database.SetMaxIdleConns(4)
+	// pingErr 保存校验测试副本连通性时的错误。
+	if pingErr := database.PingContext(context.Background()); pingErr != nil {
+		_ = database.Close()
+		t.Fatalf("连接 db 测试副本失败: %v", fmt.Errorf("%w", pingErr))
+	}
+	// s 是绑定当前测试独立连接池的仓储聚合。
+	s := NewStore(database, DialectSQLite)
+	return s, func() { _ = database.Close() }
 }
 
 // TestPassword_LegacySHA256Compat 老 SHA-26 哈希能校验、且标记需升级。

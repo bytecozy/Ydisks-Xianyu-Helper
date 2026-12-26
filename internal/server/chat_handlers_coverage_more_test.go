@@ -297,15 +297,18 @@ func TestChatSendTextHandlerCoversAvailabilityValidationAndErrors(t *testing.T) 
 		Reason:   "亲爱的会员，您的内容存在不当信息，请调整后再次发送",
 		MoreInfo: "CSI_FORBID||安全拦截",
 	})
+	// rejectedRecorder 捕获平台明确拦截时的发送接口响应。
 	rejectedRecorder := serveChatCoverageRequest(handler, cookie, http.MethodPost, "/api/v1/chat/messages", `{"account_id":"acc1","chat_id":"chat1","peer_user_id":"buyer1","text":"你好"}`)
 	if rejectedRecorder.Code != http.StatusBadGateway {
 		t.Fatalf("rejected status=%d body=%s", rejectedRecorder.Code, rejectedRecorder.Body.String())
 	}
+	// rejectedPayload 解码拦截错误响应中的错误码、提示与细节对象。
 	var rejectedPayload struct {
 		Code    string         `json:"code"`
 		Message string         `json:"message"`
 		Details map[string]any `json:"details"`
 	}
+	// err 保存反序列化拦截错误响应体时的解码失败原因。
 	if err := json.Unmarshal(rejectedRecorder.Body.Bytes(), &rejectedPayload); err != nil {
 		t.Fatalf("decode rejected response: %v", err)
 	}

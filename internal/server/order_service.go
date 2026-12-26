@@ -411,6 +411,7 @@ type orderClosePort interface {
 
 // CloseOrder 由卖家关闭一笔订单（货源台专用）。
 func (a *orderHTTPAdapter) CloseOrder(ctx context.Context, request orderapp.CloseOrderRequest) (orderapp.CloseOrderResult, error) {
+	// closer 是订单服务实现的卖家关闭订单可选端口，ok 标记是否已装配。
 	closer, ok := a.services.(orderClosePort)
 	if !ok {
 		return orderapp.CloseOrderResult{}, orderapp.ErrOrderCloseUnavailable
@@ -425,6 +426,7 @@ type orderRefundApprovePort interface {
 
 // AgreeRefund 由卖家同意一笔未发货订单的退款申请（货源台专用）。
 func (a *orderHTTPAdapter) AgreeRefund(ctx context.Context, request orderapp.AgreeRefundRequest) (orderapp.AgreeRefundResult, error) {
+	// approver 是订单服务实现的卖家同意退款可选端口，ok 标记是否已装配。
 	approver, ok := a.services.(orderRefundApprovePort)
 	if !ok {
 		return orderapp.AgreeRefundResult{}, orderapp.ErrRefundAgreeUnavailable
@@ -439,6 +441,7 @@ type orderRateBuyerPort interface {
 
 // RateBuyer 由卖家给一笔已完成订单的买家好评（货源台专用）。
 func (a *orderHTTPAdapter) RateBuyer(ctx context.Context, request orderapp.RateBuyerRequest) (orderapp.RateBuyerResult, error) {
+	// rater 是订单服务实现的卖家评价买家可选端口，ok 标记是否已装配。
 	rater, ok := a.services.(orderRateBuyerPort)
 	if !ok {
 		return orderapp.RateBuyerResult{}, orderapp.ErrOrderRateUnavailable

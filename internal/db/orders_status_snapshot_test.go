@@ -87,17 +87,21 @@ func TestOrderUpsertRefundWithdrawnRestoresPendingShipOnlyFromSnapshot(t *testin
 		t.Fatalf("迟到事件不应改写已取消订单，got %q", got)
 	}
 	write("false-completed", "completed", true)
+	// err 保存测试强制写入历史 completed_at 时间戳时的数据库执行错误。
 	if _, err := store.DB.Exec(`UPDATE orders SET completed_at='2026-12-15 07:48:20' WHERE order_id='false-completed'`); err != nil {
 		t.Fatal(err)
 	}
 	write("false-completed", "shipped", false)
+	// got 是迟到发货事件写入后读回的订单状态。
 	if got := statusOf("false-completed"); got != "completed" {
 		t.Fatalf("迟到发货事件不应把已完成改回已发货，got %q", got)
 	}
 	write("false-completed", "shipped", true)
+	// got 是权威平台快照纠回后读回的订单状态。
 	if got := statusOf("false-completed"); got != "shipped" {
 		t.Fatalf("平台快照应将误标已完成纠回已发货，got %q", got)
 	}
+	// order 是纠回状态后重新加载的订单记录；err 是查询订单时的数据库错误。
 	order, err := store.Orders.Get(ctx, "false-completed")
 	if err != nil || order.CompletedAt != "" {
 		t.Fatalf("纠回已发货后应清空 completed_at，got %q err=%v", order.CompletedAt, err)

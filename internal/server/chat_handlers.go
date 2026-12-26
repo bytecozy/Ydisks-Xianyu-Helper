@@ -405,8 +405,11 @@ func (s *Server) sendChatMessage(w http.ResponseWriter, r *http.Request) {
 
 // writeChatSendFailed 返回平台明确拒绝或发送失败时的稳定错误契约，并透传平台返回的非敏感原因与业务标识。
 func writeChatSendFailed(w http.ResponseWriter, code, defaultMsg string, err error, sent *chatapp.Message) {
+	// details 承载返回给调用方的外发消息快照及可选平台拒绝明细。
 	details := map[string]any{"outgoing_message": newChatMessageDTOFromApplication(sent)}
+	// reason 和 moreInfo 是从错误链中提取的脱敏平台原因与业务编码。
 	reason, moreInfo := chatapp.SendFailureDetails(err)
+	// msg 是最终写入错误响应体 message 字段的用户可读提示。
 	msg := defaultMsg
 	if reason != "" {
 		msg = reason
