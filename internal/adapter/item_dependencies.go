@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"xianyu-go/internal/db"
+	"xianyu-go/internal/notify"
 )
 
 // ItemDependencies 封装商品目录、发布、批量和同步用例所需的窄适配器构造能力。
@@ -110,4 +112,28 @@ func (d *ItemDependencies) NewItemSyncRepository(client func() MTOPClient, logge
 		return nil
 	}
 	return NewItemSyncRepository(d.store, client, logger, update, recover)
+}
+
+// NewSecurityHold 创建由安全中心查询与违规轮询共用的账号阻断记录。
+func (d *ItemDependencies) NewSecurityHold() *SecurityHold {
+	if d == nil {
+		return nil
+	}
+	return NewSecurityHold(d.store)
+}
+
+// NewSecurityRepository 创建安全中心只读查询适配器。
+func (d *ItemDependencies) NewSecurityRepository(client func() MTOPClient, logger *slog.Logger, update func(context.Context, string, string), recover func(context.Context, string, error), hold *SecurityHold) *SecurityRepository {
+	if d == nil {
+		return nil
+	}
+	return NewSecurityRepository(d.store, client, logger, update, recover, hold)
+}
+
+// NewSecurityMonitor 创建安全中心违规轮询 worker。
+func (d *ItemDependencies) NewSecurityMonitor(client func() MTOPClient, notifier *notify.Notifier, logger *slog.Logger, update func(context.Context, string, string), hold *SecurityHold, interval time.Duration) *SecurityMonitor {
+	if d == nil {
+		return nil
+	}
+	return NewSecurityMonitor(d.store, client, notifier, logger, update, hold, interval)
 }

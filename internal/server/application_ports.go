@@ -338,6 +338,8 @@ type CardsPort interface {
 	// DeleteRestricted 供访问令牌删除卡券组，拒绝 API 卡。
 	DeleteRestricted(context.Context, int64, int64) error
 	AppendData(context.Context, int64, int64, string) (int, error)
+	// RemoveData 批量删除未售卡密，返回实际删除数与已不在库存的条数。
+	RemoveData(context.Context, int64, int64, []string) (int, int, error)
 	// CardSalesPort 提供售出台账的读取、导出、手动补录与成本修正能力。
 	CardSalesPort
 }
@@ -529,6 +531,8 @@ type ApplicationPorts struct {
 	runtimeLogs RuntimeLogsPort
 	// apiAccessTokens 是当前用户管理外部 API 访问令牌的用例。
 	apiAccessTokens APIAccessTokensPort
+	// security 是安全中心只读查询用例。
+	security SecurityPort
 }
 
 // ApplicationPortsInput 是组合根向 HTTP transport 交付的完整应用 Port 快照。
@@ -577,6 +581,7 @@ type ApplicationPortsInput struct {
 	RuntimeLogs RuntimeLogsPort
 	// APIAccessTokens 是当前用户管理外部 API 访问令牌的用例。
 	APIAccessTokens        APIAccessTokensPort
+	Security               SecurityPort
 	APIRequestTester       APIRequestTesterPort
 	PublishAutomationRules PublishAutomationRulesPort
 	DefaultReplies         DefaultRepliesPort
@@ -611,7 +616,7 @@ func NewApplicationPorts(input ApplicationPortsInput) *ApplicationPorts {
 		uncertainNotifications: input.UncertainNotifications, notificationChannels: input.NotificationChannels,
 		analytics: input.Analytics, automationIssues: input.AutomationIssues, automationAudit: input.AutomationAudit, automationRules: input.AutomationRules,
 		cards: input.Cards, deliveryTemplates: input.DeliveryTemplates, apiRequestTester: input.APIRequestTester, publishAutomationRules: input.PublishAutomationRules, defaultReplies: input.DefaultReplies, itemGreetings: input.ItemGreetings, agentReplies: input.AgentReplies, itemGroups: input.ItemGroups, library: input.Library,
-		keywords: input.Keywords, settings: input.Settings, networkAccess: input.NetworkAccess, admin: input.Admin, runtimeLogs: input.RuntimeLogs, apiAccessTokens: input.APIAccessTokens, goofishItems: input.GoofishItems,
+		keywords: input.Keywords, settings: input.Settings, networkAccess: input.NetworkAccess, admin: input.Admin, runtimeLogs: input.RuntimeLogs, apiAccessTokens: input.APIAccessTokens, security: input.Security, goofishItems: input.GoofishItems,
 	}
 }
 
@@ -639,7 +644,7 @@ func (ports *ApplicationPorts) validate() error {
 		{"notification_channels", ports.notificationChannels}, {"analytics", ports.analytics}, {"automation_issues", ports.automationIssues}, {"automation_audit", ports.automationAudit},
 		{"automation_rules", ports.automationRules}, {"cards", ports.cards}, {"publish_automation_rules", ports.publishAutomationRules},
 		{"default_replies", ports.defaultReplies}, {"item_greetings", ports.itemGreetings}, {"agent_replies", ports.agentReplies}, {"library", ports.library}, {"keywords", ports.keywords}, {"settings", ports.settings}, {"network_access", ports.networkAccess}, {"admin", ports.admin},
-		{"runtime_logs", ports.runtimeLogs}, {"api_access_tokens", ports.apiAccessTokens},
+		{"runtime_logs", ports.runtimeLogs}, {"api_access_tokens", ports.apiAccessTokens}, {"security", ports.security},
 	}
 	// requiredPort 是当前必须在 Server 构造前绑定的应用 Port 名称。
 	for _, requiredPort := range required {
@@ -652,141 +657,6 @@ func (ports *ApplicationPorts) validate() error {
 
 // emptyApplicationPorts 为零值 Server 的防御性读取提供不可变空快照。
 var emptyApplicationPorts = &ApplicationPorts{}
-
-// accountLoginApplication 返回 Cookie 与二维码登录用例 Port。
-func (server *Server) accountLoginApplication() AccountLoginPort {
-	return server.applicationServiceSet().accountLogin
-}
-
-// qrLoginApplication 返回二维码平台流程用例 Port。
-func (server *Server) qrLoginApplication() QRLoginPort {
-	return server.applicationServiceSet().qrLogin
-}
-
-// accountRuntimeApplication 返回账号运行时状态用例。
-func (server *Server) accountRuntimeApplication() AccountRuntimePort {
-	return server.applicationServiceSet().accountRuntime
-}
-
-// orderRefreshJobsApplication 返回订单刷新任务用例。
-func (server *Server) orderRefreshJobsApplication() OrderRefreshJobsPort {
-	return server.applicationServiceSet().orderRefreshJobs
-}
-
-// itemCatalogApplication 返回商品目录读取用例。
-func (server *Server) itemCatalogApplication() ItemCatalogPort {
-	return server.applicationServiceSet().itemCatalog
-}
-
-// itemSinglePublishApplication 返回单商品发布用例。
-func (server *Server) itemSinglePublishApplication() ItemSinglePublishPort {
-	return server.applicationServiceSet().itemSinglePublish
-}
-
-// itemCatalogMutationApplication 返回商品目录写入用例。
-func (server *Server) itemCatalogMutationApplication() ItemCatalogMutationPort {
-	return server.applicationServiceSet().itemCatalogMutation
-}
-
-// itemAISettingsApplication 返回商品级 AI 配置用例。
-func (server *Server) itemAISettingsApplication() ItemAISettingsPort {
-	return server.applicationServiceSet().itemAISettings
-}
-
-// itemSyncApplication 返回商品同步用例。
-func (server *Server) itemSyncApplication() ItemSyncPort {
-	return server.applicationServiceSet().itemSync
-}
-
-// libraryApplication 返回本地资源库用例。
-func (server *Server) libraryApplication() LibraryPort {
-	return server.applicationServiceSet().library
-}
-
-// cardsApplication 返回卡券库存用例。
-func (server *Server) cardsApplication() CardsPort {
-	return server.applicationServiceSet().cards
-}
-
-// accountTaskApplication 返回账号自动化任务用例。
-func (server *Server) accountTaskApplication() AccountTasksPort {
-	return server.applicationServiceSet().accountTasks
-}
-
-// automationIssuesApplication 返回自动化异常用例。
-func (server *Server) automationIssuesApplication() AutomationIssuesPort {
-	return server.applicationServiceSet().automationIssues
-}
-
-// automationAuditApplication 返回规则日志查询用例。
-func (server *Server) automationAuditApplication() AutomationAuditPort {
-	return server.applicationServiceSet().automationAudit
-}
-
-// automationRulesApplication 返回自动化规则用例。
-func (server *Server) automationRulesApplication() AutomationRulesPort {
-	return server.applicationServiceSet().automationRules
-}
-
-// deliveryTemplatesApplication 返回发货模板管理用例。
-func (server *Server) deliveryTemplatesApplication() DeliveryTemplatesPort {
-	return server.applicationServiceSet().deliveryTemplates
-}
-
-// itemBatchPreviewApplication 返回批量发布预检用例。
-func (server *Server) itemBatchPreviewApplication() ItemBatchPreviewPort {
-	return server.applicationServiceSet().itemBatchPreview
-}
-
-// itemBatchManagementApplication 返回批量发布管理用例。
-func (server *Server) itemBatchManagementApplication() ItemBatchManagementPort {
-	return server.applicationServiceSet().itemBatchManagement
-}
-
-// itemCategoryRecommendationApplication 返回类目推荐用例。
-func (server *Server) itemCategoryRecommendationApplication() ItemCategoryRecommendationPort {
-	return server.applicationServiceSet().itemCategoryRecommendation
-}
-
-// itemBatchPreviewPersistenceApplication 返回批量预检保存用例。
-func (server *Server) itemBatchPreviewPersistenceApplication() ItemBatchPreviewPersistencePort {
-	return server.applicationServiceSet().itemBatchPreviewPersistence
-}
-
-// accountProfileApplication 返回账号资料刷新用例。
-func (server *Server) accountProfileApplication() AccountProfilePort {
-	return server.applicationServiceSet().accountProfile
-}
-
-// credentialVerificationApplication 返回续期安全验证用例。
-func (server *Server) credentialVerificationApplication() CredentialVerificationPort {
-	return server.applicationServiceSet().credentialVerification
-}
-
-// accountLongLoginApplication 返回账号长登录用例。
-func (server *Server) accountLongLoginApplication() AccountLongLoginPort {
-	return server.applicationServiceSet().accountLongLogin
-}
-
-// accountSettingsApplication 返回账号设置用例。
-func (server *Server) accountSettingsApplication() AccountSettingsPort {
-	return server.applicationServiceSet().accountSettings
-}
-
-// platformCredentialApplication 返回受控的平台凭证读取用例。
-func (server *Server) platformCredentialApplication() PlatformCredentialPort {
-	return server.applicationServiceSet().platformCredentials
-}
-
-// authenticationApplication 返回用户登录认证用例。
-func (server *Server) authenticationApplication() AuthenticationPort {
-	return server.applicationServiceSet().authentication
-}
-
-// settingsApplication 返回系统设置用例。
-func (server *Server) settingsApplication() SettingsPort {
-	return server.applicationServiceSet().settings
-}
 
 // applicationServiceSet 返回构造期注入的不可变 Port 快照；零值 Server 不会隐式装配业务服务。
 func (server *Server) applicationServiceSet() *ApplicationPorts {

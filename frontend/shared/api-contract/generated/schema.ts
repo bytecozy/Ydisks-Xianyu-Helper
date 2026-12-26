@@ -827,6 +827,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cards/{card_id}/remove-data": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * postApiV1CardsBycard_idRemoveData
+         * @description 从 data 类型卡密组的未售库存批量删除指定卡密，不影响售出记录。仅限登录会话。
+         */
+        post: operations["postApiV1CardsBycard_idRemoveData"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cards/{card_id}/api-editor": {
         parameters: {
             query?: never;
@@ -3048,6 +3068,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/security/violations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询当前用户某账号的闲气值与违规记录（安全中心） */
+        get: operations["getApiV1SecurityViolations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/goofish/items/publish": {
         parameters: {
             query?: never;
@@ -4013,6 +4050,10 @@ export interface components {
         CardAppendRequest: {
             content: string;
         };
+        CardRemoveDataRequest: {
+            /** @description 待删除的卡密，每个元素一条；同一内容出现几次就最多删除几行。 */
+            lines: string[];
+        };
         CardBatchResultResponse: {
             row_no: number;
             success: boolean;
@@ -4203,6 +4244,13 @@ export interface components {
         CardAppendResponse: {
             success: boolean;
             added: number;
+        };
+        CardRemoveDataResponse: {
+            success: boolean;
+            /** @description 实际从未售库存删除的条数 */
+            removed: number;
+            /** @description 提交时已不在库存的条数 */
+            missing: number;
         };
         MutationIDResponse: {
             success: boolean;
@@ -4957,6 +5005,44 @@ export interface components {
             page_size: number;
             total_pages: number;
         };
+        SecurityViolationDTO: {
+            /** @description 违规编号 */
+            punish_id: string;
+            /** @description 违规名称 */
+            title: string;
+            /** @description 违规原因 */
+            reason: string;
+            /** @description 违规影响 */
+            impact: string;
+            /** @description 闲气值扣分 */
+            point: number;
+            /**
+             * Format: int64
+             * @description 违规时间（Unix 毫秒）
+             */
+            punish_time: number;
+            /**
+             * Format: int64
+             * @description 处罚结束时间（Unix 毫秒，处罚中记录才有意义）
+             */
+            punish_end_time?: number;
+            /** @description 处罚状态：0=处罚中，1=处罚完结，10=待处罚 */
+            status: number;
+            /** @description 处罚状态中文 */
+            status_text: string;
+            /** @description 平台规则码 */
+            rule_code?: string;
+        };
+        SecurityViolationListResponse: {
+            success: boolean;
+            /** @description 当前账号闲气值；读取失败时为 null */
+            score: number | null;
+            data: components["schemas"]["SecurityViolationDTO"][];
+            total: number;
+            page: number;
+            page_size: number;
+            has_next: boolean;
+        };
         OrderDetailResponse: components["schemas"]["OrderDTO"] & {
             success: boolean;
             data: components["schemas"]["OrderDTO"];
@@ -5585,7 +5671,7 @@ export interface components {
         };
         APIAccessTokenCreateRequest: {
             name: string;
-            scopes: ("accounts:read" | "items:read" | "items:publish" | "items:unpublish" | "orders:read" | "chat:read" | "chat:send" | "chat:takeover" | "replies:manage" | "automation:read" | "automation:manage" | "cards:read" | "cards:manage" | "library:read" | "library:manage" | "accounts:manage" | "items:manage" | "chat:manage" | "analytics:read" | "notifications:read")[];
+            scopes: ("accounts:read" | "items:read" | "items:publish" | "items:unpublish" | "orders:read" | "chat:read" | "chat:send" | "chat:takeover" | "replies:manage" | "automation:read" | "automation:manage" | "cards:read" | "cards:manage" | "library:read" | "library:manage" | "accounts:manage" | "items:manage" | "chat:manage" | "analytics:read" | "notifications:read" | "violations:read")[];
             /** @default 90 */
             expires_in_days: number;
             /** @description 每小时写请求上限。未启用不限时，0 或省略使用默认值 60 */
@@ -5620,7 +5706,7 @@ export interface components {
             id: string;
             name: string;
             prefix: string;
-            scopes: ("accounts:read" | "items:read" | "items:publish" | "items:unpublish" | "orders:read" | "chat:read" | "chat:send" | "chat:takeover" | "replies:manage" | "automation:read" | "automation:manage" | "cards:read" | "cards:manage" | "library:read" | "library:manage" | "accounts:manage" | "items:manage" | "chat:manage" | "analytics:read" | "notifications:read")[];
+            scopes: ("accounts:read" | "items:read" | "items:publish" | "items:unpublish" | "orders:read" | "chat:read" | "chat:send" | "chat:takeover" | "replies:manage" | "automation:read" | "automation:manage" | "cards:read" | "cards:manage" | "library:read" | "library:manage" | "accounts:manage" | "items:manage" | "chat:manage" | "analytics:read" | "notifications:read" | "violations:read")[];
             /** Format: int64 */
             created_at: number;
             /** Format: int64 */
@@ -9931,6 +10017,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CardAppendResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    postApiV1CardsBycard_idRemoveData: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CardRemoveDataRequest"];
+            };
+        };
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardRemoveDataResponse"];
                 };
             };
             /** @description 统一错误响应 */
@@ -21559,6 +21716,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthDegradedResponse"];
+                };
+            };
+        };
+    };
+    getApiV1SecurityViolations: {
+        parameters: {
+            query: {
+                cookie_id: string;
+                page?: number;
+                page_size?: number;
+                status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityViolationListResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 统一错误响应 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

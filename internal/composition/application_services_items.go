@@ -177,3 +177,14 @@ func buildItemCatalogServices(dependencies Dependencies, sessionRecovery adapter
 	}
 	return itemCatalogServices{cloneSource: itemPublishPort, catalog: itemCatalog, mutation: itemCatalogMutation, aiSettings: itemAISettings, categoryRecommendation: itemCategoryRecommendation, previewPersistence: itemBatchPreviewPersistence, singlePublish: itemSinglePublish, goofishItems: adapter.NewGoofishItemsPort(itemPublishPort), platformLifecycle: itemPlatformLifecycle, stock: itemStock, autoRelist: autoRelist}, nil
 }
+
+// buildItemSyncService 构造商品全量和分页同步应用服务，并把平台会话恢复回调限制在组合根。
+func buildItemSyncService(dependencies Dependencies, sessionRecovery adapter.SessionRecoveryHandler) *itemapp.SyncService {
+	// onSessionFailure 将同步过程中的平台登录失效转交给组合根会话恢复回调。
+	onSessionFailure := func(ctx context.Context, cookieID string, err error) {
+		if sessionRecovery != nil {
+			sessionRecovery(ctx, cookieID, err)
+		}
+	}
+	return itemapp.NewSyncService(dependencies.ItemDependencies.NewItemSyncRepository(dependencies.MTopClient, dependencies.Logger, dependencies.UpdateRunningCookie, onSessionFailure))
+}

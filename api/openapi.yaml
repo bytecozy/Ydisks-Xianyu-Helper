@@ -2952,6 +2952,61 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  "/api/v1/cards/{card_id}/remove-data":
+    post:
+      operationId: postApiV1CardsBycard_idRemoveData
+      summary: postApiV1CardsBycard_idRemoveData
+      description: 从 data 类型卡密组的未售库存批量删除指定卡密，不影响售出记录。仅限登录会话。
+      parameters:
+          - name: card_id
+            in: path
+            required: true
+            schema:
+              type: string
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CardRemoveDataRequest'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardRemoveDataResponse'
+        '400':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   "/api/v1/cards/{card_id}/api-editor":
     get:
       operationId: getApiV1CardsBycard_idApiEditor
@@ -10745,6 +10800,65 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthDegradedResponse'
+  "/api/v1/security/violations":
+    get:
+      operationId: getApiV1SecurityViolations
+      summary: 查询当前用户某账号的闲气值与违规记录（安全中心）
+      security: [{cookieAuth: []}, {bearerAuth: []}]
+      parameters:
+        - name: cookie_id
+          in: query
+          required: true
+          schema: {type: string}
+        - name: page
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1}
+        - name: page_size
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 100}
+        - name: status
+          in: query
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecurityViolationListResponse'
+        '400':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   "/api/v1/goofish/items/publish":
     post:
       operationId: postApiV1GoofishItemsPublish
@@ -12183,6 +12297,14 @@ components:
       required: [content]
       properties:
         content: {type: string}
+    CardRemoveDataRequest:
+      type: object
+      required: [lines]
+      properties:
+        lines:
+          type: array
+          items: {type: string}
+          description: 待删除的卡密，每个元素一条；同一内容出现几次就最多删除几行。
     CardBatchResultResponse:
       type: object
       required: [row_no, success, name]
@@ -12362,6 +12484,13 @@ components:
       properties:
         success: {type: boolean}
         added: {type: integer}
+    CardRemoveDataResponse:
+      type: object
+      required: [success, removed, missing]
+      properties:
+        success: {type: boolean}
+        removed: {type: integer, description: 实际从未售库存删除的条数}
+        missing: {type: integer, description: 提交时已不在库存的条数}
     MutationIDResponse:
       type: object
       required: [success, id]
@@ -13406,6 +13535,31 @@ components:
         page: {type: integer}
         page_size: {type: integer}
         total_pages: {type: integer}
+    SecurityViolationDTO:
+      type: object
+      required: [punish_id, title, reason, impact, point, punish_time, status, status_text]
+      properties:
+        punish_id: {type: string, description: 违规编号}
+        title: {type: string, description: 违规名称}
+        reason: {type: string, description: 违规原因}
+        impact: {type: string, description: 违规影响}
+        point: {type: integer, description: 闲气值扣分}
+        punish_time: {type: integer, format: int64, description: 违规时间（Unix 毫秒）}
+        punish_end_time: {type: integer, format: int64, description: 处罚结束时间（Unix 毫秒，处罚中记录才有意义）}
+        status: {type: integer, description: 处罚状态：0=处罚中，1=处罚完结，10=待处罚}
+        status_text: {type: string, description: 处罚状态中文}
+        rule_code: {type: string, description: 平台规则码}
+    SecurityViolationListResponse:
+      type: object
+      required: [success, score, data, total, page, page_size, has_next]
+      properties:
+        success: {type: boolean}
+        score: {type: integer, nullable: true, description: 当前账号闲气值；读取失败时为 null}
+        data: {type: array, items: {$ref: '#/components/schemas/SecurityViolationDTO'}}
+        total: {type: integer}
+        page: {type: integer}
+        page_size: {type: integer}
+        has_next: {type: boolean}
     OrderDetailResponse:
       allOf:
         - {$ref: '#/components/schemas/OrderDTO'}
@@ -14267,7 +14421,7 @@ components:
           uniqueItems: true
           items:
             type: string
-            enum: [accounts:read, items:read, items:publish, items:unpublish, orders:read, chat:read, chat:send, chat:takeover, replies:manage, automation:read, automation:manage, cards:read, cards:manage, library:read, library:manage, accounts:manage, items:manage, chat:manage, analytics:read, notifications:read]
+            enum: [accounts:read, items:read, items:publish, items:unpublish, orders:read, chat:read, chat:send, chat:takeover, replies:manage, automation:read, automation:manage, cards:read, cards:manage, library:read, library:manage, accounts:manage, items:manage, chat:manage, analytics:read, notifications:read, violations:read]
         expires_in_days: {type: integer, minimum: 1, maximum: 365, default: 90}
         write_limit_per_hour: {type: integer, minimum: 0, maximum: 3600, description: 每小时写请求上限。未启用不限时，0 或省略使用默认值 60}
         unlimited_writes: {type: boolean, description: true 表示不限每小时写请求次数，此时 write_limit_per_hour 必须省略或为 0}
@@ -14310,7 +14464,7 @@ components:
           type: array
           items:
             type: string
-            enum: [accounts:read, items:read, items:publish, items:unpublish, orders:read, chat:read, chat:send, chat:takeover, replies:manage, automation:read, automation:manage, cards:read, cards:manage, library:read, library:manage, accounts:manage, items:manage, chat:manage, analytics:read, notifications:read]
+            enum: [accounts:read, items:read, items:publish, items:unpublish, orders:read, chat:read, chat:send, chat:takeover, replies:manage, automation:read, automation:manage, cards:read, cards:manage, library:read, library:manage, accounts:manage, items:manage, chat:manage, analytics:read, notifications:read, violations:read]
         created_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}
         last_used_at: {type: integer, format: int64}

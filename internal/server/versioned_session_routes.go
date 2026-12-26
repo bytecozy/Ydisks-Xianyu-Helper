@@ -25,6 +25,7 @@ func (s *Server) mountHealthAndVersionedRoutes(r chi.Router) {
 	s.mountVersionedAutomationRoutes(r)
 	s.mountVersionedGoofishItems(r)
 	s.mountVersionedRuntimeLogRoutes(r)
+	s.mountVersionedSecurity(r)
 }
 
 // mountVersionedSession 挂载会话 API 的 `/api/v1` 兼容入口，复用现有 handler。
