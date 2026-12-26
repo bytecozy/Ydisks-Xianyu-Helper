@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -95,6 +96,9 @@ func (tpl *SQLiteTemplate) bytes() ([]byte, error) {
 			tpl.err = fmt.Errorf("初始化 SQLite 模板: %w", openErr)
 			return
 		}
+		// 模板库在预置数据与合并日志阶段固定为单连接，防止多连接导致 SQLite 静默维持 WAL 模式。
+		database.SetMaxIdleConns(1)
+		database.SetMaxOpenConns(1)
 		if tpl.seed != nil {
 			// seedErr 保存可选夹具预置回调返回的错误。
 			if seedErr := tpl.seed(ctx, database); seedErr != nil {
@@ -104,9 +108,21 @@ func (tpl *SQLiteTemplate) bytes() ([]byte, error) {
 			}
 		}
 		// 显式把 WAL 日志刷回主库并切回 DELETE 日志模式，确保单文件快照包含全部迁移与预置页。
-		if _, ckptErr := database.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;"); ckptErr != nil { // ckptErr 是合并 WAL 日志失败原因。
+		if _, ckptErr := database.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);"); ckptErr != nil { // ckptErr 是合并 WAL 日志失败原因。
 			_ = database.Close()
 			tpl.err = fmt.Errorf("合并 SQLite 模板 WAL: %w", ckptErr)
+			return
+		}
+		// journalMode 保存切换日志模式后的返回值，必须显式确认为 delete 才允许打包单文件快照。
+		var journalMode string
+		if modeErr := database.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE;").Scan(&journalMode); modeErr != nil { // modeErr 是切换并读取日志模式失败原因。
+			_ = database.Close()
+			tpl.err = fmt.Errorf("切换 SQLite 模板日志模式: %w", modeErr)
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(journalMode), "delete") {
+			_ = database.Close()
+			tpl.err = fmt.Errorf("切换 SQLite 模板日志模式未生效: 当前为 %q", journalMode)
 			return
 		}
 		// closeErr 保存关闭模板连接时的错误；必须先关闭再读取文件字节。

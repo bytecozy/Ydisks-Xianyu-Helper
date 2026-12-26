@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -40,10 +41,26 @@ func newTestDB(t *testing.T) (*Store, func()) {
 			testDBTemplateErr = openErr
 			return
 		}
-		// ckptErr 保存合并 WAL 日志并切回 DELETE 模式的错误。
-		if _, ckptErr := templateDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;"); ckptErr != nil {
+		// 固定模板库为单连接并显式校验日志模式已切回 delete，避免单文件快照遗留未刷盘 WAL 状态。
+		templateDB.SetMaxIdleConns(1)
+		templateDB.SetMaxOpenConns(1)
+		// ckptErr 保存合并 WAL 日志的错误。
+		if _, ckptErr := templateDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);"); ckptErr != nil {
 			_ = templateDB.Close()
 			testDBTemplateErr = ckptErr
+			return
+		}
+		// journalMode 保存切换日志模式后的返回值，必须为 delete 才能安全拷贝单文件快照。
+		var journalMode string
+		// modeErr 保存切换或读取日志模式时的错误。
+		if modeErr := templateDB.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE;").Scan(&journalMode); modeErr != nil {
+			_ = templateDB.Close()
+			testDBTemplateErr = modeErr
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(journalMode), "delete") {
+			_ = templateDB.Close()
+			testDBTemplateErr = fmt.Errorf("切换 db 测试模板日志模式未生效: 当前为 %q", journalMode)
 			return
 		}
 		// closeErr 保存关闭模板连接时的错误。

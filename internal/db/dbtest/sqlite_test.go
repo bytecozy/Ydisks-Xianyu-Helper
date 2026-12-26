@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 
 	"xianyu-go/internal/db"
@@ -81,5 +82,48 @@ func TestSQLiteTemplatePropagatesSeedError(t *testing.T) {
 	data, err := tpl.bytes()
 	if len(data) != 0 || !errors.Is(err, expectedErr) {
 		t.Fatalf("预期透传预置错误，实际 len=%d err=%v", len(data), err)
+	}
+}
+
+// TestSQLiteTemplateConvertsConcurrentSeedToDeleteJournalMode 验证即使 seed 并发执行查询，模板单文件快照也会收束为 DELETE 日志模式。
+func TestSQLiteTemplateConvertsConcurrentSeedToDeleteJournalMode(t *testing.T) {
+	// tpl 使用并发读写的 seed 回调构建模板，验证单连接限制与 journal_mode=delete 校验生效。
+	tpl := NewSQLiteTemplate(func(ctx context.Context, database *sql.DB) error {
+		// wg 等待所有并发预置查询退出后再结束 seed 回调。
+		var wg sync.WaitGroup
+		// errCh 收集并发预置查询产生的首个错误。
+		errCh := make(chan error, 4)
+		// idx 遍历启动 4 个并发读取协程。
+		for idx := 0; idx < 4; idx++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// count 保存查询结果。
+				var count int
+				// queryErr 保存并发查询失败原因。
+				if queryErr := database.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); queryErr != nil {
+					errCh <- queryErr
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		// queryErr 返回并发查询中的首个错误。
+		for queryErr := range errCh {
+			return queryErr
+		}
+		return nil
+	})
+	// data、err 获取打包后的单文件 SQLite 模板字节。
+	data, err := tpl.bytes()
+	if err != nil {
+		t.Fatalf("构建并发 seed 模板失败: %v", err)
+	}
+	if len(data) < 20 {
+		t.Fatalf("SQLite 模板字节长度异常: %d", len(data))
+	}
+	// SQLite 文件头第 18/19 字节记录读写格式版本：1 表示回滚日志（DELETE），2 表示 WAL。
+	if data[18] != 1 || data[19] != 1 {
+		t.Fatalf("SQLite 模板文件头应已切回回滚日志模式 (1,1)，实际 (%d,%d)", data[18], data[19])
 	}
 }

@@ -326,8 +326,8 @@ func exitTray(statusItem *systray.MenuItem, actionItems ...*systray.MenuItem) {
 		setMenuItemsDisabled(false, actionItems...)
 		return
 	}
-	if // err 用于本次流程后续判断的err
-	err := waitForService(&http.Client{Timeout: 2 * time.Second}, false, 30*time.Second); err != nil {
+	if // err 保存退出托盘阶段等待后台服务停止失败时的超时或通信错误。
+	err := waitForService(newTrayHTTPClient(), false, 30*time.Second); err != nil {
 		log.Printf("退出托盘等待服务停止失败: %v", err)
 		statusItem.SetTitle("托盘状态：退出失败")
 		systray.SetTooltip(fmt.Sprintf("Ydisks闲鱼助手：后台服务仍未退出：%v", err))
