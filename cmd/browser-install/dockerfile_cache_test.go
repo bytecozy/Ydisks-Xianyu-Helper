@@ -142,13 +142,13 @@ func TestDockerfileDebian13PreservesPlaywrightLayerCacheInvariants(t *testing.T)
 	if driverCopyIdx < 0 || browserCopyIdx < 0 || depsRunIdx < 0 || firstBackendIdx < 0 {
 		t.Fatalf("runtime 阶段缺少关键 Playwright 或后端二进制复制指令")
 	}
-	if !(driverCopyIdx < firstBackendIdx && browserCopyIdx < firstBackendIdx && depsRunIdx < firstBackendIdx) {
+	if driverCopyIdx >= firstBackendIdx || browserCopyIdx >= firstBackendIdx || depsRunIdx >= firstBackendIdx {
 		t.Fatalf("runtime 阶段必须把全部 Playwright 与系统依赖大层放在 COPY --from=backend 之前")
 	}
 	if dbseedIdx < 0 || dbverifyIdx < 0 || serverIdx < 0 {
 		t.Fatalf("runtime 阶段缺少 xianyu-dbseed、xianyu-dbverify 或 xianyu-server 复制指令")
 	}
-	if !(dbseedIdx < serverIdx && dbverifyIdx < serverIdx) {
+	if dbseedIdx >= serverIdx || dbverifyIdx >= serverIdx {
 		t.Fatalf("runtime 阶段应将较稳定的 xianyu-dbseed/xianyu-dbverify 放在高频变动的 xianyu-server 之前")
 	}
 }
