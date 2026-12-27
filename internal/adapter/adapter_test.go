@@ -677,7 +677,8 @@ func TestOnPasswordLoginRefreshConcurrentCallersShareResult(t *testing.T) {
 	// 本用例验证并发调用共享成功结果而非触发 Promise 超时，响应头窗口需足以承受测试机 CPU 争抢。
 	a.SetRenewService(xrenew.Service{
 		HTTPClient: srv.Client(), SilentHasLoginURL: srv.URL,
-		RetryDelay: -1, PromiseTimeout: 2 * time.Second,
+		// 本用例不测试超时；响应头等待上限放宽到 10 秒，避免高负载下调度延迟被误判为续期失败。
+		RetryDelay: -1, PromiseTimeout: 10 * time.Second,
 	})
 	// first 接收首个续期调用的最终布尔结果，避免 goroutine 泄漏。
 	first := make(chan bool, 1)

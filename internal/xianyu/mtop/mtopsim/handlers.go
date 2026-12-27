@@ -44,6 +44,7 @@ func (g *Gateway) handlers() map[string]handlerFunc {
 		APIItemEditDetail:     g.handleItemEditDetail,
 		APIItemEdit:           g.handleItemEdit,
 		APIViolationList:      g.handleViolationList,
+		APIViolationDetail:    g.handleViolationDetail,
 		APISecurityScore:      g.handleSecurityScore,
 	}
 }
@@ -52,6 +53,25 @@ func (g *Gateway) handlers() map[string]handlerFunc {
 func (g *Gateway) handleViolationList(acct *account, _ map[string]any) ([]string, any) {
 	// payload 是违规列表响应 data 结构。
 	payload := map[string]any{"data": []any{}, "totalCount": 0, "hasNext": false}
+	return success(payload)
+}
+
+// handleViolationDetail 返回违规详情中的关联商品：请求必须携带数字违规编号，响应回显编号并给出固定商品名称与商品 ID。
+func (g *Gateway) handleViolationDetail(_ *account, data map[string]any) ([]string, any) {
+	// punishID 是请求中的违规编号，缺失或非法时按参数错误拒绝。
+	punishID := dataString(data, "punishId")
+	if punishID == "" {
+		return failure(RetBadRequest)
+	}
+	// payload 是违规详情响应 data 结构，与真实接口保持 data.data 包裹和数字商品 ID。
+	payload := map[string]any{"data": map[string]any{
+		"punishId": data["punishId"],
+		"violationContent": map[string]any{
+			"contentType": "ITEM",
+			"itemId":      int64(9001),
+			"title":       "模拟违规商品",
+		},
+	}}
 	return success(payload)
 }
 
@@ -328,70 +348,6 @@ func (g *Gateway) handleFreeShipping(acct *account, data map[string]any) ([]stri
 	}
 	order.BargainFormed = true
 	order.FreeShipped = true
-	return success(map[string]any{})
-}
-
-// handleCloseOrderBySeller 执行卖家关闭订单：允许关闭待付款或已付款待发货订单。
-func (g *Gateway) handleCloseOrderBySeller(acct *account, data map[string]any) ([]string, any) {
-	// orderID 优先读取 bizOrderId，缺失时回退 tid。
-	orderID := dataString(data, "bizOrderId")
-	if orderID == "" {
-		orderID = dataString(data, "tid")
-	}
-	// order 是请求关闭的订单。
-	order := g.sellerOrder(acct, orderID)
-	if order == nil {
-		return failure(RetOrderNotFound)
-	}
-	if order.Status != OrderWaitPay && order.Status != OrderPendingShip {
-		return failure(RetOrderStatusInvalid)
-	}
-	order.Status = OrderClosed
-	return success(map[string]any{})
-}
-
-// handleRefundList 返回当前卖家待发货订单的模拟退款申请列表。
-func (g *Gateway) handleRefundList(acct *account, _ map[string]any) ([]string, any) {
-	// items 保存匹配当前卖家的模拟退款申请卡片列表。
-	items := make([]map[string]any, 0)
-	// order 遍历网关订单，筛选当前卖家名下待发货的订单构造退款项。
-	for _, order := range g.orders {
-		if order.SellerID != acct.UserID || order.Status != OrderPendingShip {
-			continue
-		}
-		items = append(items, map[string]any{
-			"commonData":   map[string]any{"orderId": order.ID, "consignTime": ""},
-			"refundInfoVO": map[string]any{"refundId": "ref-" + order.ID, "refundStatus": "1", "refundStatusDesc": "退款待处理"},
-			"priceVO":      map[string]any{"refundFee": order.Amount},
-			"rightVO":      map[string]any{"btnList": []map[string]any{{"code": "agreeRefundApply"}}},
-		})
-	}
-	return success(map[string]any{"data": map[string]any{"items": items, "nextPage": false, "totalCount": len(items)}})
-}
-
-// handleRefundVerifyQuery 模拟退款前支付宝核身查询，返回免核身 authToken。
-func (g *Gateway) handleRefundVerifyQuery(_ *account, data map[string]any) ([]string, any) {
-	if dataString(data, "bizId") == "" {
-		return failure(RetBadRequest)
-	}
-	return success(map[string]any{"authToken": "sim-auth-token"})
-}
-
-// handleAgreeRefund 执行卖家同意退款：按 ref-<orderID> 定位订单并关闭。
-func (g *Gateway) handleAgreeRefund(acct *account, data map[string]any) ([]string, any) {
-	// refundID 是请求传入的平台退款单号，约定格式为 ref-<orderID>。
-	refundID := dataString(data, "refundId")
-	// orderID 是剥离前缀后的关联订单编号。
-	orderID := strings.TrimPrefix(refundID, "ref-")
-	// order 是归属当前卖家的目标订单记录。
-	order := g.sellerOrder(acct, orderID)
-	if order == nil || refundID == orderID {
-		return failure(RetOrderNotFound)
-	}
-	if order.Status != OrderPendingShip {
-		return failure(RetOrderStatusInvalid)
-	}
-	order.Status = OrderClosed
 	return success(map[string]any{})
 }
 

@@ -336,6 +336,13 @@ paths:
             required: true
             schema:
               type: string
+          - name: limit
+            in: query
+            description: 返回的最近记录数，默认 20
+            schema:
+              type: integer
+              minimum: 1
+              maximum: 100
       security: [{cookieAuth: []}, {bearerAuth: []}]
       responses:
         '200':
@@ -10859,6 +10866,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  "/api/v1/security/violations/detail":
+    get:
+      operationId: getApiV1SecurityViolationsDetail
+      summary: 查询某条违规关联的商品名称与商品 ID（安全中心违规详情）
+      security: [{cookieAuth: []}, {bearerAuth: []}]
+      parameters:
+        - name: cookie_id
+          in: query
+          required: true
+          schema: {type: string}
+        - name: punish_id
+          in: query
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecurityViolationDetailResponse'
+        '400':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: 统一错误响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   "/api/v1/goofish/items/publish":
     post:
       operationId: postApiV1GoofishItemsPublish
@@ -11729,6 +11787,7 @@ components:
         target_id: {type: string}
         run_date: {type: string}
         status: {type: string}
+        total_count: {type: integer, description: 本次运行发现的目标总数，未记录时为 0}
         success_count: {type: integer}
         failed_count: {type: integer}
         error_message: {type: string}
@@ -11737,11 +11796,21 @@ components:
         finished_at: {type: integer}
     AccountTaskRunsResponse:
       type: object
-      required: [runs]
+      required: [runs, manual_tasks]
       properties:
         runs:
           type: array
           items: {$ref: '#/components/schemas/AccountTaskRunResponse'}
+        manual_tasks:
+          type: array
+          description: 各类任务最近一次手动执行的状态，服务重启后清空
+          items: {$ref: '#/components/schemas/AccountManualTaskResponse'}
+    AccountManualTaskResponse:
+      type: object
+      required: [summary, error]
+      properties:
+        summary: {$ref: '#/components/schemas/AccountTaskSummaryResponse'}
+        error: {type: string, description: 执行失败原因，成功或执行中为空}
     AccountTaskSummaryResponse:
       type: object
       required: [task_type, found, success, failed, skipped]
@@ -11754,6 +11823,7 @@ components:
         failed: {type: integer}
         skipped: {type: integer}
         message: {type: string}
+        in_progress: {type: boolean, description: 任务仍在后台执行，应通过运行记录查询进度}
     AccountTaskRunResponseEnvelope:
       type: object
       required: [success, summary]
@@ -13560,6 +13630,19 @@ components:
         page: {type: integer}
         page_size: {type: integer}
         has_next: {type: boolean}
+    SecurityViolationDetailDTO:
+      type: object
+      required: [punish_id, item_id, item_title]
+      properties:
+        punish_id: {type: string, description: 违规编号}
+        item_id: {type: string, description: 违规关联的商品 ID；无关联商品或订单类违规时为空串}
+        item_title: {type: string, description: 违规关联的商品名称；无关联对象时为空串}
+    SecurityViolationDetailResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success: {type: boolean}
+        data: {$ref: '#/components/schemas/SecurityViolationDetailDTO'}
     OrderDetailResponse:
       allOf:
         - {$ref: '#/components/schemas/OrderDTO'}

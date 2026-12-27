@@ -135,6 +135,10 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 		// loops 汇合本调度器启动的全部循环 goroutine；它们都以 ctx 为取消源，退出后才关闭 done。
 		var loops sync.WaitGroup
+		// 手动账号任务的后台协程同样以 ctx 为取消源；循环退出后关闭入口并等待其保存进度。
+		s.center.taskRunner.recoverOrphanedPolish(ctx)
+		s.center.taskRunner.manualRuns.open(ctx)
+		defer s.center.taskRunner.manualRuns.closeAndWait()
 		// 延迟动作（评价赠品、延时发卡等）独立成循环：账号任务（自动评价/擦亮/求花）可能因 MTOP 节流持续数分钟，
 		// 不得让已持久化的秒级动作排在其后。延迟动作靠数据库领取租约去重，可与其他扫描并发。
 		loops.Add(1)
@@ -614,8 +618,8 @@ func (s *Scheduler) runRecoveryTasks(ctx context.Context) error {
 		task.Raw["automation_run_id"] = run.ID
 		task.Raw["automation_rule_id"] = run.RuleID
 		// executeErr 保存恢复运行本轮执行的最终结果，用于区分成功、延期和失败。
-		// loginBefore 是执行前的登录态指纹，平台阻断时用于判断账号后来是否重新登录。
-		loginBefore := s.center.taskRunner.loginCredentialFingerprint(ctx, run.CookieID)
+		// startedAt 是执行开始时间，平台阻断时用于识别执行期间完成的登录或续期。
+		startedAt := time.Now()
 		// executeErr 保存恢复运行本轮执行的最终结果。
 		executeErr := s.center.executeRule(ctx, task, *rule)
 		if isPlatformBlockErr(executeErr) {
@@ -625,7 +629,7 @@ func (s *Scheduler) runRecoveryTasks(ctx context.Context) error {
 		var prepErr *preparationError
 		if errors.As(executeErr, &prepErr) {
 			// 前置准备只读取平台数据，被阻断后登记账号级暂停，直到凭证变化才继续请求。
-			s.center.taskRunner.noteDeferredPlatformBlock(ctx, run.CookieID, loginBefore, executeErr)
+			s.center.taskRunner.noteDeferredPlatformBlock(ctx, run.CookieID, startedAt, executeErr)
 			resultErr = errors.Join(resultErr, s.settleRecoveryPreparationFailure(ctx, run.ID, executeErr))
 			continue
 		}

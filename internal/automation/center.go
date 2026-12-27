@@ -229,6 +229,7 @@ func NewWithDependencies(store *db.Store, senders SenderProvider, logger *slog.L
 		logger:    center.logger,
 	}
 	center.taskRunner = accountTaskCoordinator{
+		createdAt:  time.Now(),
 		repository: newStoreAccountTaskRepository(store),
 		client:     func() AccountTaskClient { return center.dependencies.accountTaskClient },
 		senders:    senders,
@@ -256,32 +257,10 @@ func NewWithDependencies(store *db.Store, senders SenderProvider, logger *slog.L
 	return center
 }
 
-// RunAccountTask 执行指定账号任务，并保持 Center 的公开兼容入口。
-func (c *Center) RunAccountTask(ctx context.Context, accountID, taskType string) (AccountTaskSummary, error) {
-	if c == nil || c.taskRunner.repository == nil {
-		return AccountTaskSummary{TaskType: taskType}, errors.New("账号任务协调器未初始化")
-	}
-	// summary、err 保存账号任务执行结果及其错误，供日志和兼容调用方共同使用。
-	summary, err := c.taskRunner.runAccountTask(ctx, accountID, taskType)
-	if c.logger == nil {
-		return summary, err
-	}
-	if err != nil {
-		if errors.Is(err, errAccountTaskCredentialRenewed) {
-			c.logger.Info("手动账号任务因凭证续期暂停，等待下一次执行", "account", accountID, "task", taskType, "err", err)
-		} else {
-			c.logger.Warn("手动账号任务执行失败", "account", accountID, "task", taskType, "err", err)
-		}
-		return summary, err
-	}
-	c.logger.Info("手动账号任务执行成功", "account", accountID, "task", taskType,
-		"found", summary.Found, "success", summary.Success, "failed", summary.Failed, "skipped", summary.Skipped)
-	return summary, nil
-}
-
 // scanAccountTasks 扫描启用的账号任务，并委托给账号任务协调器。
 func (c *Center) scanAccountTasks(ctx context.Context) {
 	c.taskRunner.scanAccountTasks(ctx)
+	c.taskRunner.resumeInterruptedPolish(ctx)
 }
 
 // HandleTask 处理一条自动化任务。无匹配规则时安全忽略。
@@ -432,8 +411,8 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 		c.audit.skipped(ctx, task, "未匹配到启用的商品规则或已确认的账号通用规则")
 		return false, nil
 	}
-	// loginBefore 是执行规则前的登录态指纹，仅在平台阻断时用于判断账号后来是否重新登录。
-	loginBefore := c.taskRunner.loginCredentialFingerprint(ctx, task.AccountID)
+	// startedAt 是执行开始时间，平台阻断时用于识别执行期间完成的登录或续期。
+	startedAt := time.Now()
 	// firstErr 用于本次流程后续判断的firstErr
 	var firstErr error
 	// rule 表示当前遍历过程中的规则
@@ -445,7 +424,7 @@ func (c *Center) handleTask(ctx context.Context, task Task) (bool, error) {
 			if errors.As(err, &prepErr) && !isDeferredReplay(task) {
 				// 前置失败会转为延期任务并向调用方返回成功，风控、登录失效与 Token 耗尽必须在此登记，
 				// 否则同一账号的其余扫描任务会继续请求平台；其他错误原样返回，由调用方自行判断。
-				c.taskRunner.noteDeferredPlatformBlock(ctx, task.AccountID, loginBefore, err)
+				c.taskRunner.noteDeferredPlatformBlock(ctx, task.AccountID, startedAt, err)
 				// dueAt 用于本次流程后续判断的dueAt
 				dueAt := time.Now().UTC().Add(time.Minute).Unix()
 				if // deferErr 用于本次流程后续判断的deferErr
