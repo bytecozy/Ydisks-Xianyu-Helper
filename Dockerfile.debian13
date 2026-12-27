@@ -24,17 +24,22 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -ldflags="-s -w -X xianyu-go/internal/version.Version=$APP_VERSION -X xianyu-go/internal/version.Commit=$VCS_REF -X xianyu-go/internal/version.BuildTime=$BUILD_TIME" \
       -o /out/xianyu-server ./cmd/server \
     && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="-s -w -X main.version=$APP_VERSION" -o /out/ydxianyu-cli ./cmd/ydxianyu-cli \
-    && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="-s -w" -o /out/xianyu-dbseed ./cmd/dbseed \
-    && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="-s -w" -o /out/xianyu-dbverify ./cmd/dbverify
+    && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/xianyu-dbseed ./cmd/dbseed \
+    && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/xianyu-dbverify ./cmd/dbverify \
+    && chmod 0755 /out/xianyu-dbseed /out/xianyu-dbverify \
+    && TZ=UTC touch -t 200001010000 /out/xianyu-dbseed /out/xianyu-dbverify
 
 # 本地 Docker 构建没有主机 runtime 缓存时使用此工具下载一次；CI 会优先复制缓存，
-# 不会走这个兜底路径。
+# 不会走这个兜底路径。使用最小隔离模块可重现编译，避免主仓库无关 go.mod/go.sum
+# 变动触发下游 ~1 GB Playwright/Chromium 与系统依赖层整层缓存失效。
 FROM --platform=$BUILDPLATFORM golang:1.26-trixie AS browser-install-builder
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
 COPY cmd/browser-install ./cmd/browser-install
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/browser-install-host ./cmd/browser-install
+COPY scripts/build-browser-install-isolated.sh /usr/local/bin/build-browser-install-isolated.sh
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    sh /usr/local/bin/build-browser-install-isolated.sh /src /out/browser-install-host
 
 # Docker CI 会把与独立安装包相同的目标架构 runtime 放到
 # .docker/playwright-runtime，构建时直接复制，不在 Dockerfile 内重复下载浏览器。
@@ -72,7 +77,8 @@ RUN set -eux; \
     headless_revision="$(node -e 'const b=require("/ms-playwright-go/package/browsers.json").browsers; process.stdout.write(b.find(x=>x.name==="chromium-headless-shell").revision)')"; \
     test -d "/ms-playwright/chromium-$chromium_revision"; \
     test -d "/ms-playwright/chromium_headless_shell-$headless_revision"; \
-    find /ms-playwright -type f -perm -111 \( -name chrome -o -name chrome-headless-shell -o -name headless_shell \) -print -quit | grep -q .
+    find /ms-playwright -type f -perm -111 \( -name chrome -o -name chrome-headless-shell -o -name headless_shell \) -print -quit | grep -q .; \
+    find /ms-playwright-go /ms-playwright -exec env TZ=UTC touch -h -t 200001010000 {} +
 
 FROM node:24-trixie-slim AS runtime
 ENV TZ=Asia/Shanghai
@@ -101,9 +107,9 @@ RUN set -eux; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/* /root/.cache /tmp/* /var/tmp/*; \
     mkdir -p /app/data /app/browser_data
-COPY --from=backend /out/xianyu-server /app/xianyu-server
-COPY --from=backend /out/ydxianyu-cli /usr/local/bin/ydxianyu-cli
 COPY --from=backend /out/xianyu-dbseed /app/xianyu-dbseed
 COPY --from=backend /out/xianyu-dbverify /app/xianyu-dbverify
+COPY --from=backend /out/ydxianyu-cli /usr/local/bin/ydxianyu-cli
+COPY --from=backend /out/xianyu-server /app/xianyu-server
 EXPOSE 59188
 CMD ["/app/xianyu-server", "-addr", ":59188"]
