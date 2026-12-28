@@ -3563,8 +3563,6 @@ export interface components {
             target_id: string;
             run_date: string;
             status: string;
-            /** @description 本次运行发现的目标总数，未记录时为 0 */
-            total_count?: number;
             success_count: number;
             failed_count: number;
             error_message: string;
