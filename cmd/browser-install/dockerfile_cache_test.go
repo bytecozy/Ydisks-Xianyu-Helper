@@ -32,10 +32,11 @@ func TestBuildBrowserInstallIsolatedStableAcrossUnrelatedModuleChanges(t *testin
 	baselineDir := filepath.Join(workRoot, "baseline")
 	copyBrowserInstallBuildInputs(t, repoRoot, baselineDir)
 
-	// unrelatedDir 保存模拟主仓库无关 go.mod/go.sum 与测试文件变动后的源码副本目录。
+	// unrelatedDir 保存模拟主仓库无关 go.mod/go.sum、测试文件变动及 git archive 时间戳偏移后的源码副本目录。
 	unrelatedDir := filepath.Join(workRoot, "unrelated")
 	copyBrowserInstallBuildInputs(t, repoRoot, unrelatedDir)
 	mutateUnrelatedModuleFiles(t, unrelatedDir)
+	shiftTreeModTimes(t, unrelatedDir, time.Date(2026, time.December, 29, 4, 3, 34, 0, time.UTC))
 
 	// changedDir 保存修改了安装器主源码后的源码副本目录，用于确认真实改动会正常失效缓存。
 	changedDir := filepath.Join(workRoot, "changed")
@@ -150,6 +151,20 @@ func TestDockerfileDebian13PreservesPlaywrightLayerCacheInvariants(t *testing.T)
 	}
 	if dbseedIdx >= serverIdx || dbverifyIdx >= serverIdx {
 		t.Fatalf("runtime 阶段应将较稳定的 xianyu-dbseed/xianyu-dbverify 放在高频变动的 xianyu-server 之前")
+	}
+
+	// rawScript 保存隔离构建脚本原文字节；scriptReadErr 保存读取失败错误。
+	rawScript, scriptReadErr := os.ReadFile(filepath.Join(repoRoot, "scripts", "build-browser-install-isolated.sh"))
+	if scriptReadErr != nil {
+		t.Fatalf("读取 build-browser-install-isolated.sh 失败: %v", scriptReadErr)
+	}
+	// scriptText 保存隔离构建脚本正文，用于守卫 CGO_ENABLED=0 与 LC_ALL=C 排序约束。
+	scriptText := string(rawScript)
+	if !strings.Contains(scriptText, "CGO_ENABLED=0 GOTOOLCHAIN=local go list -deps") {
+		t.Fatalf("build-browser-install-isolated.sh 的 go list -deps 必须显式传入 CGO_ENABLED=0，与 go build 保持一致")
+	}
+	if !strings.Contains(scriptText, "LC_ALL=C sort -u") {
+		t.Fatalf("build-browser-install-isolated.sh 必须使用 LC_ALL=C sort -u 保证跨区域依赖排序确定性")
 	}
 }
 
@@ -281,6 +296,25 @@ func mutateBrowserInstallMain(t *testing.T, srcDir string) {
 	// mainWriteErr 保存写回修改后临时 main.go 失败时的错误。
 	if mainWriteErr := os.WriteFile(mainPath, []byte(updatedMain), 0o644); mainWriteErr != nil {
 		t.Fatalf("写入临时 main.go 失败: %v", mainWriteErr)
+	}
+}
+
+// shiftTreeModTimes 将目标目录下全部普通文件的访问与修改时间统一调整为 targetTime，
+// 模拟每日发版 git archive 随新提交时间戳整体推进的场景。
+func shiftTreeModTimes(t *testing.T, rootDir string, targetTime time.Time) {
+	t.Helper()
+	// walkErr 保存遍历目录并批量调整文件时间戳时的错误。
+	walkErr := filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		return os.Chtimes(path, targetTime, targetTime)
+	})
+	if walkErr != nil {
+		t.Fatalf("调整临时源码时间戳失败 (%s): %v", rootDir, walkErr)
 	}
 }
 

@@ -46,8 +46,8 @@ fi
 deps_file="$iso_dir/deps.txt"
 (
   cd "$src_dir"
-  GOTOOLCHAIN=local go list -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}' ./cmd/browser-install
-) | sort -u > "$deps_file"
+  CGO_ENABLED=0 GOTOOLCHAIN=local go list -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}' ./cmd/browser-install
+) | LC_ALL=C sort -u > "$deps_file"
 
 if [ ! -s "$deps_file" ]; then
   echo "未能从 cmd/browser-install 解析出外部模块依赖" >&2
