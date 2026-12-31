@@ -44,6 +44,8 @@ const (
 	WSRecordFlushInterval       = 250 * time.Millisecond
 	WSRecordWriteTimeout        = 5 * time.Second
 	WSRecordRetention           = 7 * 24 * time.Hour
+	WSRecordMaxRawText          = 64 << 10
+	WSRecordMaxParsedJSON       = 256 << 10
 
 	// ShortConnectionThreshold 仅用于统计频繁短连接；已经建立后的网络断线
 	// 不会清 Token 缓存。
@@ -83,6 +85,12 @@ type Handler interface {
 	// OnAccountAlert 账号告警通知（token 失效/自动恢复失败/风控验证等）。
 	// level 取 AlertLevel* 常量。实现方应把告警推送到该账号绑定的通知渠道。
 	OnAccountAlert(ctx context.Context, cookieID, level, title, body string)
+}
+
+// SystemNoticeHandler 是可选的平台通知展示端口：接收不触发自动化的官方卡片和通知，只写入聊天记录供页面实时显示，绝不进入回复链。
+type SystemNoticeHandler interface {
+	// HandleSystemNotice 保存一条平台通知；会话对端须由 SystemMessagePeer 从 Raw 读取，不得使用 SenderUserID。
+	HandleSystemNotice(context.Context, ChatMessage) error
 }
 
 // MessageReadHandler 是可选的聊天已读回执端口，旧 Handler 实现不必承担该能力。
@@ -414,7 +422,7 @@ func New(cfg Config) *Account {
 		})
 		if cfg.ReplyDelivery != nil {
 			// agentReplier 保存当前账号的外部 Agent 回复连接器，与回复服务共用同一消息投递端口。
-			agentReplier := NewAgentReplier(cfg.CookieID, cfg.Store, cfg.ReplyDelivery, logger)
+			agentReplier := NewAgentReplier(cfg.CookieID, cfg.Store, cfg.ReplyDelivery, func() Handler { return a.handler }, logger)
 			a.reply = NewReplyService(cfg.CookieID, cfg.Store, cfg.ReplyDelivery, agentReplier, aiReplier, logger)
 			a.reply.manualTakeover = manualTakeover
 			a.reply.manualRequests = func() Handler { return a.handler }

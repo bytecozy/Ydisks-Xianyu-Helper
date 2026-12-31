@@ -73,9 +73,9 @@ func TestReadAPIsRoundTripThroughStrictGateway(t *testing.T) {
 	if tokenErr != nil || !strings.HasPrefix(token.AccessToken, "access-"+sellerID) || token.AccessTokenExpireAt <= time.Now().Unix() {
 		t.Fatalf("accessToken: %+v err=%v", token, tokenErr)
 	}
-	// detail、detailErr 是订单详情结果；规格必须是完整组合，数量和金额来自平台。
+	// detail、detailErr 是订单详情结果；规格必须是完整组合，数量和金额来自平台，状态按中文语义优先归一并保留原始状态码。
 	detail, detailErr := client.FetchOrderDetail(ctx, cookie, orderID)
-	if detailErr != nil || detail.Quantity != "2" || detail.Amount != "19.80" || detail.OrderStatus != "2" ||
+	if detailErr != nil || detail.Quantity != "2" || detail.Amount != "19.80" || detail.OrderStatus != "pending_ship" || detail.RawOrderStatus != "2" ||
 		detail.SpecName != "颜色；时长" || detail.SpecValue != "红色；月卡" {
 		t.Fatalf("订单详情: %+v err=%v", detail, detailErr)
 	}
@@ -791,6 +791,29 @@ func TestSecurityUnparsableBlockIsRecognized(t *testing.T) {
 			if kind, _ := mtop.MTopErrorKindOf(err); kind != want {
 				t.Errorf("%s 返回 %s：分类=%v，应为 %v，err=%v", api, body, kind, want, err)
 			}
+		}
+	}
+}
+
+// TestOrderDetailReportsRefundAfterCompletion 验证交易成功后退款的订单经真实客户端读出退款标记和金额，状态码仍为交易成功。
+func TestOrderDetailReportsRefundAfterCompletion(t *testing.T) {
+	// gateway、client、cookie 是独立的平台状态、真实客户端和卖家 Cookie。
+	gateway, client, cookie := newSellerGateway(t)
+	// orderID 是买家已确认收货的订单。
+	orderID := gateway.PlaceOrder(mtopsim.OrderInput{ItemID: gateway.AddItem(sellerID, "视频会员月卡", "100.00", false), BuyerID: buyerID, Amount: "100.00"})
+	gateway.PayOrder(orderID)
+	// ok、consignErr 是确认发货结果与错误，买家收货前必须先发货。
+	if ok, _, _, consignErr := client.ConsignContext(context.Background(), cookie, orderID); consignErr != nil || !ok {
+		t.Fatalf("确认发货失败: ok=%v err=%v", ok, consignErr)
+	}
+	gateway.ConfirmReceipt(orderID)
+	// refunded 依次为没有退款与部分退款的金额。
+	for _, refunded := range []string{"", "35.50"} {
+		gateway.SetOrderRefunded(orderID, refunded)
+		// detail、err 是真实客户端解析出的订单详情与错误。
+		detail, err := client.FetchOrderDetail(context.Background(), cookie, orderID)
+		if err != nil || detail.OrderStatus != "completed" || detail.RawOrderStatus != "4" || detail.HasRefund != (refunded != "") || detail.RefundAmount != refunded || detail.Amount != "100.00" {
+			t.Fatalf("refunded=%q detail=%+v err=%v", refunded, detail, err)
 		}
 	}
 }
