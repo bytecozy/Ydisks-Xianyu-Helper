@@ -192,6 +192,8 @@ func goofishApplicationError(op string, err error) *goofishapp.Error {
 			kind = goofishapp.KindAccountOffline
 		case mtop.GoofishErrRisk:
 			kind = goofishapp.KindRisk
+		case mtop.GoofishErrUpstreamUnreachable:
+			kind = goofishapp.KindUpstreamUnreachable
 		case mtop.GoofishErrUncertain:
 			kind = goofishapp.KindUncertain
 		}

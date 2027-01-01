@@ -366,6 +366,8 @@ func goofishStatus(op string, kind goofishapp.ErrorKind) (int, string) {
 		return http.StatusConflict, "account_offline"
 	case goofishapp.KindRisk:
 		return http.StatusConflict, "risk_control"
+	case goofishapp.KindUpstreamUnreachable:
+		return http.StatusServiceUnavailable, "upstream_unreachable"
 	case goofishapp.KindUncertain:
 		return http.StatusBadGateway, op + "_uncertain"
 	default:

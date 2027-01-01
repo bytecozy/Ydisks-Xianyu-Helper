@@ -2,6 +2,7 @@ package mtop
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"sync"
@@ -23,10 +24,18 @@ func baseTransportFor(injected *http.Client) http.RoundTripper {
 // Go 默认值 2 会让多账号并发发布时的多余连接随用随关，下一张图片又要重新握手，因此放宽到 8。
 const directMaxIdleConnsPerHost = 8
 
+// directIdleConnTimeout 控制闲鱼直连空闲连接的最长保留时间，避免复用已被家用路由/运营商 NAT 静默回收的僵尸连接。
+const directIdleConnTimeout = 60 * time.Second
+
 // directGatewayTransport 按进程共享闲鱼直连传输和连接池；账号代理仍由路由器选择。
 var directGatewayTransport = sync.OnceValue(func() *http.Transport {
-	// transport 保留 Go 默认的代理、TLS、连接池和双栈拨号设置。
+	// transport 保留 Go 默认的代理、TLS 与双栈拨号设置，但禁用 HTTP/2（与 egress/pool.go 一致）：
+	// Go 默认的 HTTP/2 连接无 ReadIdleTimeout 探测，一旦被 NAT/路由静默断连，后续所有请求会复用同一条僵尸连接持续超时；
+	// HTTP/1.1 在单次请求超时后会立即关闭该连接，下一次请求直接重拨。
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	transport.IdleConnTimeout = directIdleConnTimeout
 	// 提升单主机空闲连接上限，让同一账号连续上传图片时复用长连接而不是每张图重连。
 	transport.MaxIdleConnsPerHost = directMaxIdleConnsPerHost
 	// dial 保留底层双栈拨号并按启动探测结果为 MTOP 网关优先尝试 IPv4。

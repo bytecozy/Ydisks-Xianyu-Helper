@@ -43,7 +43,9 @@ const (
 	GoofishErrSessionExpired GoofishErrorKind = "session_expired"
 	// GoofishErrRisk 表示触发风控（滑块、punish 等），请求被拦截且不重试。
 	GoofishErrRisk GoofishErrorKind = "risk_control"
-	// GoofishErrRejected 表示闲鱼明确拒绝，或写请求根本没有发出：肯定没有改到闲鱼。
+	// GoofishErrUpstreamUnreachable 表示请求尚未送达闲鱼（或只读前置阶段）即发生网络/超时等传输错误，肯定没有改到闲鱼，可安全退避重试。
+	GoofishErrUpstreamUnreachable GoofishErrorKind = "upstream_unreachable"
+	// GoofishErrRejected 表示闲鱼明确拒绝，或非传输类的前置业务失败：肯定没有改到闲鱼。
 	GoofishErrRejected GoofishErrorKind = "rejected"
 	// GoofishErrUncertain 表示写请求已发出但结果不明：超时、断连、5xx、系统错误、成功却缺商品 ID。
 	GoofishErrUncertain GoofishErrorKind = "uncertain"

@@ -212,6 +212,7 @@ func TestGoofishItemRoutesErrorConvention(t *testing.T) {
 		wantCode   string
 	}{
 		{"downshelf rejected", goofishapp.KindRejected, "/api/v1/goofish/items/acc1/9/downshelf", 502, "downshelf_failed"},
+		{"downshelf upstream unreachable", goofishapp.KindUpstreamUnreachable, "/api/v1/goofish/items/acc1/9/downshelf", 503, "upstream_unreachable"},
 		{"downshelf uncertain", goofishapp.KindUncertain, "/api/v1/goofish/items/acc1/9/downshelf", 502, "downshelf_uncertain"},
 		{"downshelf already off", goofishapp.KindAlreadyOffShelf, "/api/v1/goofish/items/acc1/9/downshelf", 409, "already_off_shelf"},
 		{"downshelf missing", goofishapp.KindNotFound, "/api/v1/goofish/items/acc1/9/downshelf", 404, "item_not_found"},
