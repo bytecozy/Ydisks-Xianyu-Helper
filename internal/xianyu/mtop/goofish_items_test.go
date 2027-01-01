@@ -366,20 +366,40 @@ func TestGoofishPublishErrorClassification(t *testing.T) {
 	}
 }
 
-// TestGoofishTransportErrorBeforeWriteIsRejected 验证请求尚未写出就发生建连失败时归类为 rejected 而非 uncertain。
-func TestGoofishTransportErrorBeforeWriteIsRejected(t *testing.T) {
+// TestGoofishTransportErrorBeforeWriteIsUpstreamUnreachable 验证请求尚未写出或前置 editDetail 超时归类为 upstream_unreachable 并剥离签名查询串。
+func TestGoofishTransportErrorBeforeWriteIsUpstreamUnreachable(t *testing.T) {
 	// stub 构造基础客户端随后覆写为直接建连失败的传输层。
 	stub := newGoofishStub()
 	// client 是注入拒绝建连传输层的 MTOP 客户端。
 	client := goofishClient(stub)
 	client.HTTPClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		return nil, errors.New("dial tcp: connection refused")
+		return nil, context.DeadlineExceeded
 	})}
 	// err 保存下架未发出时的传输错误。
 	err := client.GoofishDownshelf(context.Background(), goofishTestCookies, "1", nil)
-	// got 验证未写出请求被判定为明确拒绝。
-	if got := goofishKind(t, err); got != GoofishErrRejected {
-		t.Fatalf("kind = %s, want rejected（请求没写出）", got)
+	// got 验证未写出请求被判定为 upstream_unreachable。
+	if got := goofishKind(t, err); got != GoofishErrUpstreamUnreachable {
+		t.Fatalf("kind = %s, want upstream_unreachable（请求没写出）", got)
+	}
+	if strings.Contains(err.Error(), "sign=") || strings.Contains(err.Error(), "appKey=") {
+		t.Fatalf("error leaked signed query params: %v", err)
+	}
+	// price 是编辑调用的目标价格，验证 editDetail 超时在编辑前也保留 upstream_unreachable。
+	price := int64(9900)
+	_, editErr := client.GoofishEditItem(context.Background(), goofishTestCookies, GoofishEditRequest{ItemID: "1", PriceCents: &price})
+	if got := goofishKind(t, editErr); got != GoofishErrUpstreamUnreachable {
+		t.Fatalf("editDetail timeout kind = %s, want upstream_unreachable (err=%v)", got, editErr)
+	}
+	if !strings.Contains(editErr.Error(), "读取商品详情失败，商品没有修改") {
+		t.Fatalf("editDetail timeout message missing stage prefix: %v", editErr)
+	}
+	// transport 验证直连传输已禁用 HTTP/2 且限制空闲连接存活时间，避免长连接静默僵死。
+	transport := directGatewayTransport()
+	if transport.ForceAttemptHTTP2 || transport.TLSNextProto == nil || len(transport.TLSNextProto) != 0 {
+		t.Fatalf("directGatewayTransport must disable HTTP/2: ForceAttemptHTTP2=%v TLSNextProto=%v", transport.ForceAttemptHTTP2, transport.TLSNextProto)
+	}
+	if transport.IdleConnTimeout != directIdleConnTimeout {
+		t.Fatalf("IdleConnTimeout = %v, want %v", transport.IdleConnTimeout, directIdleConnTimeout)
 	}
 }
 
@@ -687,8 +707,8 @@ func TestGoofishPaceErrorStopsBeforeSending(t *testing.T) {
 	stub := newGoofishStub()
 	// err 保存节流函数返回超时时的下架错误。
 	err := goofishClient(stub).GoofishDownshelf(context.Background(), goofishTestCookies, "42", func(context.Context) error { return context.DeadlineExceeded })
-	// got 验证未发出的请求归类为 rejected。
-	if got := goofishKind(t, err); got != GoofishErrRejected {
+	// got 验证未发出的节流超时归类为 upstream_unreachable。
+	if got := goofishKind(t, err); got != GoofishErrUpstreamUnreachable {
 		t.Fatalf("kind = %s", got)
 	}
 	if len(stub.calls) != 0 {
@@ -776,8 +796,8 @@ func TestGoofishPolishPaceErrorStopsBeforeSending(t *testing.T) {
 	stub := newGoofishStub()
 	// err 保存节流函数返回超时时的擦亮错误。
 	_, err := goofishClient(stub).GoofishPolish(context.Background(), goofishTestCookies, "42", func(context.Context) error { return context.DeadlineExceeded })
-	// got 验证节流中断归类为 rejected。
-	if got := goofishKind(t, err); got != GoofishErrRejected {
+	// got 验证节流中断归类为 upstream_unreachable。
+	if got := goofishKind(t, err); got != GoofishErrUpstreamUnreachable {
 		t.Fatalf("kind = %s", got)
 	}
 	if len(stub.calls) != 0 {

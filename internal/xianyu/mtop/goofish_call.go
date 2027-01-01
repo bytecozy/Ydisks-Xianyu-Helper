@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -32,7 +33,7 @@ func (c *ClientImpl) goofishCall(ctx context.Context, cookiesStr string, pace Go
 		if pace != nil {
 			// err 保存按账号节流等待被取消或超时时的失败原因。
 			if err := pace(ctx); err != nil {
-				return nil, current, &GoofishError{Kind: GoofishErrRejected, Stage: spec.stage, Message: spec.api + " 请求未发出：" + err.Error(), Err: err}
+				return nil, current, &GoofishError{Kind: GoofishErrUpstreamUnreachable, Stage: spec.stage, Message: spec.api + " 请求未发出：" + formatGoofishTransportErr(err), Err: err}
 			}
 		}
 		// decoded 是单次调用解析后的 JSON 响应，updated 是平台回写的新 Cookie，err 是传输或解析错误。
@@ -70,7 +71,7 @@ func (c *ClientImpl) goofishCall(ctx context.Context, cookiesStr string, pace Go
 		}
 		// err 捕获重签重试退避期间上下文被取消的信号。
 		if err := sleepCtx(ctx, MTopRetryGap); err != nil {
-			return nil, current, &GoofishError{Kind: GoofishErrRejected, Stage: spec.stage, Message: spec.api + " 请求未发出：" + err.Error(), Err: err}
+			return nil, current, &GoofishError{Kind: GoofishErrUpstreamUnreachable, Stage: spec.stage, Message: spec.api + " 请求未发出：" + formatGoofishTransportErr(err), Err: err}
 		}
 	}
 	return nil, current, &GoofishError{Kind: GoofishErrRejected, Stage: spec.stage, Message: spec.api + " 登录令牌多次重签仍过期，请求未执行：" + formatMTopRet(lastRet), Ret: sanitizeMTopRet(lastRet)}
@@ -115,10 +116,12 @@ func (c *ClientImpl) goofishCallOnce(ctx context.Context, cookiesStr string, spe
 	// resp 是网关返回的原始 HTTP 响应，err 是连接或读取中断错误。
 	resp, err := c.httpClientWithTimeout(timeout).Do(req)
 	if err != nil {
+		// cleanErr 是剥离签名查询串后的简洁传输错误描述。
+		cleanErr := formatGoofishTransportErr(err)
 		if !wrote || !spec.write {
-			return nil, cookiesStr, &GoofishError{Kind: GoofishErrRejected, Stage: spec.stage, Message: fmt.Sprintf("%s 请求失败（未送达闲鱼）：%s", spec.api, sanitizeMTopText(err.Error())), Err: err}
+			return nil, cookiesStr, &GoofishError{Kind: GoofishErrUpstreamUnreachable, Stage: spec.stage, Message: fmt.Sprintf("%s 请求失败（未送达闲鱼）：%s", spec.api, cleanErr), Err: err}
 		}
-		return nil, cookiesStr, &GoofishError{Kind: GoofishErrUncertain, Stage: spec.stage, Message: fmt.Sprintf("%s 请求已发出但没有收到结果：%s", spec.api, sanitizeMTopText(err.Error())), Err: err}
+		return nil, cookiesStr, &GoofishError{Kind: GoofishErrUncertain, Stage: spec.stage, Message: fmt.Sprintf("%s 请求已发出但没有收到结果：%s", spec.api, cleanErr), Err: err}
 	}
 	defer resp.Body.Close()
 	// updated 是吸收响应 Set-Cookie 后的最新凭证字符串。
@@ -247,20 +250,22 @@ func (c *ClientImpl) goofishUploadImages(ctx context.Context, cookiesStr string,
 		if pace != nil {
 			// err 捕获每张图片上传前节流等待被中断的原因。
 			if err := pace(ctx); err != nil {
-				return nil, current, &GoofishError{Kind: GoofishErrRejected, Stage: "upload", Message: "图片上传未开始：" + err.Error(), Err: err}
+				return nil, current, &GoofishError{Kind: GoofishErrUpstreamUnreachable, Stage: "upload", Message: "图片上传未开始：" + formatGoofishTransportErr(err), Err: err}
 			}
 		}
 		// res 是单张图片上传返回的远程地址与尺寸，updated 是回写 Cookie，err 是上传失败原因。
 		res, updated, err := c.uploadPublishImage(ctx, current, img)
 		current = goofishPick(current, updated)
 		if err != nil {
-			// kind 区分普通上传失败与触发风控，message 给出可读的中文提示。
+			// kind 区分业务拒收、瞬时传输故障与触发风控，message 给出可读的中文提示。
 			kind := GoofishErrRejected
 			// message 说明具体哪一张图片失败并明确未提交商品。
-			message := fmt.Sprintf("第 %d 张图片上传失败，商品没有提交：%s", i+1, sanitizeMTopText(err.Error()))
+			message := fmt.Sprintf("第 %d 张图片上传失败，商品没有提交：%s", i+1, formatGoofishTransportErr(err))
 			if IsRiskVerificationErr(err) {
 				kind = GoofishErrRisk
 				message = fmt.Sprintf("第 %d 张图片上传触发闲鱼风控，商品没有提交", i+1)
+			} else if isGoofishTransportErr(err) {
+				kind = GoofishErrUpstreamUnreachable
 			}
 			return nil, current, &GoofishError{Kind: kind, Stage: "upload", Message: message, Err: err}
 		}
@@ -331,7 +336,7 @@ func goofishTemplateError(err error) error {
 	case GoofishErrUncertain:
 		copied.Kind = GoofishErrRejected
 		copied.Message = "读取模板商品失败，商品没有发布：" + copied.Message
-	case GoofishErrRejected:
+	case GoofishErrRejected, GoofishErrUpstreamUnreachable:
 		copied.Message = "读取模板商品失败，商品没有发布：" + copied.Message
 	}
 	return &copied
@@ -349,10 +354,59 @@ func goofishStageError(err error, stage string) error {
 	if copied.Kind == GoofishErrUncertain {
 		copied.Kind = GoofishErrRejected
 	}
-	if copied.Kind == GoofishErrRejected {
+	if copied.Kind == GoofishErrRejected || copied.Kind == GoofishErrUpstreamUnreachable {
 		copied.Message = "读取商品详情失败，商品没有修改：" + copied.Message
 	}
 	return &copied
+}
+
+// isGoofishTransportErr 判断错误是否源于未完成送达的网络/超时/取消类传输故障。
+func isGoofishTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	// netErr 判断是否属于底层网络错误（超时、断连、DNS 等）。
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	// urlErr 判断是否由 http.Client 传输层包装返回。
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
+// formatGoofishTransportErr 清洗传输错误文案并剥离 URL 查询参数（如 sign/t/log_id），便于告警与日志一眼可读。
+func formatGoofishTransportErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	// urlErr 提取底层 HTTP 请求 URL，保留路径并去掉查询参数与签名字段。
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil {
+		// rawURL 保存脱敏后的请求地址。
+		rawURL := urlErr.URL
+		if parsed, parseErr := url.Parse(rawURL); parseErr == nil && parsed.Host != "" {
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			rawURL = parsed.String()
+		}
+		// cause 是传输层底层原因文本。
+		cause := ""
+		if urlErr.Err != nil {
+			cause = urlErr.Err.Error()
+		}
+		if rawURL != "" && urlErr.Op != "" {
+			return sanitizeMTopText(fmt.Sprintf("%s %q: %s", urlErr.Op, rawURL, cause))
+		}
+		if cause != "" {
+			return sanitizeMTopText(cause)
+		}
+	}
+	return sanitizeMTopText(err.Error())
 }
 
 // goofishCurrentCookies 优先使用上下文会话中的最新 Cookie。

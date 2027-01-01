@@ -20,7 +20,9 @@ const (
 	KindAccountOffline ErrorKind = "account_offline"
 	// KindRisk：触发风控（409 risk_control），没做成。
 	KindRisk ErrorKind = "risk_control"
-	// KindRejected：闲鱼明确拒绝或请求没发出（502 *_failed），没做成。
+	// KindUpstreamUnreachable：请求未送达闲鱼即发生网络/超时故障（503 upstream_unreachable），没做成，可安全退避重试。
+	KindUpstreamUnreachable ErrorKind = "upstream_unreachable"
+	// KindRejected：闲鱼明确拒绝或非传输类前置失败（502 *_failed），没做成。
 	KindRejected ErrorKind = "rejected"
 	// KindUncertain：请求已发出但结果不明（502 *_uncertain）。
 	KindUncertain ErrorKind = "uncertain"
