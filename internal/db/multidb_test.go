@@ -1623,9 +1623,17 @@ func TestMultiDB_LatestMigrationsDownUp(t *testing.T) {
 				{"chat_sessions", "user_hidden_at"},
 				{"chat_sessions", "messages_cleared_at"},
 				{"chat_messages", "message_key"},
+				{"chat_messages", "platform_message_id"},
 				{"chat_messages", "read_status"},
 				{"chat_messages", "read_at"},
 				{"chat_messages", "media_duration"},
+				{"chat_messages", "reply_to_message_id"},
+				{"chat_messages", "reply_to_direction"},
+				{"chat_messages", "reply_to_sender_id"},
+				{"chat_messages", "reply_to_sender_name"},
+				{"chat_messages", "reply_to_message_type"},
+				{"chat_messages", "reply_to_content"},
+				{"chat_messages", "reply_to_item_id"},
 			} {
 				if !columnExistsForDialect(t, tg.store.DB, tg.dialect, c.table, c.col) {
 					t.Fatalf("column missing after re-up: %s.%s", c.table, c.col)

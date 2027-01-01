@@ -4849,6 +4849,17 @@ export interface components {
             last_message_at: number;
             unread_count: number;
         };
+        ChatMessageQuote: {
+            message_id: string;
+            /** @enum {string} */
+            direction?: "incoming" | "outgoing";
+            sender_id?: string;
+            sender_name?: string;
+            /** @enum {string} */
+            message_type?: "text" | "image" | "video" | "audio" | "item" | "system";
+            content?: string;
+            item_id?: string;
+        };
         ChatMessage: {
             id: number;
             account_id: string;
@@ -4867,6 +4878,7 @@ export interface components {
             read_status?: number;
             read_at?: number;
             sent_at: number;
+            reply_to?: components["schemas"]["ChatMessageQuote"];
         };
         ChatSessionPage: {
             sessions: components["schemas"]["ChatSession"][];

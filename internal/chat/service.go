@@ -345,9 +345,11 @@ func (s *Service) RecordIncoming(ctx context.Context, in Incoming) (*db.ChatMess
 	if messageType != "system" && !ValidNickname(session.BuyerName) {
 		session.BuyerName = ""
 	}
+	// replyTo 保存从实时消息协议元数据解析出的被引用消息快照；普通消息为 nil。
+	replyTo := s.resolveReplyQuote(ctx, in.AccountID, in.ChatID, extractLiveReplyMessageID(in.Raw))
 	// message 用于本次流程后续判断的消息
 	message := db.ChatMessage{MessageKey: key, Direction: "incoming", SenderID: in.BuyerID,
-		SenderName: in.BuyerName, MessageType: messageType, Content: content, MediaDuration: mediaDuration, Status: "received", SentAt: sentAt, ObservedAt: observedAt}
+		SenderName: in.BuyerName, MessageType: messageType, Content: content, MediaDuration: mediaDuration, Status: "received", SentAt: sentAt, ReplyTo: replyTo, ObservedAt: observedAt}
 	// stored、inserted、err 保存落库消息、首次插入标识及错误；系统消息永不增加用户红点。
 	stored, inserted, err := s.repository.SaveMessage(ctx, session, message, messageType != "system")
 	if err != nil {
@@ -402,6 +404,9 @@ func (s *Service) RecordHistoryPage(ctx context.Context, accountID, chatID, myID
 				session.BuyerID = message.SenderID
 			}
 		}
+		if message.ReplyTo != nil && message.ReplyTo.MessageID != "" {
+			message.ReplyTo = s.resolveReplyQuote(ctx, accountID, chatID, message.ReplyTo.MessageID)
+		}
 		// stored、err 用于本次流程后续判断的stored、err
 		stored, _, err := s.repository.SaveMessage(ctx, session, message, false)
 		if err != nil {
@@ -427,6 +432,10 @@ func (s *Service) RecordHistoryPage(ctx context.Context, accountID, chatID, myID
 				return page, durationErr
 			}
 			stored.MediaDuration = message.MediaDuration
+		}
+		// quoteErr 保存把历史接口中的引用回复快照补齐到既有消息行时的持久化错误。
+		if quoteErr := s.backfillStoredQuote(ctx, accountID, stored, message.ReplyTo); quoteErr != nil {
+			return page, quoteErr
 		}
 		page.Messages = append(page.Messages, *stored)
 	}
@@ -497,9 +506,11 @@ func parseHistoryMessage(accountID, chatID, myID string, model map[string]any) (
 	if senderID != "" && senderID == strings.TrimSpace(myID) {
 		direction, status = "outgoing", "sent"
 	}
+	// replyTo 保存历史消息扩展元数据声明的被引用平台消息 ID，待持久化循环解析原消息快照。
+	replyTo := db.BuildChatMessageQuote(extractReplyMessageIDFromExtension(extension), nil)
 	return db.ChatMessage{CookieID: accountID, ChatID: chatID, MessageKey: key, Direction: direction,
 		SenderID: senderID, SenderName: senderName, MessageType: messageType, Content: content,
-		MediaDuration: mediaDuration, Status: status, SentAt: int64Value(message["createAt"])}, true
+		MediaDuration: mediaDuration, Status: status, SentAt: int64Value(message["createAt"]), ReplyTo: replyTo}, true
 }
 
 // mapValue 封装map值业务协调。

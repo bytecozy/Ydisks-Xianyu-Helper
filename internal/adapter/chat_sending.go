@@ -137,6 +137,22 @@ func dbChatSession(session chatapp.Session) db.ChatSession {
 	}
 }
 
+// chatApplicationQuote 将数据库引用快照转换为应用层非敏感引用模型；空指针保持 nil。
+func chatApplicationQuote(quote *db.ChatMessageQuote) *chatapp.MessageQuote {
+	if quote == nil || strings.TrimSpace(quote.MessageID) == "" {
+		return nil
+	}
+	return &chatapp.MessageQuote{
+		MessageID:   quote.MessageID,
+		Direction:   quote.Direction,
+		SenderID:    quote.SenderID,
+		SenderName:  quote.SenderName,
+		MessageType: quote.MessageType,
+		Content:     quote.Content,
+		ItemID:      quote.ItemID,
+	}
+}
+
 // chatApplicationMessage 将领域消息转换为应用层非敏感模型；空指针保持零值。
 func chatApplicationMessage(message *db.ChatMessage) chatapp.Message {
 	if message == nil {
@@ -146,7 +162,7 @@ func chatApplicationMessage(message *db.ChatMessage) chatapp.Message {
 		ID: message.ID, AccountID: message.CookieID, ChatID: message.ChatID, MessageKey: message.MessageKey,
 		Direction: message.Direction, SenderID: message.SenderID, SenderName: message.SenderName,
 		MessageType: message.MessageType, Content: message.Content, MediaDuration: message.MediaDuration, Status: message.Status,
-		ReadStatus: message.ReadStatus, ReadAt: message.ReadAt, SentAt: message.SentAt,
+		ReadStatus: message.ReadStatus, ReadAt: message.ReadAt, SentAt: message.SentAt, ReplyTo: chatApplicationQuote(message.ReplyTo),
 	}
 }
 

@@ -35,12 +35,7 @@ func (r chatRepository) ListMessages(ctx context.Context, userID int64, accountI
 	messages := make([]chatapp.Message, 0, len(rows))
 	// row 表示当前待转换的数据库聊天消息。
 	for _, row := range rows {
-		messages = append(messages, chatapp.Message{
-			ID: row.ID, AccountID: row.CookieID, ChatID: row.ChatID, MessageKey: row.MessageKey,
-			Direction: row.Direction, SenderID: row.SenderID, SenderName: row.SenderName,
-			MessageType: row.MessageType, Content: row.Content, MediaDuration: row.MediaDuration, Status: row.Status,
-			ReadStatus: row.ReadStatus, ReadAt: row.ReadAt, SentAt: row.SentAt,
-		})
+		messages = append(messages, chatApplicationMessage(&row))
 	}
 	return messages, nil
 }

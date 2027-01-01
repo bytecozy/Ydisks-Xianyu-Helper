@@ -119,6 +119,21 @@ func (r storeRepository) UpdateMessageMediaDuration(ctx context.Context, cookieI
 	return r.store.Chats.UpdateMessageMediaDuration(ctx, cookieID, key, duration)
 }
 
+// FindMessageByPlatformID 委托按账号、会话和平台消息 ID 查找被引用消息。
+func (r storeRepository) FindMessageByPlatformID(ctx context.Context, cookieID, chatID, platformID string) (*db.ChatMessage, error) {
+	return r.store.Chats.FindMessageByPlatformID(ctx, cookieID, chatID, platformID)
+}
+
+// BindPlatformMessageID 委托本地出站消息与平台 PNM ID 的绑定写入。
+func (r storeRepository) BindPlatformMessageID(ctx context.Context, cookieID, messageKey, platformMessageID string) error {
+	return r.store.Chats.BindPlatformMessageID(ctx, cookieID, messageKey, platformMessageID)
+}
+
+// UpdateMessageQuote 委托历史消息引用回复快照回写。
+func (r storeRepository) UpdateMessageQuote(ctx context.Context, cookieID, key string, quote *db.ChatMessageQuote) error {
+	return r.store.Chats.UpdateMessageQuote(ctx, cookieID, key, quote)
+}
+
 // UpdateMessageStatus 委托外发消息状态更新。
 func (r storeRepository) UpdateMessageStatus(ctx context.Context, cookieID, key, status string) (*db.ChatMessage, error) {
 	return r.store.Chats.UpdateMessageStatus(ctx, cookieID, key, status)

@@ -80,6 +80,10 @@ type ChatMessage struct {
 	ReadStatus    int    `json:"read_status"`
 	ReadAt        int64  `json:"read_at,omitempty"`
 	SentAt        int64  `json:"sent_at"`
+	// PlatformMessageID 是本程序外发消息成功时平台返回的 PNM 标识，仅用于本地引用匹配，不序列化到普通消息契约中。
+	PlatformMessageID string `json:"-"`
+	// ReplyTo 保存引用回复中被引用消息的非敏感摘要；普通消息为 nil 并在 JSON 中省略。
+	ReplyTo *ChatMessageQuote `json:"reply_to,omitempty"`
 	// ObservedAt 是本进程首次接纳实时或人工消息的 Unix 毫秒时间，只参与删除并发判定，不持久化也不返回前端；零值表示平台历史回灌。
 	ObservedAt int64 `json:"-"`
 }
@@ -433,14 +437,19 @@ func (s *ChatStore) SaveMessage(ctx context.Context, session ChatSession, messag
 
 	// prefix 用于本次流程后续判断的prefix
 	prefix := dialectInsertIgnorePrefix(s.Dialect)
-	// query 保存带已读字段的幂等插入 SQL，三方言冲突时保持同一列顺序。
+	// quoteCols 保存待落库的引用回复列快照；无引用时各列均为空串。
+	quoteCols := quoteColumnsFromModel(message.ReplyTo)
+	// query 保存带已读、平台消息 ID 与引用字段的幂等插入 SQL，三方言冲突时保持同一列顺序。
 	query := prefix + ` INTO chat_messages
-		(cookie_id,chat_id,message_key,direction,sender_id,sender_name,message_type,content,media_duration,status,read_status,read_at,sent_at,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)` + dialectInsertIgnore(s.Dialect, []string{"cookie_id", "message_key"})
+		(cookie_id,chat_id,message_key,platform_message_id,direction,sender_id,sender_name,message_type,content,media_duration,status,read_status,read_at,sent_at,created_at,
+		reply_to_message_id,reply_to_direction,reply_to_sender_id,reply_to_sender_name,reply_to_message_type,reply_to_content,reply_to_item_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)` + dialectInsertIgnore(s.Dialect, []string{"cookie_id", "message_key"})
 	// res、err 保存插入结果及执行错误，用于判断是否更新会话摘要。
 	res, err := tx.ExecContext(ctx, query, message.CookieID, message.ChatID, message.MessageKey,
+		truncateRunes(strings.TrimSpace(message.PlatformMessageID), 191, false),
 		message.Direction, message.SenderID, message.SenderName, message.MessageType, message.Content, message.MediaDuration,
-		message.Status, message.ReadStatus, message.ReadAt, message.SentAt, now)
+		message.Status, message.ReadStatus, message.ReadAt, message.SentAt, now,
+		quoteCols.messageID, quoteCols.direction, quoteCols.senderID, quoteCols.senderName, quoteCols.messageType, quoteCols.content, quoteCols.itemID)
 	if err != nil {
 		return nil, false, fmt.Errorf("保存聊天消息: %w", err)
 	}
@@ -519,15 +528,23 @@ func (s *ChatStore) SaveMessage(ctx context.Context, session ChatSession, messag
 func (s *ChatStore) GetMessageByKey(ctx context.Context, cookieID, key string) (*ChatMessage, error) {
 	// m 保存按账号和幂等键读取的完整聊天消息。
 	var m ChatMessage
+	// quote 保存数据库扫描出的可选引用列值。
+	var quote quoteColumns
 	// err 保存查询错误；不存在时转换为仓储统一的 ErrNotFound。
-	err := s.DB.QueryRowContext(ctx, `SELECT id,cookie_id,chat_id,message_key,direction,sender_id,sender_name,message_type,content,media_duration,status,read_status,read_at,sent_at
+	err := s.DB.QueryRowContext(ctx, `SELECT id,cookie_id,chat_id,message_key,platform_message_id,direction,sender_id,sender_name,message_type,content,media_duration,status,read_status,read_at,sent_at,
+		reply_to_message_id,reply_to_direction,reply_to_sender_id,reply_to_sender_name,reply_to_message_type,reply_to_content,reply_to_item_id
 		FROM chat_messages WHERE cookie_id=? AND message_key=?`, cookieID, key).Scan(
-		&m.ID, &m.CookieID, &m.ChatID, &m.MessageKey, &m.Direction, &m.SenderID, &m.SenderName,
-		&m.MessageType, &m.Content, &m.MediaDuration, &m.Status, &m.ReadStatus, &m.ReadAt, &m.SentAt)
+		&m.ID, &m.CookieID, &m.ChatID, &m.MessageKey, &m.PlatformMessageID, &m.Direction, &m.SenderID, &m.SenderName,
+		&m.MessageType, &m.Content, &m.MediaDuration, &m.Status, &m.ReadStatus, &m.ReadAt, &m.SentAt,
+		&quote.messageID, &quote.direction, &quote.senderID, &quote.senderName, &quote.messageType, &quote.content, &quote.itemID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &m, err
+	if err != nil {
+		return nil, err
+	}
+	m.ReplyTo = quote.toQuote()
+	return &m, nil
 }
 
 // UpdateMessageContent 用历史接口暴露的富媒体分类与地址纠正已持久化占位消息。
@@ -668,7 +685,8 @@ func (s *ChatStore) ListMessages(ctx context.Context, userID int64, cookieID, ch
 		limit = 50
 	}
 	// query 保存按时间倒序读取再反转为时间正序的分页 SQL。
-	query := `SELECT m.id,m.cookie_id,m.chat_id,m.message_key,m.direction,m.sender_id,m.sender_name,m.message_type,m.content,m.media_duration,m.status,m.read_status,m.read_at,m.sent_at
+	query := `SELECT m.id,m.cookie_id,m.chat_id,m.message_key,m.platform_message_id,m.direction,m.sender_id,m.sender_name,m.message_type,m.content,m.media_duration,m.status,m.read_status,m.read_at,m.sent_at,
+		m.reply_to_message_id,m.reply_to_direction,m.reply_to_sender_id,m.reply_to_sender_name,m.reply_to_message_type,m.reply_to_content,m.reply_to_item_id
 		FROM chat_messages m JOIN cookies c ON c.id=m.cookie_id
 		WHERE c.user_id=? AND m.cookie_id=? AND m.chat_id=?`
 	// args 用于本次流程后续判断的args
@@ -691,17 +709,29 @@ func (s *ChatStore) ListMessages(ctx context.Context, userID int64, cookieID, ch
 	for rows.Next() {
 		// m 保存当前扫描出的消息及其本地已读状态。
 		var m ChatMessage
-		// err 保存当前行字段映射错误，避免返回缺少已读字段的不完整消息。
-		if err := rows.Scan(&m.ID, &m.CookieID, &m.ChatID, &m.MessageKey, &m.Direction, &m.SenderID,
-			&m.SenderName, &m.MessageType, &m.Content, &m.MediaDuration, &m.Status, &m.ReadStatus, &m.ReadAt, &m.SentAt); err != nil {
+		// quote 保存数据库扫描出的可选引用列值。
+		var quote quoteColumns
+		// err 保存当前行字段映射错误，避免返回缺少已读或引用字段的不完整消息。
+		if err := rows.Scan(&m.ID, &m.CookieID, &m.ChatID, &m.MessageKey, &m.PlatformMessageID, &m.Direction, &m.SenderID,
+			&m.SenderName, &m.MessageType, &m.Content, &m.MediaDuration, &m.Status, &m.ReadStatus, &m.ReadAt, &m.SentAt,
+			&quote.messageID, &quote.direction, &quote.senderID, &quote.senderName, &quote.messageType, &quote.content, &quote.itemID); err != nil {
 			return nil, err
 		}
+		m.ReplyTo = quote.toQuote()
 		result = append(result, m)
+	}
+	// iterationErr 保存游标读取结束时的数据库错误。
+	if iterationErr := rows.Err(); iterationErr != nil {
+		return nil, iterationErr
 	}
 	// API returns chronological order while the query remains index-friendly.
 	for // i、j 用于本次流程后续判断的i、j
 	i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
 		result[i], result[j] = result[j], result[i]
 	}
-	return result, rows.Err()
+	// hydrateErr 保存按同会话已有消息补齐延迟到达引用目标时的数据库错误。
+	if hydrateErr := s.hydrateUnresolvedQuotes(ctx, cookieID, chatID, result); hydrateErr != nil {
+		return nil, hydrateErr
+	}
+	return result, nil
 }

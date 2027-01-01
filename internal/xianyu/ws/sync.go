@@ -410,6 +410,8 @@ func (c *Conn) sendChatContent(ctx context.Context, myID, cid, toID string, cont
 		return &SendError{Kind: SendUncertain, Code: code}
 	}
 	if code == http.StatusOK {
+		// 记录平台分配的 PNM 标识供本地出站消息关联引用回复，不放宽下方自动化回显核验条件。
+		captureSentPlatformMessageID(ctx, response)
 		// 仅在响应中的平台正文与本次发送内容逐字节一致时观察自身回显，不能把裸 200 ACK 误当作投递确认。
 		c.observeOutgoingResponse(response, mid, myID, cid, toID, raw)
 		return nil

@@ -114,6 +114,24 @@ export interface ConversationHandoff {
   /** 生效范围。 */ scope: string;
 }
 
+/** 引用回复中被引用消息的非敏感展示模型；普通消息不含该字段。 */
+export interface ChatMessageQuote {
+	/** 被引用消息的平台消息标识（通常为 *.PNM）。 */
+	message_id: string;
+	/** 被引用消息在当前账号视角下的方向；未命中原消息时省略。 */
+	direction?: 'incoming' | 'outgoing';
+	/** 被引用消息发送方的平台用户标识；未命中原消息时省略。 */
+	sender_id?: string;
+	/** 被引用消息发送方的展示名称；未命中原消息时省略。 */
+	sender_name?: string;
+	/** 被引用消息的内容类型；未命中原消息时省略。 */
+	message_type?: 'text' | 'image' | 'video' | 'audio' | 'item' | 'system';
+	/** 被引用消息的截断原文或非文本摘要；未命中原消息时省略。 */
+	content?: string;
+	/** 被引用商品卡片的商品标识；非商品卡片或缺失时省略。 */
+	item_id?: string;
+}
+
 /** 由当前 feature adapter 归一后的 ChatMessage UI 模型；不直接暴露 HTTP DTO。 */
 export interface ChatMessage {
 	/** 消息数据库主键。 */
@@ -144,6 +162,8 @@ export interface ChatMessage {
 	read_at?: number;
 	/** 消息发送时间的 Unix 毫秒时间戳；历史旧数据可能是秒。 */
 	sent_at: number;
+	/** 引用回复中被引用消息的非敏感摘要；普通消息省略。 */
+	reply_to?: ChatMessageQuote;
 }
 
 /** 由 chat feature adapter 归一化的个人会话商品快照。 */

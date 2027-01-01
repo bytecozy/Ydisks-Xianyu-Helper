@@ -21,8 +21,8 @@ func (a *Adapter) HandleOutgoingChatMessage(ctx context.Context, message engine.
 	if content == "" {
 		content = message.Text
 	}
-	// err 是出站消息状态收口或幂等新增错误。
-	_, err := a.chat.RecordOutgoingMessageSent(ctx, db.ChatSession{CookieID: message.AccountID, ChatID: message.ChatID,
-		BuyerID: message.BuyerID}, message.MessageKey, messageType, content, message.ObservedAt)
+	// err 是出站消息状态收口、平台消息 ID 绑定或幂等新增错误。
+	_, err := a.chat.RecordOutgoingMessageWithMeta(ctx, db.ChatSession{CookieID: message.AccountID, ChatID: message.ChatID,
+		BuyerID: message.BuyerID}, message.MessageKey, message.PlatformMessageID, message.ReplyToMessageID, messageType, content, message.ObservedAt)
 	return err
 }
