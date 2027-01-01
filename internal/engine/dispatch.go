@@ -199,6 +199,9 @@ func findPNMMessageID(value any) string {
 		keys := orderedMessageKeys(current)
 		// key 是按协议优先级选出的当前字段名。
 		for _, key := range keys {
+			if strings.EqualFold(key, "replyMessageId") {
+				continue
+			}
 			// child 是当前字段对应的嵌套值。
 			child := current[key]
 			// id 是子值递归解析得到的消息模型标识。
@@ -425,13 +428,14 @@ func extractOwnWebSocketEcho(decrypted map[string]any, accountID, cookieStr stri
 		}
 	}
 	return &OutgoingChatMessage{
-		AccountID:   accountID,
-		ChatID:      chatID,
-		BuyerID:     buyerID,
-		Text:        text,
-		MessageKey:  extractMessageID(decrypted),
-		MessageType: messageType,
-		Content:     content,
+		AccountID:        accountID,
+		ChatID:           chatID,
+		BuyerID:          buyerID,
+		Text:             text,
+		MessageKey:       extractMessageID(decrypted),
+		ReplyToMessageID: extractReplyMessageIDFromExtension(m10),
+		MessageType:      messageType,
+		Content:          content,
 	}
 }
 

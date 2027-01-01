@@ -31,6 +31,24 @@ var ErrSessionForbidden = errors.New("无权访问聊天账号")
 // ErrChatSessionNotFound 表示指定账号下不存在可操作的聊天会话。
 var ErrChatSessionNotFound = errors.New("聊天会话不存在")
 
+// MessageQuote 是聊天引用回复中被引用消息的非敏感应用层摘要。
+type MessageQuote struct {
+	// MessageID 是被引用消息的平台消息标识（如 *.PNM）。
+	MessageID string
+	// Direction 是被引用消息在当前账号视角下的方向（incoming 表示对方，outgoing 表示我方）。
+	Direction string
+	// SenderID 是被引用消息发送方的平台用户标识。
+	SenderID string
+	// SenderName 是被引用消息发送方的展示名称。
+	SenderName string
+	// MessageType 是被引用消息的内容类型（text、image、video、audio、item、system）。
+	MessageType string
+	// Content 是被引用消息的原文或非文本摘要（文本及商品标题会按上限截断）。
+	Content string
+	// ItemID 是被引用商品卡片的商品标识；非商品卡片时为空。
+	ItemID string
+}
+
 // Message 是聊天历史用例对外暴露的非敏感消息模型。
 type Message struct {
 	// ID 是本地消息主键。
@@ -61,6 +79,8 @@ type Message struct {
 	ReadAt int64
 	// SentAt 是消息发送时间的 Unix 毫秒时间戳，与平台消息时间及本地清空截止线使用同一单位。
 	SentAt int64
+	// ReplyTo 保存引用回复中被引用消息的非敏感摘要；普通消息为 nil。
+	ReplyTo *MessageQuote
 }
 
 // Session 是聊天历史用例使用的会话摘要，不包含 Cookie 或其他秘密。

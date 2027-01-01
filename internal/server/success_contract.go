@@ -159,6 +159,8 @@ type chatMessageDTO struct {
 	ReadAt int64 `json:"read_at"`
 	// SentAt 是消息发送时间的 Unix 毫秒时间戳（历史旧数据可能是秒，前端按数值大小兼容）。
 	SentAt int64 `json:"sent_at"`
+	// ReplyTo 是引用回复中被引用消息的非敏感摘要；普通消息为 nil 且不输出该字段。
+	ReplyTo *chatMessageQuoteDTO `json:"reply_to,omitempty"`
 }
 
 // newChatMessageDTOFromApplication 将聊天应用层发送结果转换为 HTTP DTO，避免响应引用数据库模型。
@@ -172,6 +174,7 @@ func newChatMessageDTOFromApplication(message *chatapp.Message) chatMessageDTO {
 		SenderID: message.SenderID, SenderName: message.SenderName,
 		MessageType: message.MessageType, Content: message.Content, MediaDuration: message.MediaDuration,
 		Status: message.Status, ReadStatus: message.ReadStatus, ReadAt: message.ReadAt, SentAt: message.SentAt,
+		ReplyTo: newChatMessageQuoteDTOFromApplication(message.ReplyTo),
 	}
 }
 
@@ -181,12 +184,7 @@ func newChatMessageDTOsFromApplication(messages []chatapp.Message) []chatMessage
 	result := make([]chatMessageDTO, 0, len(messages))
 	// message 保存当前待转换的应用层消息。
 	for _, message := range messages {
-		result = append(result, chatMessageDTO{
-			ID: message.ID, AccountID: message.AccountID, ChatID: message.ChatID,
-			MessageKey: message.MessageKey, Direction: message.Direction, SenderID: message.SenderID,
-			SenderName: message.SenderName, MessageType: message.MessageType, Content: message.Content, MediaDuration: message.MediaDuration,
-			Status: message.Status, ReadStatus: message.ReadStatus, ReadAt: message.ReadAt, SentAt: message.SentAt,
-		})
+		result = append(result, newChatMessageDTOFromApplication(&message))
 	}
 	return result
 }

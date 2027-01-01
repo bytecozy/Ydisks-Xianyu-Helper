@@ -13425,6 +13425,17 @@ components:
         last_message: {type: string}
         last_message_at: {type: integer}
         unread_count: {type: integer}
+    ChatMessageQuote:
+      type: object
+      required: [message_id]
+      properties:
+        message_id: {type: string}
+        direction: {type: string, enum: [incoming, outgoing]}
+        sender_id: {type: string}
+        sender_name: {type: string}
+        message_type: {type: string, enum: [text, image, video, audio, item, system]}
+        content: {type: string}
+        item_id: {type: string}
     ChatMessage:
       type: object
       required: [id, account_id, chat_id, message_key, direction, sender_id, sender_name, message_type, content, status, sent_at]
@@ -13443,6 +13454,7 @@ components:
         read_status: {type: integer}
         read_at: {type: integer}
         sent_at: {type: integer}
+        reply_to: {$ref: '#/components/schemas/ChatMessageQuote'}
     ChatSessionPage:
       type: object
       required: [sessions, has_more, platform_has_more, stored_has_more]

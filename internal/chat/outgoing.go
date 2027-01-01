@@ -19,21 +19,41 @@ func (s *Service) RecordOutgoingSent(ctx context.Context, session db.ChatSession
 // messageType 和 content 只允许已由协议解析器归一化的非敏感展示值；observedValues 可携带平台事件被本机接纳的毫秒时间，省略时兼容旧调用方并使用当前时间。
 func (s *Service) RecordOutgoingMessageSent(ctx context.Context, session db.ChatSession, key, messageType, content string, observedValues ...int64) (*db.ChatMessage, error) {
 	// observedAt 优先使用引擎在平台确认或回显接纳时记录的时间，兼容旧调用方时在入口补齐。
-	observedAt := time.Now().UTC().UnixMilli()
+	observedAt := int64(0)
 	if len(observedValues) > 0 && observedValues[0] > 0 {
 		observedAt = observedValues[0]
+	}
+	return s.RecordOutgoingMessageWithMeta(ctx, session, key, "", "", messageType, content, observedAt)
+}
+
+// RecordOutgoingMessageWithMeta 记录已被平台接受的出站消息，同时绑定平台 PNM 标识并解析跨端出站引用回复。
+// platformMessageID 保存 sendByReceiverScope 返回的平台消息 ID；replyToMessageID 保存跨端自身回显中的被引用消息 ID。
+func (s *Service) RecordOutgoingMessageWithMeta(ctx context.Context, session db.ChatSession, key, platformMessageID, replyToMessageID, messageType, content string, observedAt int64) (*db.ChatMessage, error) {
+	if observedAt <= 0 {
+		observedAt = time.Now().UTC().UnixMilli()
 	}
 	// normalizedType 和 normalizedContent 是准备持久化的消息类型与正文。
 	normalizedType, normalizedContent := strings.TrimSpace(messageType), strings.TrimSpace(content)
 	if normalizedType == "" {
 		normalizedType = "text"
 	}
+	// normalizedPlatformID 保存清理空白后的平台消息 PNM 标识。
+	normalizedPlatformID := strings.TrimSpace(platformMessageID)
 	// normalizedKey 保存去除空白后的幂等键；本程序发送使用本地键，官方客户端回显使用平台 PNM 键。
 	normalizedKey := strings.TrimSpace(key)
 	if normalizedKey != "" {
 		// existing、updateErr 保存本地待发送记录的状态更新结果；找不到本地键时才把官方回显作为新的权威出站消息写入。
 		existing, updateErr := s.SetOutgoingStatus(ctx, session.CookieID, normalizedKey, "sent")
 		if updateErr == nil {
+			if normalizedPlatformID != "" {
+				// bindErr 保存回写平台 PNM 标识到既有 local-* 记录时的持久化错误。
+				if bindErr := s.bindOutgoingPlatformMessageID(ctx, session.CookieID, normalizedKey, normalizedPlatformID); bindErr != nil {
+					return existing, bindErr
+				}
+				if existing != nil {
+					existing.PlatformMessageID = normalizedPlatformID
+				}
+			}
 			return existing, nil
 		}
 		if !errors.Is(updateErr, db.ErrNotFound) {
@@ -45,10 +65,12 @@ func (s *Service) RecordOutgoingMessageSent(ctx context.Context, session db.Chat
 	if messageKey == "" {
 		messageKey = "sent-" + randomID()
 	}
+	// replyTo 保存跨端出站引用回复解析出的被引用消息快照；普通出站消息为 nil。
+	replyTo := s.resolveReplyQuote(ctx, session.CookieID, session.ChatID, replyToMessageID)
 	// message 保存已被平台接受、可立即展示的出站消息；它不增加会话未读数。
-	message := db.ChatMessage{MessageKey: messageKey, Direction: "outgoing", SenderID: session.CookieID,
+	message := db.ChatMessage{MessageKey: messageKey, PlatformMessageID: normalizedPlatformID, Direction: "outgoing", SenderID: session.CookieID,
 		SenderName: "我", MessageType: normalizedType, Content: normalizedContent, Status: "sent",
-		SentAt: time.Now().UTC().UnixMilli(), ObservedAt: observedAt}
+		SentAt: time.Now().UTC().UnixMilli(), ReplyTo: replyTo, ObservedAt: observedAt}
 	// stored、saveErr 保存幂等写入的出站消息及其错误；只有首次写入才广播创建事件。
 	stored, inserted, saveErr := s.repository.SaveMessage(ctx, session, message, false)
 	if saveErr == nil && inserted {

@@ -187,6 +187,10 @@ type OutgoingChatMessage struct {
 	// RequestID 是发送请求使用的 mid；只有发送响应回调携带该值时才用于精确唤醒对应等待器。
 	RequestID  string
 	MessageKey string
+	// PlatformMessageID 是本程序发送成功时平台返回的 PNM 标识，用于把 local-* 出站记录关联到引用回复。
+	PlatformMessageID string
+	// ReplyToMessageID 是跨端自身出站回显中携带的被引用平台消息标识；普通出站消息为空。
+	ReplyToMessageID string
 	// MessageType 是出站消息的展示类型；空值兼容历史文本观察。
 	MessageType string
 	// Content 是非文本消息的规范展示正文；文本观察可继续使用 Text。

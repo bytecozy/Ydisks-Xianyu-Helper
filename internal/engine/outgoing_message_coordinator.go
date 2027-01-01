@@ -95,6 +95,9 @@ func (c *outgoingMessageCoordinator) sendText(ctx context.Context, chatID, toUse
 	// sendCtx、cancel 限制单次文本发送的最长等待，并在函数返回时释放计时器。
 	sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	// platformMessageID 保存平台接受本次文本后返回的 PNM 标识，用于关联后续引用回复。
+	var platformMessageID string
+	sendCtx = ws.WithSentMessageIDCapture(sendCtx, &platformMessageID)
 	// requestID 是本次平台请求的 mid；自动化回显确认必须沿发送上下文复用它。
 	requestID := protocol.GenerateMid()
 	// echoWaiter 必须在平台写入前登记，防止闲鱼回显先到而错过确认窗口。
@@ -128,7 +131,7 @@ func (c *outgoingMessageCoordinator) sendText(ctx context.Context, chatID, toUse
 		key, _ := ctx.Value(outgoingMessageKeyContextKey{}).(string)
 		// err 是旁路持久化或广播失败原因，仅记录脱敏告警。
 		if err := observer.HandleOutgoingChatMessage(ctx, OutgoingChatMessage{
-			AccountID: a.CookieID, ChatID: chatID, BuyerID: toUserID, Text: text, MessageKey: key, ObservedAt: time.Now().UTC().UnixMilli(),
+			AccountID: a.CookieID, ChatID: chatID, BuyerID: toUserID, Text: text, MessageKey: key, PlatformMessageID: platformMessageID, ObservedAt: time.Now().UTC().UnixMilli(),
 		}); err != nil {
 			a.logger.Warn("保存出站聊天旁路失败", "account", a.CookieID, "chat_id", chatID, "err", err)
 		}
@@ -159,6 +162,9 @@ func (c *outgoingMessageCoordinator) sendImage(ctx context.Context, chatID, toUs
 	// sendCtx、cancel 限制单次图片发送的最长等待，并在函数返回时释放计时器。
 	sendCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	// platformMessageID 保存平台接受本次图片后返回的 PNM 标识，用于关联后续引用回复。
+	var platformMessageID string
+	sendCtx = ws.WithSentMessageIDCapture(sendCtx, &platformMessageID)
 	// requestID 是本次平台图片请求的 mid；自动化回显确认必须沿发送上下文复用它。
 	requestID := protocol.GenerateMid()
 	// echoWaiter 必须在图片写入前登记；图片回显使用平台返回的同类媒体正文进行匹配。
@@ -182,7 +188,23 @@ func (c *outgoingMessageCoordinator) sendImage(ctx context.Context, chatID, toUs
 		return classified
 	}
 	c.settleOutgoing(ctx, chatID, manual)
-	return c.confirmOutgoingEcho(ctx, echoWaiter, chatID)
+	// echoErr 保存自动化图片回显确认错误；失败时直接返回待人工核对错误。
+	if echoErr := c.confirmOutgoingEcho(ctx, echoWaiter, chatID); echoErr != nil {
+		return echoErr
+	}
+	// observer、ok 是可选出站旁路观察器及其接口匹配结果；仅在带有本地消息键且拿到平台 PNM ID 时回写关联关系。
+	if observer, ok := a.handler.(outgoingChatHandler); ok && platformMessageID != "" {
+		// key 是 UI 或聊天应用创建的待发送图片关联键。
+		if key, _ := ctx.Value(outgoingMessageKeyContextKey{}).(string); key != "" {
+			// observeErr 保存回写图片平台消息 ID 时的旁路错误，仅记录脱敏告警。
+			if observeErr := observer.HandleOutgoingChatMessage(ctx, OutgoingChatMessage{
+				AccountID: a.CookieID, ChatID: chatID, BuyerID: toUserID, MessageKey: key, PlatformMessageID: platformMessageID, MessageType: "image", Content: imageURL, ObservedAt: time.Now().UTC().UnixMilli(),
+			}); observeErr != nil {
+				a.logger.Warn("保存出站图片旁路失败", "account", a.CookieID, "chat_id", chatID, "err", observeErr)
+			}
+		}
+	}
+	return nil
 }
 
 // registerOutgoingEcho 按调用上下文决定是否登记自动化出站回显确认；普通人工聊天保持原有非阻塞旁路。
@@ -258,6 +280,9 @@ func (c *outgoingMessageCoordinator) sendItemCard(ctx context.Context, chatID, t
 	// sendCtx 和 cancel 将单次卡片发送最长等待限制为八秒。
 	sendCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	// platformMessageID 保存平台接受本次商品卡片后返回的 PNM 标识，用于关联后续引用回复。
+	var platformMessageID string
+	sendCtx = ws.WithSentMessageIDCapture(sendCtx, &platformMessageID)
 	// manual 是本次发送产生的人工介入标记，平台明确拒绝时撤销。
 	manual := c.noteOutgoing(ctx, chatID, "item", "")
 	// sendErr 表示底层 WebSocket 商品卡片投递是否失败。
@@ -288,7 +313,7 @@ func (c *outgoingMessageCoordinator) sendItemCard(ctx context.Context, chatID, t
 		// messageKey 是 UI 创建的待发送消息关联键。
 		messageKey, _ := ctx.Value(outgoingMessageKeyContextKey{}).(string)
 		// observeErr 表示商品卡片旁路消息是否完成本地观察。
-		if observeErr := observer.HandleOutgoingChatMessage(ctx, OutgoingChatMessage{AccountID: account.CookieID, ChatID: chatID, BuyerID: toUserID, MessageKey: messageKey, MessageType: "item", Content: string(contentBytes), ObservedAt: time.Now().UTC().UnixMilli()}); observeErr != nil {
+		if observeErr := observer.HandleOutgoingChatMessage(ctx, OutgoingChatMessage{AccountID: account.CookieID, ChatID: chatID, BuyerID: toUserID, MessageKey: messageKey, PlatformMessageID: platformMessageID, MessageType: "item", Content: string(contentBytes), ObservedAt: time.Now().UTC().UnixMilli()}); observeErr != nil {
 			account.logger.Warn("保存出站商品卡片旁路失败", "account", account.CookieID, "chat_id", chatID, "err", observeErr)
 		}
 	}
