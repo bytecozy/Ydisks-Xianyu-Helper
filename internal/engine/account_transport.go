@@ -216,6 +216,27 @@ func (a *Account) setRuntimeState(state, message string) {
 	a.runtimeUpdatedAt = time.Now()
 }
 
+// MarkAuthExpired 将运行中账号的实时状态切换为凭证失效，避免 WS 长连接仍存活时对外持续报告 online。
+// 已停止或已处于风控验证状态的实例保留原状态；空说明回退为默认重新扫码提示。
+func (a *Account) MarkAuthExpired(reason string) {
+	if a == nil {
+		return
+	}
+	// message 是对外展示的凭证失效说明；空值回退为与连接协调器一致的默认提示。
+	message := strings.TrimSpace(reason)
+	if message == "" {
+		message = "登录凭证已失效，自动续期失败，请重新扫码登录"
+	}
+	a.runtimeMu.Lock()
+	defer a.runtimeMu.Unlock()
+	if a.runtimeState == RuntimeStopped || a.runtimeState == RuntimeVerificationRequired {
+		return
+	}
+	a.runtimeState = RuntimeAuthExpired
+	a.runtimeMessage = message
+	a.runtimeUpdatedAt = time.Now()
+}
+
 // setRuntimeError 根据 err 更新 a 的展示状态；ctx 只用于已有风控通知，Token 失败保持可重试状态。
 func (a *Account) setRuntimeError(ctx context.Context, err error) {
 	// msg 归一错误文本大小写，兼容尚未返回结构化错误的调用方。
