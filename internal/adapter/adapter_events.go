@@ -412,6 +412,11 @@ func (a *Adapter) OnPasswordLoginRefresh(ctx context.Context, cookieID string) b
 		message += "：" + renewErr.Error()
 	}
 	a.logger.Warn("协议续期未恢复账号", "account", cookieID, "err", renewErr)
+	// rejected 表示平台已明确拒绝静默续期或长登录凭证已过期，应立即把运行态切换为 auth_expired。
+	var rejected protocolRenewRejectedError
+	if a.markAuthExpired != nil && errors.As(renewErr, &rejected) {
+		a.markAuthExpired(cookieID, "登录凭证已失效，自动续期失败，请重新扫码登录")
+	}
 	a.OnAccountEvent(ctx, cookieID, engine.EventAccountOffline, engine.AlertLevelWarn, "账号需要重新扫码", message)
 	a.recordPasswordLogin(ctx, cookieID, platformData.UserID, "failed", "qr_login_required", message)
 	return false
@@ -600,7 +605,7 @@ func (a *Adapter) tryProtocolCredentialRenew(ctx context.Context, d *db.CookiePl
 			if message == "" {
 				message = "协议续期未通过"
 			}
-			return false, errors.New(message)
+			return false, protocolRenewRejectedError{message: message}
 		}
 		if err == nil && res.Success {
 			a.logger.Info("Go 协议续期成功", "account", d.ID)
@@ -612,7 +617,10 @@ func (a *Adapter) tryProtocolCredentialRenew(ctx context.Context, d *db.CookiePl
 			if message == "" {
 				message = "协议续期未通过"
 			}
-			return false, errors.New(message)
+			if res.Skipped && res.SkipReason != "long_login_expired" {
+				return false, errors.New(message)
+			}
+			return false, protocolRenewRejectedError{message: message}
 		}
 	}
 	if err == nil {
@@ -620,6 +628,16 @@ func (a *Adapter) tryProtocolCredentialRenew(ctx context.Context, d *db.CookiePl
 	}
 	return false, err
 }
+
+// protocolRenewRejectedError 表示平台明确拒绝静默续期或长登录凭证已过期，需重新扫码登录，
+// 以区别于代理不可用、网络超时或本地写库失败等瞬时错误。
+type protocolRenewRejectedError struct {
+	// message 是对外日志与审计记录展示的非敏感拒绝原因。
+	message string
+}
+
+// Error 返回协议续期被明确拒绝的脱敏说明。
+func (e protocolRenewRejectedError) Error() string { return e.message }
 
 // 编译期保证 *Adapter 同时实现 engine.Handler 与 automation.OrderDetailFetcher。
 var (

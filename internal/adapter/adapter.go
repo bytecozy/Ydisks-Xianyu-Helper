@@ -89,6 +89,8 @@ type Adapter struct {
 	orderRefunds *OrderRefundDispatcher
 	// requestIdentity 在收到对方新消息后请求补全会话昵称和头像，立即返回；仅在进程组合期注入，nil 表示不补全。
 	requestIdentity func(accountID, chatID string)
+	// markAuthExpired 在协议续期明确要求重新扫码后同步把运行中账号标记为 auth_expired；仅在进程组合期注入，nil 表示不更新运行时状态。
+	markAuthExpired func(cookieID, reason string)
 
 	// orderDetails 协调自动发货订单详情访问；它与订单刷新运行时共享，按账号限流并合并同订单并发请求。
 	orderDetails *OrderDetailCoordinator
@@ -232,6 +234,8 @@ func NewRuntimeBundle(store *db.Store, bm *browser.Manager, logger *slog.Logger,
 	manager := accountmanager.NewManagerWithEgress(store, runtimeAdapter, logger, func() engine.ReplyDelivery {
 		return replyDelivery
 	}, egressResolver)
+	// markAuthExpired 在账号启动前固定注入，确保 MTOP 触发的协议续期明确失效时立即把运行态切换为 auth_expired。
+	runtimeAdapter.markAuthExpired = manager.MarkAuthExpired
 	// chatApplication 是人工消息页面和自动回复共用的聊天应用服务。
 	chatApplication := NewChatSendingApplication(chatService, store, manager, func() mtop.Client { return mtop.NewClient() })
 	replyDelivery = NewChatReplyDelivery(chatApplication)

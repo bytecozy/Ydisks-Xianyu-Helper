@@ -327,6 +327,22 @@ func (m *Manager) RecoverExpiredCredential(ctx context.Context, cookieID string)
 	return m.handler.OnPasswordLoginRefresh(renewCtx, cookieID)
 }
 
+// MarkAuthExpired 将指定运行中账号的实时状态切换为凭证失效，避免 MTOP 续期明确需要重新扫码后仍持续报告 online。
+// 账号未启动或已处于停止/风控验证状态时保持幂等无副作用。
+func (m *Manager) MarkAuthExpired(cookieID, reason string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	// ma、ok 是目标账号当前的运行实例记录及其存在性。
+	ma, ok := m.accounts[cookieID]
+	m.mu.Unlock()
+	if !ok || ma == nil || ma.acc == nil {
+		return
+	}
+	ma.acc.MarkAuthExpired(reason)
+}
+
 // RuntimeStatuses 返回所有已启动账号的实时状态快照。
 func (m *Manager) RuntimeStatuses() map[string]engine.RuntimeStatus {
 	m.mu.Lock()

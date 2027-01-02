@@ -275,6 +275,49 @@ func TestRuntimeStatus_ConnectedRequiresOnlineAndConn(t *testing.T) {
 	}
 }
 
+// TestMarkAuthExpired 验证外部确认凭证失效时将运行中账号切换为 auth_expired，同时保护停止与风控状态不被覆盖。
+func TestMarkAuthExpired(t *testing.T) {
+	// nilAcc 用于验证空接收者安全返回。
+	var nilAcc *Account
+	nilAcc.MarkAuthExpired("忽略")
+
+	// acc、store、cleanup 保存隔离测试账号及其清理函数。
+	acc, _, _, cleanup := newAccountForTest(t)
+	defer cleanup()
+
+	acc.runtimeMu.Lock()
+	acc.conn = &fakeWSConn{}
+	acc.runtimeState = RuntimeOnline
+	acc.runtimeMessage = "消息服务连接正常"
+	acc.runtimeMu.Unlock()
+
+	acc.MarkAuthExpired("")
+	// status 保存标记凭证失效后的实时状态快照。
+	status := acc.RuntimeStatus()
+	if status.State != RuntimeAuthExpired || status.Connected {
+		t.Fatalf("应切换为 auth_expired 且断开状态: %+v", status)
+	}
+	if status.Message != "登录凭证已失效，自动续期失败，请重新扫码登录" {
+		t.Fatalf("空说明应回退为默认提示: %q", status.Message)
+	}
+
+	// 已处于风控验证状态时不得被普通 auth_expired 覆盖。
+	acc.setRuntimeState(RuntimeVerificationRequired, "需要安全验证")
+	acc.MarkAuthExpired("自定义失效原因")
+	// got 保存风控验证状态不被覆盖后的快照。
+	if got := acc.RuntimeStatus(); got.State != RuntimeVerificationRequired || got.Message != "需要安全验证" {
+		t.Fatalf("风控验证状态不应被覆盖: %+v", got)
+	}
+
+	// 已停止实例不得被覆盖为 auth_expired。
+	acc.setRuntimeState(RuntimeStopped, "账号服务已停止")
+	acc.MarkAuthExpired("自定义失效原因")
+	// got 保存停止状态不被覆盖后的快照。
+	if got := acc.RuntimeStatus(); got.State != RuntimeStopped || got.Message != "账号服务已停止" {
+		t.Fatalf("停止状态不应被覆盖: %+v", got)
+	}
+}
+
 // alertCountingHandler 包装 recordingHandler 并原子统计告警次数。
 type alertCountingHandler struct {
 	recordingHandler

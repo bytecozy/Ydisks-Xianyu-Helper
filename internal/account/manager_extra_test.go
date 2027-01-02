@@ -1077,3 +1077,32 @@ func TestStopAllKeepsRejectingRecovery(t *testing.T) {
 		t.Fatal("重新启动后应接受续期")
 	}
 }
+
+// TestMarkAuthExpired 验证管理器可以把运行中账号实时状态切换为 auth_expired，并在空管理器或缺失账号时保持幂等。
+func TestMarkAuthExpired(t *testing.T) {
+	// nilManager 用于验证空管理器调用不会 panic。
+	var nilManager *Manager
+	nilManager.MarkAuthExpired("missing", "已过期")
+
+	// manager 保存带单个运行实例的账号管理器。
+	manager := NewManager(nil, noopHandler{}, nil)
+	manager.MarkAuthExpired("missing", "已过期")
+
+	// acc 保存待标记状态的账号实例。
+	acc := engine.New(engine.Config{CookieID: "cid", CookieStr: "unb=1"})
+	manager.accounts["cid"] = &managedAccount{
+		cookieID: "cid",
+		acc:      acc,
+		cancel:   func() {},
+		done:     make(chan struct{}),
+	}
+	manager.MarkAuthExpired("cid", "登录凭证已失效，自动续期失败，请重新扫码登录")
+	// status 保存管理器对外聚合的状态快照。
+	status := manager.RuntimeStatuses()["cid"]
+	if status.State != engine.RuntimeAuthExpired || status.Connected {
+		t.Fatalf("管理器应对外暴露 auth_expired 状态: %+v", status)
+	}
+	if status.Message != "登录凭证已失效，自动续期失败，请重新扫码登录" {
+		t.Fatalf("状态说明不匹配: %q", status.Message)
+	}
+}
